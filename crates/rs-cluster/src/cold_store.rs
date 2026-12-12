@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct S3Config {
     pub endpoint: String,
     pub bucket: String,
@@ -18,6 +18,113 @@ pub struct S3Config {
     pub region: String,
     pub access_key: String,
     pub secret_key: String,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Validates and joins a relative object key inside `root`, rejecting any path traversal
+/// (`..`), absolute paths, NUL bytes, or Windows path prefixes.
+fn resolve_safe_fs_path(root: &std::path::Path, key: &str) -> Result<PathBuf> {
+    if key.is_empty() || key.contains('\0') || key.contains('\\') {
+        return Err(RsError::IllegalArgument(format!(
+            "invalid object store key [{key}]"
+        )));
+    }
+    let rel = std::path::Path::new(key);
+    let mut safe = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => safe.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(RsError::IllegalArgument(format!(
+                    "object store key [{key}] contains forbidden path traversal or root component"
+                )));
+            }
+        }
+    }
+    if safe.as_os_str().is_empty() {
+        return Err(RsError::IllegalArgument(format!(
+            "object store key [{key}] resolves to empty path"
+        )));
+    }
+    Ok(root.join(safe))
+}
+
+/// Validates S3 endpoint URL scheme and blocks cloud instance metadata endpoints (SSRF protection).
+fn validate_s3_endpoint(endpoint: &str) -> Result<()> {
+    let trimmed = endpoint.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return Err(RsError::IllegalArgument(format!(
+            "invalid S3 endpoint [{endpoint}]: must start with http:// or https://"
+        )));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_only = if let Some(h) = authority.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host_only.is_empty() {
+        return Err(RsError::IllegalArgument(format!(
+            "invalid S3 endpoint [{endpoint}]: missing host"
+        )));
+    }
+    if matches!(
+        host_only,
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "100.100.100.200"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "fd00:ec2::254"
+    ) || host_only.starts_with("169.254.")
+    {
+        return Err(RsError::IllegalArgument(format!(
+            "disallowed S3 endpoint host [{host_only}]: cloud metadata addresses are blocked"
+        )));
+    }
+    Ok(())
+}
+
+/// RFC 3986 percent-encoding for S3 SigV4 canonical URI path segments.
+fn encode_s3_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for seg in path.split('/') {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        for &b in seg.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    if !out.starts_with('/') {
+        format!("/{out}")
+    } else {
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +167,7 @@ impl ObjectStore {
                         region.unwrap_or("us-east-1")
                     )
                 });
+            validate_s3_endpoint(&ep)?;
             let cfg = S3Config {
                 endpoint: ep,
                 bucket,
@@ -69,6 +177,8 @@ impl ObjectStore {
                 secret_key: secret_key.unwrap_or_default().to_string(),
             };
             let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(60))
                 .build()
                 .map_err(|e| RsError::Internal(format!("s3 http client init: {e}")))?;
             return Ok(Self {
@@ -86,11 +196,12 @@ impl ObjectStore {
     pub async fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
         match &self.backend {
             ObjectStoreBackend::Fs { root } => {
-                let p = root.join(key);
+                let p = resolve_safe_fs_path(root, key)?;
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let tmp = p.with_extension("tmp");
+                let unique = uuid::Uuid::now_v7().simple();
+                let tmp = p.with_extension(format!("tmp.{unique}"));
                 std::fs::write(&tmp, &data)?;
                 std::fs::rename(&tmp, &p)?;
                 Ok(())
@@ -105,7 +216,7 @@ impl ObjectStore {
     pub async fn get(&self, key: &str) -> Result<Vec<u8>> {
         match &self.backend {
             ObjectStoreBackend::Fs { root } => {
-                let p = root.join(key);
+                let p = resolve_safe_fs_path(root, key)?;
                 std::fs::read(&p).map_err(RsError::from)
             }
             ObjectStoreBackend::S3 { cfg, client } => {
@@ -119,17 +230,22 @@ impl ObjectStore {
         if len == 0 {
             return Ok(Vec::new());
         }
+        let end = start
+            .checked_add(len - 1)
+            .ok_or_else(|| RsError::IllegalArgument("range read offset overflow".into()))?;
         match &self.backend {
             ObjectStoreBackend::Fs { root } => {
                 use std::io::{Read, Seek, SeekFrom};
-                let mut f = std::fs::File::open(root.join(key))?;
+                let p = resolve_safe_fs_path(root, key)?;
+                let mut f = std::fs::File::open(p)?;
                 f.seek(SeekFrom::Start(start))?;
-                let mut buf = vec![0u8; len as usize];
+                let len_usize = usize::try_from(len)
+                    .map_err(|_| RsError::IllegalArgument("range length exceeds usize".into()))?;
+                let mut buf = vec![0u8; len_usize];
                 f.read_exact(&mut buf)?;
                 Ok(buf)
             }
             ObjectStoreBackend::S3 { cfg, client } => {
-                let end = start + len - 1;
                 s3_signed_request(client, cfg, "GET", key, None, Some((start, end))).await
             }
         }
@@ -138,7 +254,7 @@ impl ObjectStore {
     pub async fn delete(&self, key: &str) -> Result<()> {
         match &self.backend {
             ObjectStoreBackend::Fs { root } => {
-                let p = root.join(key);
+                let p = resolve_safe_fs_path(root, key)?;
                 if p.exists() {
                     let _ = std::fs::remove_file(p);
                 }
@@ -167,8 +283,30 @@ async fn s3_signed_request(
     } else {
         format!("{}/{}", cfg.prefix, clean_key)
     };
-    let canonical_uri = format!("/{}/{}", cfg.bucket, full_key);
-    let url = format!("{}{}", cfg.endpoint, canonical_uri);
+    let ep_trimmed = cfg.endpoint.trim_end_matches('/');
+    let (scheme_is_https, after_scheme) = if let Some(r) = ep_trimmed.strip_prefix("https://").or_else(|| ep_trimmed.strip_prefix("HTTPS://")) {
+        (true, r)
+    } else if let Some(r) = ep_trimmed.strip_prefix("http://").or_else(|| ep_trimmed.strip_prefix("HTTP://")) {
+        (false, r)
+    } else {
+        (true, ep_trimmed)
+    };
+    let (raw_host, ep_path) = match after_scheme.split_once('/') {
+        Some((h, p)) => (h, format!("/{}", p.trim_matches('/'))),
+        None => (after_scheme, String::new()),
+    };
+    let host = if scheme_is_https {
+        raw_host.strip_suffix(":443").unwrap_or(raw_host)
+    } else {
+        raw_host.strip_suffix(":80").unwrap_or(raw_host)
+    };
+    let object_uri = encode_s3_uri_path(&format!("/{}/{}", cfg.bucket, full_key));
+    let canonical_uri = if ep_path.is_empty() {
+        object_uri.clone()
+    } else {
+        format!("{ep_path}{object_uri}")
+    };
+    let url = format!("{}{}", ep_trimmed, object_uri);
 
     let payload = body.unwrap_or_default();
     let payload_hash = hex::encode(Sha256::digest(&payload));
@@ -176,14 +314,6 @@ async fn s3_signed_request(
     let now = Utc::now();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now.format("%Y%m%d").to_string();
-
-    let host = cfg
-        .endpoint
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("localhost");
 
     let canonical_headers = format!(
         "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
@@ -226,16 +356,33 @@ async fn s3_signed_request(
     let resp = req
         .send()
         .await
-        .map_err(|e| RsError::Internal(format!("s3 {method} {url} failed: {e}")))?;
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(RsError::Internal(format!("s3 {method} {url} returned {code}: {txt}")));
+        .map_err(|e| RsError::Internal(format!("s3 {method} request failed: {e}")))?;
+    let code = resp.status();
+    if !code.is_success() {
+        // Do not echo raw remote response bodies back to callers (prevents SSRF response reflection).
+        return Err(RsError::Internal(format!(
+            "s3 {method} object [{full_key}] failed with HTTP {code}"
+        )));
     }
-    resp.bytes()
+    let bytes = resp
+        .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| RsError::Internal(format!("s3 read body error: {e}")))
+        .map_err(|e| RsError::Internal(format!("s3 read body error: {e}")))?;
+    if let Some((s, e)) = range {
+        let expected_len = (e - s + 1) as usize;
+        if code == reqwest::StatusCode::OK && bytes.len() > expected_len {
+            let start_u = s as usize;
+            let end_u = start_u.saturating_add(expected_len);
+            if end_u <= bytes.len() {
+                return Ok(bytes[start_u..end_u].to_vec());
+            }
+            return Err(RsError::CorruptData(
+                "s3 range response out of bounds".into(),
+            ));
+        }
+    }
+    Ok(bytes)
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -488,5 +635,43 @@ mod tests {
         let st = cache.stats();
         assert_eq!(st.misses, 1);
         assert_eq!(st.hits, 1);
+    }
+
+    #[tokio::test]
+    async fn test_fs_object_store_blocks_path_traversal_and_s3_ssrf_and_redacts_debug() {
+        let dir = tempdir().unwrap();
+        let store = ObjectStore::from_uri(
+            &format!("fs://{}", dir.path().display()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(store.put("../escape.txt", b"pwn".to_vec()).await.is_err());
+        assert!(store.get("../../etc/passwd").await.is_err());
+        assert!(store.put("/tmp/rs_escape_test.txt", b"pwn".to_vec()).await.is_err());
+        assert!(store.delete("../escape.txt").await.is_err());
+
+        let ssrf = ObjectStore::from_uri(
+            "s3://bucket/prefix",
+            Some("http://169.254.169.254/latest/meta-data"),
+            Some("us-east-1"),
+            Some("ak"),
+            Some("super-secret-key-value"),
+        );
+        assert!(ssrf.is_err());
+
+        let cfg = S3Config {
+            endpoint: "https://s3.us-east-1.amazonaws.com".into(),
+            bucket: "b".into(),
+            prefix: String::new(),
+            region: "us-east-1".into(),
+            access_key: "AKIA123".into(),
+            secret_key: "TOP_SECRET_VALUE".into(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("TOP_SECRET_VALUE"));
     }
 }

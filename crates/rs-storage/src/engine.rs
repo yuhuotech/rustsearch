@@ -269,6 +269,7 @@ impl StorageEngine {
             engine.scripts.insert(k, s);
         }
         for (_, meta) in catalog.indices {
+            validate_index_name(&meta.name)?;
             let handle = engine.open_index_handle(meta)?;
             engine.indices.insert(handle.name.clone(), Arc::new(handle));
         }
@@ -424,6 +425,13 @@ impl StorageEngine {
         });
         if eff_settings.number_of_shards == 0 {
             eff_settings.number_of_shards = 1;
+        }
+        const MAX_SHARDS_PER_INDEX: u32 = 1024;
+        if eff_settings.number_of_shards > MAX_SHARDS_PER_INDEX {
+            return Err(RsError::IllegalArgument(format!(
+                "number_of_shards [{}] exceeds maximum allowed [{}]",
+                eff_settings.number_of_shards, MAX_SHARDS_PER_INDEX
+            )));
         }
 
         let mut eff_mapping = tpl_mapping.unwrap_or_default();
@@ -1529,21 +1537,24 @@ impl StorageEngine {
 
 fn validate_index_name(name: &str) -> Result<()> {
     if name.is_empty()
+        || name.len() > 255
         || name.starts_with('_')
         || name.starts_with('-')
         || name.starts_with('+')
         || name == "."
         || name == ".."
+        || name.contains("..")
         || name.chars().any(|c| {
             c.is_uppercase()
+                || c.is_control()
                 || matches!(
                     c,
-                    '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' | ',' | '#'
+                    '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' | ',' | '#' | ':'
                 )
         })
     {
         return Err(RsError::IllegalArgument(format!(
-            "invalid index name [{name}], must be lowercase without reserved prefixes or special characters"
+            "invalid index name [{name}], must be lowercase (<=255 bytes) without reserved prefixes or special characters"
         )));
     }
     Ok(())
@@ -1576,4 +1587,35 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_engine_validates_index_name_and_shard_limit() {
+        let dir = tempdir().unwrap();
+        let cfg = NodeConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = StorageEngine::open(cfg).unwrap();
+
+        assert!(engine.create_index("bad..name", None, None, None).is_err());
+        assert!(engine.create_index("bad:name", None, None, None).is_err());
+        assert!(engine.create_index("bad\0name", None, None, None).is_err());
+        assert!(engine.create_index(&"a".repeat(256), None, None, None).is_err());
+
+        let too_many_shards = IndexSettings {
+            number_of_shards: 2048,
+            ..Default::default()
+        };
+        assert!(
+            engine
+                .create_index("huge_shards", Some(too_many_shards), None, None)
+                .is_err()
+        );
+    }
 }
