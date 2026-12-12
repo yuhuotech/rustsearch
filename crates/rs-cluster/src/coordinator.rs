@@ -392,7 +392,7 @@ impl ClusterCoordinator {
     }
 
     pub async fn delete_index(&self, pattern: &str) -> Result<Vec<String>> {
-        let targets = self.engine.resolve_indices(pattern)?;
+        let targets = self.engine.resolve_indices_including_closed(pattern)?;
         if targets.is_empty() {
             return Err(RsError::IndexNotFound(pattern.to_string()));
         }

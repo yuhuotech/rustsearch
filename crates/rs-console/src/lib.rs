@@ -153,7 +153,10 @@ async fn api_security(State(state): State<AppState>) -> Response {
 }
 
 async fn api_indices(State(state): State<AppState>) -> Response {
-    let handles = state.engine.resolve_indices("_all").unwrap_or_default();
+    let handles = state
+        .engine
+        .resolve_indices_including_closed("_all")
+        .unwrap_or_default();
     let list: Vec<Value> = handles
         .into_iter()
         .map(|h| {

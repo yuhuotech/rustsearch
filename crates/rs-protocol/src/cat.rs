@@ -185,7 +185,7 @@ async fn cat_indices_impl(
 ) -> Result<Response, ApiError> {
     let handles = state
         .engine
-        .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
+        .resolve_indices_including_closed(pattern.as_deref().unwrap_or("_all"))?;
     let rows: Vec<Vec<String>> = handles
         .iter()
         .map(|h| {

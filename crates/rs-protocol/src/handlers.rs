@@ -272,7 +272,7 @@ pub async fn get_index(
     State(state): State<AppState>,
     Path(pattern): Path<String>,
 ) -> Result<Response, ApiError> {
-    let handles = state.engine.resolve_indices(&pattern)?;
+    let handles = state.engine.resolve_indices_including_closed(&pattern)?;
     if handles.is_empty() {
         return Err(RsError::IndexNotFound(pattern).into());
     }
@@ -331,7 +331,7 @@ pub async fn get_mapping_index(
 }
 
 async fn get_mapping_impl(state: AppState, pattern: &str) -> Result<Response, ApiError> {
-    let handles = state.engine.resolve_indices(pattern)?;
+    let handles = state.engine.resolve_indices_including_closed(pattern)?;
     let mut out = Map::new();
     for h in handles {
         out.insert(
@@ -354,7 +354,7 @@ pub async fn get_settings_index(
 }
 
 async fn get_settings_impl(state: AppState, pattern: &str) -> Result<Response, ApiError> {
-    let handles = state.engine.resolve_indices(pattern)?;
+    let handles = state.engine.resolve_indices_including_closed(pattern)?;
     let mut out = Map::new();
     for h in handles {
         let meta = state.engine.index_metadata_json(&h);
@@ -406,7 +406,7 @@ pub async fn get_aliases_index(
 }
 
 async fn get_aliases_impl(state: AppState, pattern: &str) -> Result<Response, ApiError> {
-    let handles = state.engine.resolve_indices(pattern)?;
+    let handles = state.engine.resolve_indices_including_closed(pattern)?;
     let mut out = Map::new();
     for h in handles {
         let amap: Map<String, Value> = h
@@ -1845,7 +1845,10 @@ pub async fn resolve_index(
     State(state): State<AppState>,
     Path(pattern): Path<String>,
 ) -> Result<Response, ApiError> {
-    let handles = state.engine.resolve_indices(&pattern).unwrap_or_default();
+    let handles = state
+        .engine
+        .resolve_indices_including_closed(&pattern)
+        .unwrap_or_default();
     let indices: Vec<Value> = handles
         .iter()
         .map(|h| {

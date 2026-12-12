@@ -211,6 +211,7 @@ pub struct StorageEngine {
     pipelines: DashMap<String, IngestPipeline>,
     scripts: DashMap<String, ScriptSpec>,
     cold_fetcher: RwLock<Option<Arc<dyn ColdSegmentFetcher>>>,
+    ddl_lock: parking_lot::Mutex<()>,
     persist_lock: parking_lot::Mutex<()>,
 }
 
@@ -250,6 +251,7 @@ impl StorageEngine {
             pipelines: DashMap::new(),
             scripts: DashMap::new(),
             cold_fetcher: RwLock::new(None),
+            ddl_lock: parking_lot::Mutex::new(()),
             persist_lock: parking_lot::Mutex::new(()),
         };
 
@@ -401,10 +403,11 @@ impl StorageEngine {
         aliases: Option<BTreeSet<String>>,
     ) -> Result<Arc<IndexHandle>> {
         validate_index_name(name)?;
-        self.create_index_internal(name, settings, mapping, aliases)
+        let _ddl = self.ddl_lock.lock();
+        self.create_index_locked(name, settings, mapping, aliases)
     }
 
-    fn create_index_internal(
+    fn create_index_locked(
         &self,
         name: &str,
         settings: Option<IndexSettings>,
@@ -503,9 +506,18 @@ impl StorageEngine {
         // Auto-create Data Stream if a matching index template has `data_stream: true`
         if let Some(tpl) = self.find_matching_template(name) {
             if tpl.data_stream {
-                let ds = self.create_data_stream(name)?;
+                let ds = match self.create_data_stream(name) {
+                    Ok(ds) => ds,
+                    Err(RsError::ResourceAlreadyExists(_)) => self
+                        .data_streams
+                        .get(name)
+                        .map(|d| d.value().clone())
+                        .ok_or_else(|| RsError::IndexNotFound(name.to_string()))?,
+                    Err(e) => return Err(e),
+                };
                 if let Some(write_idx) = ds.indices.last() {
                     if let Some(h) = self.indices.get(write_idx) {
+                        h.ensure_open()?;
                         return Ok(h.clone());
                     }
                 }
@@ -557,11 +569,19 @@ impl StorageEngine {
     }
 
     pub fn index_exists(&self, pattern: &str) -> bool {
-        !self.resolve_indices(pattern).unwrap_or_default().is_empty()
+        !self
+            .resolve_indices_including_closed(pattern)
+            .unwrap_or_default()
+            .is_empty()
     }
 
     pub fn delete_index(&self, pattern: &str) -> Result<Vec<String>> {
-        let targets = self.resolve_indices(pattern)?;
+        let _ddl = self.ddl_lock.lock();
+        self.delete_index_locked(pattern)
+    }
+
+    fn delete_index_locked(&self, pattern: &str) -> Result<Vec<String>> {
+        let targets = self.resolve_indices_including_closed(pattern)?;
         if targets.is_empty() {
             return Err(RsError::IndexNotFound(pattern.to_string()));
         }
@@ -573,6 +593,10 @@ impl StorageEngine {
                 let _ = std::fs::remove_dir_all(&idx_dir);
             }
             deleted.push(h.name.clone());
+        }
+        // Keep data stream backing index lists consistent if any backing index was deleted.
+        for mut ds in self.data_streams.iter_mut() {
+            ds.indices.retain(|b| !deleted.iter().any(|d| d == b));
         }
         self.persist_catalog()?;
         Ok(deleted)
@@ -598,7 +622,7 @@ impl StorageEngine {
                     .get("index")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| RsError::ParsingException("alias add missing 'index'".into()))?;
-                for h in self.resolve_indices(idx_pat)? {
+                for h in self.resolve_indices_including_closed(idx_pat)? {
                     h.aliases.write().insert(alias.to_string());
                 }
             } else if let Some(rem) = act.get("remove") {
@@ -614,7 +638,7 @@ impl StorageEngine {
                     .ok_or_else(|| {
                         RsError::ParsingException("alias remove missing 'index'".into())
                     })?;
-                for h in self.resolve_indices(idx_pat)? {
+                for h in self.resolve_indices_including_closed(idx_pat)? {
                     h.aliases.write().remove(alias);
                 }
             }
@@ -657,6 +681,7 @@ impl StorageEngine {
 
     pub fn create_data_stream(&self, name: &str) -> Result<DataStreamMeta> {
         validate_index_name(name)?;
+        let _ddl = self.ddl_lock.lock();
         if self.data_streams.contains_key(name) {
             return Err(RsError::ResourceAlreadyExists(format!(
                 "data stream [{name}] already exists"
@@ -677,7 +702,7 @@ impl StorageEngine {
                 rs_schema::FieldMapping::simple(rs_schema::FieldType::Date),
             );
         }
-        self.create_index_internal(&backing_name, Some(eff_settings), Some(eff_mapping), None)?;
+        self.create_index_locked(&backing_name, Some(eff_settings), Some(eff_mapping), None)?;
         let meta = DataStreamMeta {
             name: name.to_string(),
             timestamp_field: "@timestamp".to_string(),
@@ -691,6 +716,7 @@ impl StorageEngine {
     }
 
     pub fn rollover_data_stream(&self, name: &str) -> Result<(String, String)> {
+        let _ddl = self.ddl_lock.lock();
         let (old_idx, next_gen) = {
             let ds = self
                 .data_streams
@@ -709,7 +735,14 @@ impl StorageEngine {
             ..IndexSettings::default()
         });
         eff_settings.hidden = true;
-        self.create_index_internal(&new_idx, Some(eff_settings), tpl_mapping, None)?;
+        let mut eff_mapping = tpl_mapping.unwrap_or_default();
+        if eff_mapping.resolve_field("@timestamp").is_none() {
+            eff_mapping.properties.insert(
+                "@timestamp".to_string(),
+                rs_schema::FieldMapping::simple(rs_schema::FieldType::Date),
+            );
+        }
+        self.create_index_locked(&new_idx, Some(eff_settings), Some(eff_mapping), None)?;
         {
             let mut ds = self
                 .data_streams
@@ -744,11 +777,16 @@ impl StorageEngine {
     }
 
     pub fn delete_data_stream(&self, name: &str) -> Result<bool> {
+        let _ddl = self.ddl_lock.lock();
         let Some((_, ds)) = self.data_streams.remove(name) else {
             return Ok(false);
         };
         for backing in ds.indices {
-            let _ = self.delete_index(&backing);
+            if let Err(e) = self.delete_index_locked(&backing) {
+                if !matches!(e, RsError::IndexNotFound(_)) {
+                    return Err(e);
+                }
+            }
         }
         self.persist_catalog()?;
         Ok(true)
@@ -870,6 +908,7 @@ impl StorageEngine {
         new_shards: Option<u32>,
     ) -> Result<u64> {
         let src_h = self.get_index(source)?;
+        src_h.ensure_open()?;
         let mut target_settings = src_h.settings.read().clone();
         target_settings.closed = false;
         if let Some(ns) = new_shards {
@@ -878,28 +917,38 @@ impl StorageEngine {
         let target_mapping = src_h.mapping.read().clone();
         self.create_index(target, Some(target_settings), Some(target_mapping), None)?;
 
-        let mut actions = Vec::new();
-        for shard in &src_h.shards {
-            for (id, raw) in shard.export_all_live_docs()? {
-                actions.push(BulkAction {
-                    index: target.to_string(),
-                    id: id.clone(),
-                    routing: None,
-                    request: ShardWriteRequest::Put {
-                        id,
-                        source: raw,
-                        op_type: WriteOpType::Index,
-                        if_seq_no: None,
-                        if_primary_term: None,
-                    },
-                });
+        let copy_res: Result<u64> = (|| {
+            let mut actions = Vec::new();
+            for shard in &src_h.shards {
+                for (id, raw) in shard.export_all_live_docs()? {
+                    actions.push(BulkAction {
+                        index: target.to_string(),
+                        id: id.clone(),
+                        routing: None,
+                        request: ShardWriteRequest::Put {
+                            id,
+                            source: raw,
+                            op_type: WriteOpType::Index,
+                            if_seq_no: None,
+                            if_primary_term: None,
+                        },
+                    });
+                }
             }
+            let count = actions.len() as u64;
+            if !actions.is_empty() {
+                let results = self.bulk(actions, true)?;
+                for item in results {
+                    item.outcome?;
+                }
+            }
+            Ok(count)
+        })();
+
+        if copy_res.is_err() {
+            let _ = self.delete_index(target);
         }
-        let count = actions.len() as u64;
-        if !actions.is_empty() {
-            self.bulk(actions, true)?;
-        }
-        Ok(count)
+        copy_res
     }
 
     pub fn clear_cache(&self, pattern: Option<&str>) -> Result<usize> {
@@ -1081,15 +1130,15 @@ impl StorageEngine {
         source: Vec<u8>,
     ) -> Result<Option<Vec<u8>>> {
         let (default_pipe, final_pipe) = self
-            .indices
-            .get(index)
+            .get_index(index)
+            .ok()
             .map(|h| {
                 let s = h.settings.read();
                 (s.default_pipeline.clone(), s.final_pipeline.clone())
             })
             .or_else(|| {
-                self.find_matching_template(index)
-                    .and_then(|t| t.settings)
+                self.resolve_template_defaults(index)
+                    .0
                     .map(|s| (s.default_pipeline, s.final_pipeline))
             })
             .unwrap_or((None, None));
@@ -1361,7 +1410,21 @@ impl StorageEngine {
         let mut early_errors: Vec<(usize, BulkItemResult)> = Vec::new();
 
         for (pos, act) in actions.into_iter().enumerate() {
-            let handle = match self.get_or_create_index(&act.index) {
+            let allows_autocreate = match &act.request {
+                ShardWriteRequest::Put { .. } => true,
+                ShardWriteRequest::Update { doc_as_upsert, .. } => *doc_as_upsert,
+                ShardWriteRequest::ScriptUpdate { upsert, .. } => upsert.is_some(),
+                ShardWriteRequest::Delete { .. } => false,
+            };
+            let handle_res = if allows_autocreate {
+                self.get_or_create_index(&act.index)
+            } else {
+                self.get_index(&act.index).and_then(|h| {
+                    h.ensure_open()?;
+                    Ok(h)
+                })
+            };
+            let handle = match handle_res {
                 Ok(h) => h,
                 Err(e) => {
                     early_errors.push((
@@ -1484,6 +1547,9 @@ impl StorageEngine {
     pub fn background_maintenance(&self) {
         let all: Vec<Arc<IndexHandle>> = self.indices.iter().map(|e| e.value().clone()).collect();
         for h in all {
+            if h.is_closed() {
+                continue;
+            }
             for s in &h.shards {
                 if let Err(e) = s.refresh() {
                     tracing::warn!(index = %h.name, shard = s.shard_id, error = %e, "background refresh failed");
@@ -1617,5 +1683,77 @@ mod tests {
                 .create_index("huge_shards", Some(too_many_shards), None, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_engine_closed_index_delete_bulk_no_autocreate_and_rollover_timestamp() {
+        let dir = tempdir().unwrap();
+        let cfg = NodeConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = StorageEngine::open(cfg).unwrap();
+
+        // 1. Closed index must remain detectable by index_exists() and deletable by delete_index()
+        engine.create_index("closed_idx", None, None, None).unwrap();
+        engine.close_index("closed_idx").unwrap();
+        assert!(engine.index_exists("closed_idx"), "closed index reported non-existent");
+        let deleted = engine.delete_index("closed_idx").unwrap();
+        assert_eq!(deleted, vec!["closed_idx".to_string()]);
+        assert!(!engine.index_exists("closed_idx"));
+
+        // 2. Bulk Delete / non-upsert Update on missing index must NOT auto-create empty index
+        let res = engine
+            .bulk(
+                vec![BulkAction {
+                    index: "ghost_idx".into(),
+                    id: "1".into(),
+                    routing: None,
+                    request: ShardWriteRequest::Delete {
+                        id: "1".into(),
+                        if_seq_no: None,
+                        if_primary_term: None,
+                    },
+                }],
+                false,
+            )
+            .unwrap();
+        assert!(res[0].outcome.is_err());
+        assert!(!engine.index_exists("ghost_idx"), "bulk delete auto-created ghost index");
+
+        // 3. Data Stream rollover must preserve @timestamp date mapping
+        engine.create_data_stream("ds_logs").unwrap();
+        let (_old, new_backing) = engine.rollover_data_stream("ds_logs").unwrap();
+        let new_h = engine.get_index(&new_backing).unwrap();
+        assert!(
+            new_h.mapping.read().resolve_field("@timestamp").is_some(),
+            "rollover_data_stream lost @timestamp mapping"
+        );
+
+        // 4. apply_ingest_pipeline must resolve aliases & data streams
+        let pipe: IngestPipeline = serde_json::from_value(json!({
+            "processors": [{ "set": { "field": "tagged", "value": true } }]
+        }))
+        .unwrap();
+        engine.put_pipeline("add_tag".into(), pipe).unwrap();
+        let mut settings = IndexSettings::default();
+        settings.default_pipeline = Some("add_tag".into());
+        let mut aliases = BTreeSet::new();
+        aliases.insert("pipe_alias".into());
+        engine
+            .create_index("pipe_real", Some(settings), None, Some(aliases))
+            .unwrap();
+        let out = engine
+            .apply_ingest_pipeline("pipe_alias", None, br#"{"x":1}"#.to_vec())
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["tagged"], true, "apply_ingest_pipeline ignored alias default_pipeline");
+
+        // 5. clone_or_reshard_index must reject closed source index and not leave target behind
+        engine.create_index("clone_src", None, None, None).unwrap();
+        engine.close_index("clone_src").unwrap();
+        assert!(engine.clone_or_reshard_index("clone_src", "clone_dst", None).is_err());
+        assert!(!engine.index_exists("clone_dst"));
     }
 }
