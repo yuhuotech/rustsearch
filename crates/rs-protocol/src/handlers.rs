@@ -953,8 +953,8 @@ async fn search_impl(
             .security
             .authorize_owner(principal.as_ref(), pit.owner.as_deref())?;
         if let Some(ref p) = principal {
-            if let Some((first_idx, _, _)) = pit.index_snapshots.first() {
-                apply_dls_fls_to_search(&state, p, first_idx, &mut req)?;
+            if let Some(first_snap) = pit.index_snapshots.first() {
+                apply_dls_fls_to_search(&state, p, &first_snap.index_name, &mut req)?;
             }
         }
         let breaker = state.coord.breaker.clone();

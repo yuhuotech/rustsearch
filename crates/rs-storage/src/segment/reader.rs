@@ -21,6 +21,8 @@ const MAX_STORE_BLOCK_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_VECTOR_SECTION_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DECODE_POSITIONS_PER_BLOCK: usize = 2_000_000;
 
+static NEXT_SEGMENT_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn checked_section_range(
     total_len: usize,
     off: u64,
@@ -634,6 +636,8 @@ impl std::ops::Deref for SegmentBacking {
 
 /// Memory-mapped (or cold-fetched) reader for an immutable `.rseg` segment paired with a mutable RoaringBitmap tombstone.
 pub struct SegmentReader {
+    /// Process-unique monotonic identifier distinguishing segments across all indices and shards.
+    pub cache_id: u64,
     pub segment_id: SegmentId,
     pub path: PathBuf,
     pub deletes_path: PathBuf,
@@ -922,6 +926,7 @@ impl SegmentReader {
         };
 
         Ok(Self {
+            cache_id: NEXT_SEGMENT_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             segment_id: header.segment_id,
             path: path.to_path_buf(),
             deletes_path,

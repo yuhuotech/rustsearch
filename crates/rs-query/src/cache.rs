@@ -1,7 +1,7 @@
 use dashmap::DashMap;
 use roaring::RoaringBitmap;
-use rs_common::{Result, RsError, SegmentId};
-use rs_schema::IndexMapping;
+use rs_common::{Result, RsError};
+use rs_schema::{AnalysisSettings, IndexMapping};
 use rs_storage::{IndexHandle, SegmentReader};
 use serde_json::Value;
 use std::sync::Arc;
@@ -9,11 +9,22 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_FILTER_CACHE_ENTRIES: usize = 4096;
+const MIN_KEEP_ALIVE_MS: u64 = 5_000;
+const MAX_KEEP_ALIVE_MS: u64 = 86_400_000; // 24h cap prevents Instant + Duration overflow panics
+const MAX_ACTIVE_PITS: usize = 512;
+const MAX_ACTIVE_SCROLLS: usize = 256;
 
-/// Bounded, lock-free segment-level Filter Cache.
-/// Immutable `.rseg` segments never mutate their postings, so cached bitmaps never go stale!
+fn deadline_from_keep_alive(keep_alive_ms: u64) -> Instant {
+    let clamped = keep_alive_ms.clamp(MIN_KEEP_ALIVE_MS, MAX_KEEP_ALIVE_MS);
+    let now = Instant::now();
+    now.checked_add(Duration::from_millis(clamped))
+        .unwrap_or(now + Duration::from_millis(MIN_KEEP_ALIVE_MS))
+}
+
+/// Bounded, lock-free segment-level Filter Cache keyed by process-unique `SegmentReader::cache_id`.
+/// Immutable `.rseg` segments never mutate their postings, so full-segment bitmaps never go stale.
 pub struct SegmentFilterCache {
-    entries: DashMap<(SegmentId, u64), Arc<RoaringBitmap>>,
+    entries: DashMap<(u64, u64), Arc<RoaringBitmap>>,
 }
 
 impl Default for SegmentFilterCache {
@@ -29,18 +40,20 @@ impl SegmentFilterCache {
         }
     }
 
-    pub fn get(&self, seg_id: SegmentId, key_hash: u64) -> Option<Arc<RoaringBitmap>> {
-        self.entries.get(&(seg_id, key_hash)).map(|e| e.value().clone())
+    pub fn get(&self, seg_cache_id: u64, key_hash: u64) -> Option<Arc<RoaringBitmap>> {
+        self.entries
+            .get(&(seg_cache_id, key_hash))
+            .map(|e| e.value().clone())
     }
 
-    pub fn insert(&self, seg_id: SegmentId, key_hash: u64, bm: Arc<RoaringBitmap>) {
+    pub fn insert(&self, seg_cache_id: u64, key_hash: u64, bm: Arc<RoaringBitmap>) {
         if self.entries.len() >= MAX_FILTER_CACHE_ENTRIES {
             // Simple bounded eviction to keep memory footprint predictable.
             if let Some(first_key) = self.entries.iter().next().map(|e| *e.key()) {
                 self.entries.remove(&first_key);
             }
         }
-        self.entries.insert((seg_id, key_hash), bm);
+        self.entries.insert((seg_cache_id, key_hash), bm);
     }
 
     pub fn len(&self) -> usize {
@@ -54,11 +67,19 @@ pub fn global_filter_cache() -> &'static SegmentFilterCache {
     CACHE.get_or_init(SegmentFilterCache::new)
 }
 
+/// Per-index frozen snapshot stored inside a `PitSession`.
+pub struct PitIndexSnapshot {
+    pub index_name: String,
+    pub mapping: Arc<IndexMapping>,
+    pub analysis: Arc<AnalysisSettings>,
+    pub segments: Vec<Arc<SegmentReader>>,
+}
+
 /// Frozen snapshot of segments pinned by a Point-in-Time (`_pit`) handle.
 pub struct PitSession {
     pub id: String,
     pub owner: Option<String>,
-    pub index_snapshots: Vec<(String, Arc<IndexMapping>, Vec<Arc<SegmentReader>>)>,
+    pub index_snapshots: Vec<PitIndexSnapshot>,
     pub expires_at: Instant,
 }
 
@@ -105,23 +126,42 @@ impl SearchSessionManager {
         owner: Option<String>,
     ) -> String {
         self.gc_expired();
+        while self.pits.len() >= MAX_ACTIVE_PITS {
+            let oldest = self
+                .pits
+                .iter()
+                .min_by_key(|e| e.value().expires_at)
+                .map(|e| e.key().clone());
+            match oldest {
+                Some(k) => {
+                    self.pits.remove(&k);
+                }
+                None => break,
+            }
+        }
         let id = format!("pit_{}", Uuid::now_v7().simple());
         let mut snaps = Vec::with_capacity(indices.len());
         for idx in indices {
             let mapping = Arc::new(idx.mapping.read().clone());
+            let analysis = Arc::new(idx.analysis.read().clone());
             let mut segs = Vec::new();
             for s in &idx.shards {
                 for seg in s.segments_snapshot().iter() {
                     segs.push(seg.clone());
                 }
             }
-            snaps.push((idx.name.clone(), mapping, segs));
+            snaps.push(PitIndexSnapshot {
+                index_name: idx.name.clone(),
+                mapping,
+                analysis,
+                segments: segs,
+            });
         }
         let session = Arc::new(PitSession {
             id: id.clone(),
             owner,
             index_snapshots: snaps,
-            expires_at: Instant::now() + Duration::from_millis(keep_alive_ms.max(5_000)),
+            expires_at: deadline_from_keep_alive(keep_alive_ms),
         });
         self.pits.insert(id.clone(), session);
         id
@@ -179,6 +219,19 @@ impl SearchSessionManager {
         owner: Option<String>,
     ) -> String {
         self.gc_expired();
+        while self.scrolls.len() >= MAX_ACTIVE_SCROLLS {
+            let oldest = self
+                .scrolls
+                .iter()
+                .min_by_key(|e| e.value().lock().expires_at)
+                .map(|e| e.key().clone());
+            match oldest {
+                Some(k) => {
+                    self.scrolls.remove(&k);
+                }
+                None => break,
+            }
+        }
         let id = format!("scroll_{}", Uuid::now_v7().simple());
         self.scrolls.insert(
             id.clone(),
@@ -190,7 +243,7 @@ impl SearchSessionManager {
                 batch_size: batch_size.max(1),
                 hits,
                 cursor: initial_cursor,
-                expires_at: Instant::now() + Duration::from_millis(keep_alive_ms.max(5_000)),
+                expires_at: deadline_from_keep_alive(keep_alive_ms),
             }),
         );
         id
@@ -219,7 +272,7 @@ impl SearchSessionManager {
                 "scroll context [{scroll_id}] expired"
             )));
         }
-        guard.expires_at = Instant::now() + Duration::from_millis(keep_alive_ms.max(5_000));
+        guard.expires_at = deadline_from_keep_alive(keep_alive_ms);
         let start = guard.cursor.min(guard.hits.len());
         let end = (start + guard.batch_size).min(guard.hits.len());
         let page = guard.hits[start..end].to_vec();
@@ -240,5 +293,13 @@ impl SearchSessionManager {
         let now = Instant::now();
         self.pits.retain(|_, v| now <= v.expires_at);
         self.scrolls.retain(|_, v| now <= v.lock().expires_at);
+    }
+
+    pub fn active_pit_count(&self) -> usize {
+        self.pits.len()
+    }
+
+    pub fn active_scroll_count(&self) -> usize {
+        self.scrolls.len()
     }
 }

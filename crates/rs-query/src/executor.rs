@@ -344,13 +344,13 @@ pub fn execute_search_on_pit(
 ) -> Result<SearchResponse> {
     let start = Instant::now();
     let mut work = Vec::new();
-    for (idx_name, mapping, segs) in &pit.index_snapshots {
-        for seg in segs {
+    for snap in &pit.index_snapshots {
+        for seg in &snap.segments {
             work.push(SegmentWork {
-                index_name: idx_name.clone(),
+                index_name: snap.index_name.clone(),
                 _shard_id: 0,
-                mapping: mapping.clone(),
-                analysis: Arc::new(AnalysisSettings::default()),
+                mapping: snap.mapping.clone(),
+                analysis: snap.analysis.clone(),
                 seg: seg.clone(),
             });
         }
@@ -1411,13 +1411,41 @@ fn live_docs_bitmap(seg: &SegmentReader) -> RoaringBitmap {
     bm
 }
 
-fn filter_cache_key(query: &QueryNode) -> Option<u64> {
-    match query {
-        QueryNode::Term { .. } | QueryNode::Exists { .. } | QueryNode::Range { .. } => {
-            serde_json::to_vec(query).ok().map(|b| xxh3_64(&b))
-        }
-        _ => None,
+fn bound_uses_now(b: &Option<crate::dsl::RangeBound>) -> bool {
+    match b {
+        Some(crate::dsl::RangeBound::RawString(s)) => s.to_ascii_lowercase().contains("now"),
+        _ => false,
     }
+}
+
+fn filter_cache_key(query: &QueryNode, mapping: &IndexMapping) -> Option<u64> {
+    let resolved_field = match query {
+        QueryNode::Term { field, .. } | QueryNode::Exists { field } => {
+            mapping.resolve_alias(field)
+        }
+        QueryNode::Range {
+            field,
+            gte,
+            gt,
+            lte,
+            lt,
+            ..
+        } => {
+            if bound_uses_now(gte)
+                || bound_uses_now(gt)
+                || bound_uses_now(lte)
+                || bound_uses_now(lt)
+            {
+                return None;
+            }
+            mapping.resolve_alias(field)
+        }
+        _ => return None,
+    };
+    let mut bytes = serde_json::to_vec(query).ok()?;
+    bytes.push(0);
+    bytes.extend_from_slice(resolved_field.as_bytes());
+    Some(xxh3_64(&bytes))
 }
 
 fn eval_filter_bitmap(
@@ -1442,15 +1470,19 @@ fn eval_filter_raw(
     counters: &ExecCounters,
 ) -> RoaringBitmap {
     // Check immutable segment-level Filter Cache for repeated Term / Range / Exists filters.
-    if let Some(key) = filter_cache_key(query) {
+    // Always evaluate and cache over the full segment doc range (0..seg.doc_count), then intersect
+    // with `live` so narrowed `bool.filter` subsets or later deletions can never poison cache entries.
+    if let Some(key) = filter_cache_key(query, mapping) {
         let cache = global_filter_cache();
-        if let Some(cached) = cache.get(seg.segment_id, key) {
+        if let Some(cached) = cache.get(seg.cache_id, key) {
             counters.filter_cache_hits.fetch_add(1, AtomicOrd::Relaxed);
-            return (*cached).clone();
+            return &*cached & live;
         }
-        let computed = eval_filter_uncached(query, seg, mapping, now_ms, live, counters);
-        cache.insert(seg.segment_id, key, Arc::new(computed.clone()));
-        return computed;
+        let mut full_docs = RoaringBitmap::new();
+        full_docs.insert_range(0..seg.doc_count);
+        let full_bm = eval_filter_uncached(query, seg, mapping, now_ms, &full_docs, counters);
+        cache.insert(seg.cache_id, key, Arc::new(full_bm.clone()));
+        return full_bm & live;
     }
     eval_filter_uncached(query, seg, mapping, now_ms, live, counters)
 }
@@ -5122,5 +5154,199 @@ mod tests {
         .unwrap();
         assert_eq!(perc_resp.total_hits, 1);
         assert_eq!(perc_resp.hits[0].id, "rule1");
+    }
+
+    #[test]
+    fn test_filter_cache_isolation_subset_poisoning_now_math_and_pit_limits() {
+        let dir = tempdir().unwrap();
+        let engine = StorageEngine::open(NodeConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Cross-index segment_id=1 collision test (single-shard indices so both segs have segment_id=1)
+        let mut map = IndexMapping::default();
+        map.properties.insert(
+            "status".into(),
+            rs_schema::FieldMapping::simple(rs_schema::FieldType::Keyword),
+        );
+        map.properties.insert(
+            "tag".into(),
+            rs_schema::FieldMapping::simple(rs_schema::FieldType::Keyword),
+        );
+        map.properties.insert(
+            "price".into(),
+            rs_schema::FieldMapping::simple(rs_schema::FieldType::Long),
+        );
+        map.properties.insert(
+            "ts".into(),
+            rs_schema::FieldMapping::simple(rs_schema::FieldType::Date),
+        );
+        let one_shard = rs_storage::IndexSettings {
+            number_of_shards: 1,
+            ..Default::default()
+        };
+        engine
+            .create_index("cache_idx_a", Some(one_shard.clone()), Some(map.clone()), None)
+            .unwrap();
+        engine
+            .create_index("cache_idx_b", Some(one_shard), Some(map), None)
+            .unwrap();
+
+        // idx_a has 3 docs: doc0 (status=ok, tag=x, price=50), doc1 (status=ok, tag=y, price=50), doc2 (ts far future)
+        engine
+            .index_doc(
+                "cache_idx_a",
+                "a1".into(),
+                br#"{"status":"ok","tag":"x","price":50,"ts":1700000000000}"#.to_vec(),
+                None,
+                WriteOpType::Index,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        engine
+            .index_doc(
+                "cache_idx_a",
+                "a2".into(),
+                br#"{"status":"ok","tag":"y","price":50,"ts":1700000010000}"#.to_vec(),
+                None,
+                WriteOpType::Index,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        engine
+            .index_doc(
+                "cache_idx_a",
+                "a3".into(),
+                br#"{"status":"other","tag":"z","price":5,"ts":1700000100000}"#.to_vec(),
+                None,
+                WriteOpType::Index,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+
+        // idx_b has 2 docs: doc0 (status=err), doc1 (status=ok) -> BloomFilter won't prune status=ok,
+        // and segment_id is ALSO 1!
+        engine
+            .index_doc(
+                "cache_idx_b",
+                "b1".into(),
+                br#"{"status":"err","tag":"z","price":10,"ts":1700000000000}"#.to_vec(),
+                None,
+                WriteOpType::Index,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        engine
+            .index_doc(
+                "cache_idx_b",
+                "b2".into(),
+                br#"{"status":"ok","tag":"z","price":10,"ts":1700000000000}"#.to_vec(),
+                None,
+                WriteOpType::Index,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+
+        let idx_a = engine.resolve_indices("cache_idx_a").unwrap();
+        let idx_b = engine.resolve_indices("cache_idx_b").unwrap();
+
+        // Warm filter cache on idx_a with status=ok (matches doc_ids {0, 1})
+        let r_a = execute_search(
+            &idx_a,
+            &SearchRequest::from_es_json(&json!({
+                "query": { "constant_score": { "filter": { "term": { "status": "ok" } } } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r_a.total_hits, 2);
+
+        // Query idx_b with SAME filter status=ok -> MUST match ONLY b2 (1 hit), NOT {0, 1} from idx_a!
+        let r_b = execute_search(
+            &idx_b,
+            &SearchRequest::from_es_json(&json!({
+                "query": { "constant_score": { "filter": { "term": { "status": "ok" } } } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            r_b.total_hits, 1,
+            "SegmentFilterCache leaked idx_a segment_id=1 bitmap into idx_b!"
+        );
+        assert_eq!(r_b.hits[0].id, "b2");
+
+        // 2. Bool filter subset poisoning test on idx_a:
+        // First filter narrows live to {a1}, second range(price>=40) evaluates on narrowed subset
+        let _r_narrow = execute_search(
+            &idx_a,
+            &SearchRequest::from_es_json(&json!({
+                "query": {
+                    "bool": {
+                        "filter": [
+                            { "term": { "tag": "x" } },
+                            { "range": { "price": { "gte": 40 } } }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let r_price = execute_search(
+            &idx_a,
+            &SearchRequest::from_es_json(&json!({
+                "query": { "constant_score": { "filter": { "range": { "price": { "gte": 40 } } } } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            r_price.total_hits, 2,
+            "bool.filter subset poisoned standalone range filter cache!"
+        );
+
+        // 3. Relative `now` date math range must NOT stick stale in filter cache (a3 prevents zonemap prune)
+        let mut req_t1 = SearchRequest::from_es_json(&json!({
+            "query": { "constant_score": { "filter": { "range": { "ts": { "gte": "now-5s" } } } } }
+        }))
+        .unwrap();
+        req_t1.now_ms = 1_700_000_002_000; // matches a1, a2, a3 (3 hits)
+        let res_t1 = execute_search(&idx_a, &req_t1).unwrap();
+        assert_eq!(res_t1.total_hits, 3);
+
+        let mut req_t2 = SearchRequest::from_es_json(&json!({
+            "query": { "constant_score": { "filter": { "range": { "ts": { "gte": "now-5s" } } } } }
+        }))
+        .unwrap();
+        req_t2.now_ms = 1_700_000_020_000; // matches ONLY a3 (1 hit)
+        let res_t2 = execute_search(&idx_a, &req_t2).unwrap();
+        assert_eq!(
+            res_t2.total_hits, 1,
+            "relative `now` range query returned stale cached bitmap!"
+        );
+
+        // 4. Huge keep_alive_ms must NOT panic Instant + Duration, and PIT count must be bounded
+        let sm = crate::cache::SearchSessionManager::new();
+        let pit_id = sm.create_pit(&idx_a, u64::MAX);
+        assert!(sm.get_pit(&pit_id).is_ok());
+        for _ in 0..600 {
+            let _ = sm.create_pit(&idx_a, 60_000);
+        }
+        assert!(sm.active_pit_count() <= 512, "PIT count unbounded");
+        let scroll_id = sm.create_scroll(1, 1, 10, vec![json!({"_id":"1"})], 0, u64::MAX);
+        assert!(sm.next_scroll(&scroll_id, u64::MAX).is_ok());
     }
 }
