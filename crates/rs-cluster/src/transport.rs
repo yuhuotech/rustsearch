@@ -1,9 +1,10 @@
-use crate::coordinator::ClusterCoordinator;
+use crate::coordinator::{ClusterCoordinator, compute_transport_token};
 use crate::raft::{ClusterCommand, NodeDescriptor, RsTypeConfig};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
@@ -131,6 +132,50 @@ pub struct MaintenanceRpcReq {
     pub max_segments: usize,
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+async fn transport_auth_middleware(
+    State(coord): State<Arc<ClusterCoordinator>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let cfg = &coord.engine.config;
+    if let Some(cluster_hdr) = req
+        .headers()
+        .get("X-RustSearch-Cluster")
+        .and_then(|v| v.to_str().ok())
+    {
+        if cluster_hdr != cfg.cluster_name {
+            return (StatusCode::FORBIDDEN, "cluster name mismatch").into_response();
+        }
+    } else if cfg.security_enabled {
+        return (StatusCode::UNAUTHORIZED, "missing cluster transport header").into_response();
+    }
+
+    if cfg.security_enabled {
+        let expected = compute_transport_token(cfg);
+        let provided = req
+            .headers()
+            .get("X-RustSearch-Transport-Token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !ct_eq(provided.as_bytes(), expected.as_bytes()) {
+            return (StatusCode::UNAUTHORIZED, "invalid internal transport credentials")
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// Builds the internal node-to-node transport HTTP/2 RPC router (mounted on `transport_port`, default 9300).
 pub fn transport_router(coord: Arc<ClusterCoordinator>) -> Router {
     Router::new()
@@ -150,6 +195,11 @@ pub fn transport_router(coord: Arc<ClusterCoordinator>) -> Router {
         .route("/rpc/count", post(rpc_count))
         .route("/rpc/refresh", post(rpc_refresh))
         .route("/rpc/forcemerge", post(rpc_forcemerge))
+        .layer(middleware::from_fn_with_state(
+            coord.clone(),
+            transport_auth_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .with_state(coord)
 }
 
@@ -183,26 +233,53 @@ async fn rpc_raft_snapshot(
     (StatusCode::OK, serde_json::to_vec(&res).unwrap_or_default()).into_response()
 }
 
-async fn rpc_raft_join(State(coord): State<Arc<ClusterCoordinator>>, body: Bytes) -> Response {
+async fn rpc_raft_join(
+    State(coord): State<Arc<ClusterCoordinator>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let Ok(node) = serde_json::from_slice::<NodeDescriptor>(&body) else {
         return (StatusCode::BAD_REQUEST, "invalid join descriptor").into_response();
     };
-    // If we are not the Leader, forward join request to Leader!
+    let already_forwarded = headers.contains_key("X-RustSearch-Forwarded");
+    // If we are not the Leader, forward join request to Leader once (no forwarding loops).
     let metrics = coord.raft.metrics().borrow().clone();
     if let Some(leader_id) = metrics.current_leader {
         if leader_id != coord.node_id {
+            if already_forwarded {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "join forwarding loop: node is not leader",
+                )
+                    .into_response();
+            }
             if let Some(leader_node) = coord.store.state_snapshot().nodes.get(&leader_id) {
                 let url = format!(
                     "{}://{}/raft/join",
                     coord.transport_scheme(),
                     leader_node.transport_addr
                 );
-                if let Ok(r) = coord.rpc_client.post(&url).json(&node).send().await {
-                    let st = r.status();
-                    let b = r.bytes().await.unwrap_or_default();
-                    return (st, b).into_response();
-                }
+                return match coord
+                    .rpc_client
+                    .post(&url)
+                    .header("X-RustSearch-Forwarded", "1")
+                    .json(&node)
+                    .send()
+                    .await
+                {
+                    Ok(r) => {
+                        let st = r.status();
+                        let b = r.bytes().await.unwrap_or_default();
+                        (st, b).into_response()
+                    }
+                    Err(e) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("forward join to leader failed: {e}"),
+                    )
+                        .into_response(),
+                };
             }
+            return (StatusCode::SERVICE_UNAVAILABLE, "unknown leader address").into_response();
         }
     }
 
@@ -232,11 +309,16 @@ async fn rpc_raft_join(State(coord): State<Arc<ClusterCoordinator>>, body: Bytes
     (StatusCode::OK, "joined").into_response()
 }
 
-async fn rpc_raft_propose(State(coord): State<Arc<ClusterCoordinator>>, body: Bytes) -> Response {
+async fn rpc_raft_propose(
+    State(coord): State<Arc<ClusterCoordinator>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let Ok(cmd) = serde_json::from_slice::<ClusterCommand>(&body) else {
         return (StatusCode::BAD_REQUEST, "invalid cluster command").into_response();
     };
-    match coord.propose_command(cmd).await {
+    let already_forwarded = headers.contains_key("X-RustSearch-Forwarded");
+    match coord.propose_command_inner(cmd, already_forwarded).await {
         Ok(resp) => (StatusCode::OK, serde_json::to_vec(&resp).unwrap_or_default()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -313,23 +395,118 @@ async fn rpc_count(State(coord): State<Arc<ClusterCoordinator>>, body: Bytes) ->
 }
 
 async fn rpc_refresh(State(coord): State<Arc<ClusterCoordinator>>, body: Bytes) -> Response {
-    let req: MaintenanceRpcReq = serde_json::from_slice(&body).unwrap_or(MaintenanceRpcReq {
-        pattern: None,
-        max_segments: 1,
-    });
-    let res = coord.engine.refresh_indices(req.pattern.as_deref()).unwrap_or(0);
-    (StatusCode::OK, serde_json::to_vec(&res).unwrap_or_default()).into_response()
+    let req: MaintenanceRpcReq = if body.is_empty() {
+        MaintenanceRpcReq {
+            pattern: None,
+            max_segments: 1,
+        }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid refresh payload").into_response(),
+        }
+    };
+    match coord.engine.refresh_indices(req.pattern.as_deref()) {
+        Ok(res) => (StatusCode::OK, serde_json::to_vec(&res).unwrap_or_default()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn rpc_forcemerge(State(coord): State<Arc<ClusterCoordinator>>, body: Bytes) -> Response {
-    let req: MaintenanceRpcReq = serde_json::from_slice(&body).unwrap_or(MaintenanceRpcReq {
-        pattern: None,
-        max_segments: 1,
-    });
+    let req: MaintenanceRpcReq = if body.is_empty() {
+        MaintenanceRpcReq {
+            pattern: None,
+            max_segments: 1,
+        }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "invalid forcemerge payload").into_response();
+            }
+        }
+    };
     let _ = coord.engine.refresh_indices(req.pattern.as_deref());
-    let res = coord
+    match coord
         .engine
         .force_merge_indices(req.pattern.as_deref(), req.max_segments)
-        .unwrap_or(0);
-    (StatusCode::OK, serde_json::to_vec(&res).unwrap_or_default()).into_response()
+    {
+        Ok(res) => (StatusCode::OK, serde_json::to_vec(&res).unwrap_or_default()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rs_common::NodeConfig;
+    use rs_storage::StorageEngine;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn test_transport_enforces_auth_body_limit_and_rejects_malformed_maintenance() {
+        let dir = tempdir().unwrap();
+        let cfg = NodeConfig {
+            node_id: 1,
+            node_name: "sec-node-1".into(),
+            cluster_name: "sec-cluster".into(),
+            transport_port: 29511,
+            data_dir: dir.path().to_path_buf(),
+            security_enabled: true,
+            bootstrap_password: Some("cluster-secret-pw".into()),
+            ..Default::default()
+        };
+        let engine = Arc::new(StorageEngine::open(cfg).unwrap());
+        let coord = ClusterCoordinator::start(engine).await.unwrap();
+        let base = format!("http://{}", coord.self_desc.transport_addr);
+
+        // 1. Unauthenticated client hitting port 9300 must be rejected (401/403)
+        let raw_client = reqwest::Client::new();
+        let r_unauth = raw_client
+            .post(format!("{base}/rpc/shard_sync_all"))
+            .body(r#"{"index":"foo","shard_id":0}"#)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r_unauth.status() == reqwest::StatusCode::UNAUTHORIZED
+                || r_unauth.status() == reqwest::StatusCode::FORBIDDEN,
+            "expected 401/403 on unauthenticated 9300 RPC, got {}",
+            r_unauth.status()
+        );
+
+        // 2. Malformed JSON on /rpc/forcemerge and /rpc/refresh must return 400 (not silently merge all!)
+        let r_bad_fm = coord
+            .rpc_client
+            .post(format!("{base}/rpc/forcemerge"))
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_fm.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let r_bad_rf = coord
+            .rpc_client
+            .post(format!("{base}/rpc/refresh"))
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_rf.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. Payload > 2 MiB on internal RPC must NOT fail with 413 Payload Too Large
+        let big_payload = vec![b' '; 3 * 1024 * 1024];
+        let r_big = coord
+            .rpc_client
+            .post(format!("{base}/rpc/shard_write"))
+            .body(big_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            r_big.status(),
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            "internal transport RPC rejected >2 MiB body with 413"
+        );
+    }
 }

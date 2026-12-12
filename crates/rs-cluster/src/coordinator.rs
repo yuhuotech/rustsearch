@@ -133,18 +133,27 @@ impl ClusterCoordinator {
         {
             #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let tls_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_p, key_p)
-                .await
-                .map_err(|e| RsError::Internal(format!("transport TLS init failed: {e}")))?;
+            let tls_cfg = build_transport_server_tls(
+                cert_p,
+                key_p,
+                cfg.transport_tls_ca_path.as_deref(),
+            )?;
+            let std_listener = std::net::TcpListener::bind(t_addr)?;
+            std_listener.set_nonblocking(true)?;
             tokio::spawn(async move {
-                let _ = axum_server::bind_rustls(t_addr, tls_cfg)
+                if let Err(err) = axum_server::from_tcp_rustls(std_listener, tls_cfg)
                     .serve(t_router.into_make_service())
-                    .await;
+                    .await
+                {
+                    tracing::error!(error = %err, "transport TLS server exited with error");
+                }
             });
         } else {
             let listener = TcpListener::bind(t_addr).await?;
             tokio::spawn(async move {
-                let _ = axum::serve(listener, t_router).await;
+                if let Err(err) = axum::serve(listener, t_router).await {
+                    tracing::error!(error = %err, "transport HTTP server exited with error");
+                }
             });
         }
 
@@ -264,9 +273,22 @@ impl ClusterCoordinator {
 
     /// Submits a metadata command through OpenRaft (automatically forwards to Leader if called on a Follower).
     pub async fn propose_command(&self, cmd: ClusterCommand) -> Result<ClusterResponse> {
+        self.propose_command_inner(cmd, false).await
+    }
+
+    pub(crate) async fn propose_command_inner(
+        &self,
+        cmd: ClusterCommand,
+        already_forwarded: bool,
+    ) -> Result<ClusterResponse> {
         let metrics = self.raft.metrics().borrow().clone();
         if let Some(leader_id) = metrics.current_leader {
             if leader_id != self.node_id {
+                if already_forwarded {
+                    return Err(RsError::Internal(
+                        "raft propose forwarding loop detected: node is not current leader".into(),
+                    ));
+                }
                 if let Some(leader_desc) = self.store.state_snapshot().nodes.get(&leader_id) {
                     let url = format!(
                         "{}://{}/raft/propose",
@@ -276,6 +298,7 @@ impl ClusterCoordinator {
                     let resp = self
                         .rpc_client
                         .post(&url)
+                        .header("X-RustSearch-Forwarded", "1")
                         .json(&cmd)
                         .send()
                         .await
@@ -1726,6 +1749,82 @@ fn resolve_node_id(sm: &crate::raft::ClusterStateMachineData, name_or_id: &str) 
     )))
 }
 
+pub(crate) fn compute_transport_token(cfg: &NodeConfig) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let secret = cfg
+        .bootstrap_password
+        .as_deref()
+        .unwrap_or("rustsearch");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(b"rs-transport-v1:");
+    mac.update(cfg.cluster_name.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn build_transport_server_tls(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+    ca_path: Option<&std::path::Path>,
+) -> Result<axum_server::tls_rustls::RustlsConfig> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| RsError::Internal(format!("read transport cert pem failed: {e}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| RsError::Internal(format!("parse transport cert pem failed: {e}")))?;
+    if certs.is_empty() {
+        return Err(RsError::IllegalArgument(
+            "transport TLS cert file contains no certificates".into(),
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| RsError::Internal(format!("parse transport private key failed: {e}")))?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server_cfg = if let Some(ca_p) = ca_path {
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_p)
+            .map_err(|e| RsError::Internal(format!("read transport CA pem failed: {e}")))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| RsError::Internal(format!("parse transport CA pem failed: {e}")))?;
+        if ca_certs.is_empty() {
+            return Err(RsError::IllegalArgument(
+                "transport mTLS CA file contains no certificates".into(),
+            ));
+        }
+        for c in ca_certs {
+            roots
+                .add(c)
+                .map_err(|e| RsError::Internal(format!("add transport CA cert failed: {e}")))?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .map_err(|e| RsError::Internal(format!("build mTLS client verifier failed: {e}")))?;
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| RsError::Internal(format!("transport mTLS protocol versions failed: {e}")))?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| RsError::Internal(format!("build transport mTLS ServerConfig failed: {e}")))?
+    } else {
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| RsError::Internal(format!("transport TLS protocol versions failed: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| RsError::Internal(format!("build transport TLS ServerConfig failed: {e}")))?
+    };
+    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(
+        server_cfg,
+    )))
+}
+
 fn build_transport_client(cfg: &NodeConfig) -> Result<(reqwest::Client, bool)> {
     build_transport_client_with_timeout(cfg, Duration::from_secs(30))
 }
@@ -1734,8 +1833,28 @@ fn build_transport_client_with_timeout(
     cfg: &NodeConfig,
     timeout: Duration,
 ) -> Result<(reqwest::Client, bool)> {
+    if cfg.transport_tls_cert_path.is_some() != cfg.transport_tls_key_path.is_some() {
+        return Err(RsError::IllegalArgument(
+            "incomplete transport TLS config: both transport_tls_cert_path and transport_tls_key_path must be set".into(),
+        ));
+    }
+    if cfg.transport_tls_ca_path.is_some() && cfg.transport_tls_cert_path.is_none() {
+        return Err(RsError::IllegalArgument(
+            "incomplete transport mTLS config: transport_tls_ca_path requires transport cert and key".into(),
+        ));
+    }
     let use_tls = cfg.transport_tls_cert_path.is_some() && cfg.transport_tls_key_path.is_some();
-    let mut builder = reqwest::Client::builder().timeout(timeout);
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&cfg.cluster_name) {
+        default_headers.insert("X-RustSearch-Cluster", v);
+    }
+    let token = compute_transport_token(cfg);
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&token) {
+        default_headers.insert("X-RustSearch-Transport-Token", v);
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .default_headers(default_headers);
     if use_tls {
         if let Some(ca_path) = &cfg.transport_tls_ca_path {
             let ca_pem = std::fs::read(ca_path)?;
@@ -1745,18 +1864,18 @@ fn build_transport_client_with_timeout(
         } else if let Some(cert_path) = &cfg.transport_tls_cert_path {
             // Trust self-signed transport cert when no separate CA is provided
             let pem = std::fs::read(cert_path)?;
-            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
-                builder = builder.add_root_certificate(cert);
-            }
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|e| RsError::Internal(format!("invalid transport cert pem: {e}")))?;
+            builder = builder.add_root_certificate(cert);
         }
         if let (Some(cert_p), Some(key_p)) = (&cfg.transport_tls_cert_path, &cfg.transport_tls_key_path)
         {
             let mut combined = std::fs::read(cert_p)?;
             combined.push(b'\n');
             combined.extend_from_slice(&std::fs::read(key_p)?);
-            if let Ok(id) = reqwest::Identity::from_pem(&combined) {
-                builder = builder.identity(id);
-            }
+            let id = reqwest::Identity::from_pem(&combined)
+                .map_err(|e| RsError::Internal(format!("invalid transport client identity pem: {e}")))?;
+            builder = builder.identity(id);
         }
     }
     let client = builder
