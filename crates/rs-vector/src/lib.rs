@@ -1,9 +1,12 @@
+use bincode::Options;
 use rand::Rng;
 use roaring::RoaringBitmap;
 use rs_common::{DocId, Result, RsError, simd_cosine_f32, simd_dot_f32, simd_l2_sq_f32};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
+
+const MAX_HNSW_DESERIALIZE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SimilarityMetric {
@@ -34,11 +37,22 @@ impl SimilarityMetric {
     /// Converts raw distance into Elasticsearch-compatible positive relevance score (higher is better).
     #[inline]
     pub fn distance_to_es_score(&self, dist: f32) -> f32 {
+        if dist.is_nan() {
+            return 0.0;
+        }
         match self {
             SimilarityMetric::Cosine => ((2.0 - dist) * 0.5).max(0.0),
-            SimilarityMetric::L2Norm => 1.0 / (1.0 + dist.max(0.0)),
+            SimilarityMetric::L2Norm => {
+                if !dist.is_finite() {
+                    return 0.0;
+                }
+                1.0 / (1.0 + dist.max(0.0))
+            }
             SimilarityMetric::DotProduct => {
                 let dot = -dist;
+                if !dot.is_finite() {
+                    return if dot.is_sign_positive() { f32::MAX } else { 0.0 };
+                }
                 if dot >= 0.0 {
                     dot + 1.0
                 } else {
@@ -60,11 +74,17 @@ pub struct Sq8Quantizer {
 
 impl Sq8Quantizer {
     pub fn fit(dims: usize, vectors: &[&[f32]]) -> Self {
-        let mut mins = vec![f32::INFINITY; dims];
-        let mut maxs = vec![f32::NEG_INFINITY; dims];
+        let mut mins = vec![f64::INFINITY; dims];
+        let mut maxs = vec![f64::NEG_INFINITY; dims];
         for v in vectors {
+            if v.len() < dims {
+                continue;
+            }
             for i in 0..dims {
-                let x = v[i];
+                let x = v[i] as f64;
+                if !x.is_finite() {
+                    continue;
+                }
                 if x < mins[i] {
                     mins[i] = x;
                 }
@@ -73,22 +93,34 @@ impl Sq8Quantizer {
                 }
             }
         }
+        let mut out_mins = vec![0.0f32; dims];
         let mut scales = vec![1.0f32; dims];
         let mut inv_scales = vec![0.0f32; dims];
         for i in 0..dims {
             if !mins[i].is_finite() || !maxs[i].is_finite() {
-                mins[i] = 0.0;
+                out_mins[i] = 0.0;
                 scales[i] = 1.0;
                 inv_scales[i] = 0.0;
             } else {
                 let span = (maxs[i] - mins[i]).max(1e-8);
-                scales[i] = span / 255.0;
-                inv_scales[i] = 255.0 / span;
+                let scale = span / 255.0;
+                let inv_scale = 255.0 / span;
+                out_mins[i] = mins[i] as f32;
+                scales[i] = if scale.is_finite() && (scale as f32).is_finite() {
+                    scale as f32
+                } else {
+                    1.0
+                };
+                inv_scales[i] = if inv_scale.is_finite() && (inv_scale as f32).is_finite() {
+                    inv_scale as f32
+                } else {
+                    0.0
+                };
             }
         }
         Self {
             dims,
-            mins,
+            mins: out_mins,
             inv_scales,
             scales,
         }
@@ -98,7 +130,8 @@ impl Sq8Quantizer {
     pub fn quantize(&self, v: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.dims);
         for i in 0..self.dims {
-            let q = ((v[i] - self.mins[i]) * self.inv_scales[i]).clamp(0.0, 255.0);
+            let diff = (v[i] as f64) - (self.mins[i] as f64);
+            let q = (diff * (self.inv_scales[i] as f64)).clamp(0.0, 255.0);
             out.push(q.round() as u8);
         }
         out
@@ -109,7 +142,8 @@ impl Sq8Quantizer {
         out.clear();
         out.reserve(self.dims);
         for i in 0..self.dims {
-            out.push(self.mins[i] + (q[i] as f32) * self.scales[i]);
+            let val = (self.mins[i] as f64) + (q[i] as f64) * (self.scales[i] as f64);
+            out.push(val.clamp(f32::MIN as f64, f32::MAX as f64) as f32);
         }
     }
 }
@@ -144,7 +178,7 @@ struct HeapItem {
 
 impl PartialEq for HeapItem {
     fn eq(&self, other: &Self) -> bool {
-        self.node_idx == other.node_idx && self.dist == other.dist
+        self.node_idx == other.node_idx && self.dist.to_bits() == other.dist.to_bits()
     }
 }
 impl Eq for HeapItem {}
@@ -157,8 +191,7 @@ impl Ord for HeapItem {
     // Max-heap by distance (largest distance pops first -> ideal for keeping top-k closest)
     fn cmp(&self, other: &Self) -> Ordering {
         self.dist
-            .partial_cmp(&other.dist)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&other.dist)
             .then_with(|| self.node_idx.cmp(&other.node_idx))
     }
 }
@@ -195,9 +228,7 @@ impl HnswIndex {
         let m = 16usize;
         let ef_construction = 64usize;
 
-        let refs: Vec<&[f32]> = items.iter().map(|(_, v)| v.as_slice()).collect();
-        let quantizer = Sq8Quantizer::fit(dims, &refs);
-        let mut sq8_vectors = Vec::with_capacity(items.len() * dims);
+        // Validate all vector dimensions and finiteness before fitting quantizer.
         for (_, v) in items {
             if v.len() != dims {
                 return Err(RsError::MapperParsing(format!(
@@ -205,6 +236,21 @@ impl HnswIndex {
                     v.len()
                 )));
             }
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(RsError::MapperParsing(
+                    "dense_vector elements must be finite numbers".into(),
+                ));
+            }
+        }
+
+        let refs: Vec<&[f32]> = items.iter().map(|(_, v)| v.as_slice()).collect();
+        let quantizer = Sq8Quantizer::fit(dims, &refs);
+        let total_sq8 = items
+            .len()
+            .checked_mul(dims)
+            .ok_or_else(|| RsError::IllegalArgument("vector index size overflow".into()))?;
+        let mut sq8_vectors = Vec::with_capacity(total_sq8);
+        for (_, v) in items {
             sq8_vectors.extend_from_slice(&quantizer.quantize(v));
         }
 
@@ -295,7 +341,7 @@ impl HnswIndex {
                                 (index.dist_to_node(&nb_vec, other, &mut scratch), other)
                             })
                             .collect();
-                        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+                        scored.sort_by(|a, b| a.0.total_cmp(&b.0));
                         scored.truncate(max_conn);
                         index.nodes[nb as usize].layers[l] =
                             scored.into_iter().map(|(_, id)| id).collect();
@@ -385,7 +431,7 @@ impl HnswIndex {
         }
 
         let mut vec: Vec<HeapItem> = results.into_vec();
-        vec.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(Ordering::Equal));
+        vec.sort_by(|a, b| a.dist.total_cmp(&b.dist));
         vec
     }
 
@@ -405,15 +451,62 @@ impl HnswIndex {
                 query.len()
             )));
         }
+        if query.iter().any(|x| !x.is_finite()) {
+            return Err(RsError::IllegalArgument(
+                "knn query_vector must contain only finite numbers".into(),
+            ));
+        }
         let Some(mut ep) = self.entry_point else {
             return Ok(Vec::new());
         };
-        if k == 0 || allowed_docs.is_empty() {
+        if k == 0 || allowed_docs.is_empty() || self.nodes.is_empty() {
             return Ok(Vec::new());
         }
 
-        let ef = num_candidates.max(k * 2).max(32);
+        let k_capped = k.min(self.nodes.len()).min(10_000);
+        let ef = num_candidates
+            .min(100_000)
+            .max(k_capped.saturating_mul(2))
+            .max(32)
+            .min(self.nodes.len());
         let mut scratch = Vec::with_capacity(self.dims);
+
+        // Exact pre-filtered scan fallback when filter is highly selective or graph is small:
+        // guarantees 100% recall and avoids unbounded HNSW graph expansion trying to fill k.
+        let allowed_len = allowed_docs.len() as usize;
+        if allowed_len <= (k_capped.saturating_mul(8)).max(64)
+            || (allowed_len * 20 <= self.nodes.len() && self.nodes.len() <= 100_000)
+        {
+            let mut best = BinaryHeap::<HeapItem>::with_capacity(k_capped + 1);
+            for (idx, node) in self.nodes.iter().enumerate() {
+                if !allowed_docs.contains(node.doc_id) {
+                    continue;
+                }
+                let d = self.dist_to_node(query, idx as u32, &mut scratch);
+                let item = HeapItem {
+                    dist: d,
+                    node_idx: idx as u32,
+                };
+                if best.len() < k_capped {
+                    best.push(item);
+                } else if let Some(worst) = best.peek() {
+                    if d.total_cmp(&worst.dist) == Ordering::Less {
+                        best.pop();
+                        best.push(item);
+                    }
+                }
+            }
+            let mut results: Vec<HeapItem> = best.into_vec();
+            results.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+            return Ok(results
+                .into_iter()
+                .map(|item| {
+                    let doc_id = self.nodes[item.node_idx as usize].doc_id;
+                    (doc_id, self.metric.distance_to_es_score(item.dist))
+                })
+                .collect());
+        }
+
         let mut cur_dist = self.dist_to_node(query, ep, &mut scratch);
 
         for l in (1..=self.max_level).rev() {
@@ -434,7 +527,7 @@ impl HnswIndex {
         }
 
         // Filtered search at layer 0: allow traversing filtered-out bridge nodes so graph connectivity holds.
-        let mut visited = HashSet::with_capacity(ef * 2);
+        let mut visited = HashSet::with_capacity(ef.saturating_mul(2).min(self.nodes.len()));
         let mut candidates = BinaryHeap::<MinHeapItem>::new();
         let mut best = BinaryHeap::<HeapItem>::new();
 
@@ -451,7 +544,8 @@ impl HnswIndex {
             });
         }
 
-        let max_expansions = (ef * 8).max(512).min(self.nodes.len() * 2);
+        let max_expansions = (ef.saturating_mul(8)).max(512).min(self.nodes.len().saturating_mul(2));
+        let hard_expansion_cap = (max_expansions.saturating_mul(4)).min(self.nodes.len());
         let mut expansions = 0usize;
 
         while let Some(MinHeapItem(cur)) = candidates.pop() {
@@ -460,7 +554,9 @@ impl HnswIndex {
                 break;
             }
             expansions += 1;
-            if expansions > max_expansions && best.len() >= k {
+            if (expansions > max_expansions && best.len() >= k_capped)
+                || expansions > hard_expansion_cap
+            {
                 break;
             }
             for &nb in &self.nodes[cur.node_idx as usize].layers[0] {
@@ -488,8 +584,8 @@ impl HnswIndex {
         }
 
         let mut results: Vec<HeapItem> = best.into_vec();
-        results.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(Ordering::Equal));
-        results.truncate(k);
+        results.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        results.truncate(k_capped);
 
         Ok(results
             .into_iter()
@@ -506,8 +602,86 @@ impl HnswIndex {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        bincode::deserialize(bytes)
-            .map_err(|e| RsError::CorruptData(format!("hnsw deserialize error: {e}")))
+        let idx: Self = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_HNSW_DESERIALIZE_BYTES)
+            .deserialize(bytes)
+            .map_err(|e| RsError::CorruptData(format!("hnsw deserialize error: {e}")))?;
+        idx.validate_invariants()?;
+        Ok(idx)
+    }
+
+    fn validate_invariants(&self) -> Result<()> {
+        if self.dims == 0 {
+            return Err(RsError::CorruptData("hnsw dims is zero".into()));
+        }
+        if self.quantizer.dims != self.dims
+            || self.quantizer.mins.len() != self.dims
+            || self.quantizer.scales.len() != self.dims
+            || self.quantizer.inv_scales.len() != self.dims
+        {
+            return Err(RsError::CorruptData(
+                "hnsw quantizer dimension mismatch".into(),
+            ));
+        }
+        if self.quantizer.mins.iter().any(|x| !x.is_finite())
+            || self.quantizer.scales.iter().any(|x| !x.is_finite())
+            || self.quantizer.inv_scales.iter().any(|x| !x.is_finite())
+        {
+            return Err(RsError::CorruptData(
+                "hnsw quantizer contains non-finite parameters".into(),
+            ));
+        }
+        let expected_sq8 = self
+            .nodes
+            .len()
+            .checked_mul(self.dims)
+            .ok_or_else(|| RsError::CorruptData("hnsw sq8 buffer size overflow".into()))?;
+        if self.sq8_vectors.len() != expected_sq8 {
+            return Err(RsError::CorruptData(format!(
+                "hnsw sq8 vector buffer length mismatch: expected {expected_sq8}, got {}",
+                self.sq8_vectors.len()
+            )));
+        }
+        if let Some(ep) = self.entry_point {
+            let ep_i = ep as usize;
+            if ep_i >= self.nodes.len() {
+                return Err(RsError::CorruptData(format!(
+                    "hnsw entry_point {ep_i} out of bounds ({})",
+                    self.nodes.len()
+                )));
+            }
+            if self.max_level >= self.nodes[ep_i].layers.len() {
+                return Err(RsError::CorruptData(format!(
+                    "hnsw max_level {} exceeds entry_point layers ({})",
+                    self.max_level,
+                    self.nodes[ep_i].layers.len()
+                )));
+            }
+        } else if !self.nodes.is_empty() {
+            return Err(RsError::CorruptData(
+                "hnsw has nodes but missing entry_point".into(),
+            ));
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.layers.is_empty() {
+                return Err(RsError::CorruptData(format!(
+                    "hnsw node {i} has empty layers"
+                )));
+            }
+            for (l, nbs) in node.layers.iter().enumerate() {
+                for &nb in nbs {
+                    let nb_i = nb as usize;
+                    if nb_i >= self.nodes.len() || l >= self.nodes[nb_i].layers.len() {
+                        return Err(RsError::CorruptData(format!(
+                            "hnsw node {i} layer {l} has invalid neighbor {nb_i}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -537,5 +711,55 @@ mod tests {
         allowed.remove(42);
         let filtered = loaded.search(&items[42].1, 3, 50, &allowed).unwrap();
         assert!(filtered.iter().all(|(d, _)| *d != 42));
+    }
+
+    #[test]
+    fn test_hnsw_validation_sq8_overflow_nan_corrupt_and_selective_filter() {
+        // 1. Short vector (< dims) must return Err, never panic inside Sq8Quantizer::fit
+        let bad_items = vec![(0u32, vec![1.0_f32, 2.0])];
+        assert!(HnswIndex::build(4, SimilarityMetric::Cosine, &bad_items).is_err());
+
+        // 2. Non-finite vector element must be rejected at build time
+        let nan_items = vec![(0u32, vec![1.0_f32, f32::NAN, 0.0, 0.0])];
+        assert!(HnswIndex::build(4, SimilarityMetric::L2Norm, &nan_items).is_err());
+
+        // 3. Large range [-3e38, 3e38] must not overflow SQ8 span to Inf/NaN
+        let wide_items = vec![
+            (0u32, vec![-3e38_f32, 0.0]),
+            (1u32, vec![3e38_f32, 0.0]),
+        ];
+        let wide_idx = HnswIndex::build(2, SimilarityMetric::L2Norm, &wide_items).unwrap();
+        let mut all2 = RoaringBitmap::new();
+        all2.insert_range(0..2);
+        let hits = wide_idx.search(&[3e38_f32, 0.0], 2, 16, &all2).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|(_, s)| s.is_finite()), "scores had NaN/Inf: {hits:?}");
+
+        // 4. NaN query vector must be rejected instead of scoring 1.0 under L2
+        assert!(
+            wide_idx.search(&[f32::NAN, 0.0], 2, 16, &all2).is_err(),
+            "NaN query vector was accepted"
+        );
+
+        // 5. Corrupted serialized HNSW with out-of-bounds neighbor index must fail from_bytes
+        let mut bad_idx = wide_idx.clone();
+        bad_idx.nodes[0].layers[0].push(9999);
+        let bad_bytes = bad_idx.to_bytes().unwrap();
+        assert!(
+            HnswIndex::from_bytes(&bad_bytes).is_err(),
+            "corrupted HNSW neighbor index passed from_bytes"
+        );
+
+        // 6. Highly selective filter (only 1 allowed doc out of 200) must return exact match
+        let mut items = Vec::new();
+        for i in 0..200u32 {
+            items.push((i, vec![(i as f32) * 0.01, 1.0, 0.5, 0.25]));
+        }
+        let idx = HnswIndex::build(4, SimilarityMetric::L2Norm, &items).unwrap();
+        let mut one = RoaringBitmap::new();
+        one.insert(199);
+        let res = idx.search(&items[199].1, 5, 16, &one).unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].0, 199);
     }
 }
