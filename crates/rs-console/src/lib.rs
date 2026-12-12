@@ -1,9 +1,10 @@
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
-use rs_protocol::AppState;
+use rs_protocol::{AppState, security_auth_middleware};
 use rust_embed::RustEmbed;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use std::collections::BTreeMap;
 #[folder = "../../console-ui/dist/"]
 struct ConsoleAssets;
 
-pub fn console_router() -> Router<AppState> {
+pub fn console_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/_ui", get(|| async { Redirect::temporary("/_ui/") }))
         .route("/_ui/", get(serve_index))
@@ -23,6 +24,7 @@ pub fn console_router() -> Router<AppState> {
         .route("/_ui/api/security", get(api_security))
         .route("/_ui/api/slow_queries", get(api_slow_queries))
         .route("/_ui/{*path}", get(serve_asset))
+        .layer(middleware::from_fn_with_state(state, security_auth_middleware))
 }
 
 async fn api_overview(State(state): State<AppState>) -> Response {
@@ -34,6 +36,33 @@ async fn api_overview(State(state): State<AppState>) -> Response {
     let disk_size_bytes: u64 = stats.iter().map(|s| s.disk_size_bytes).sum();
     let cfg = &state.engine.config;
     let nodes = state.coord.cluster_nodes();
+    let sm = state.coord.store.state_snapshot();
+    let dead = state.coord.unreachable_nodes.read().clone();
+    let mut unassigned_primaries = 0usize;
+    let mut unassigned_replicas = 0usize;
+    for h in state.engine.resolve_indices("_all").unwrap_or_default() {
+        let desired_replicas = h.settings.read().number_of_replicas as usize;
+        if let Some(rmap) = sm.shard_routing.get(&h.name) {
+            for a in rmap.values() {
+                if dead.contains(&a.primary_node) {
+                    unassigned_primaries += 1;
+                }
+                let live_replicas = a
+                    .replica_nodes
+                    .iter()
+                    .filter(|nid| !dead.contains(nid))
+                    .count();
+                unassigned_replicas += desired_replicas.saturating_sub(live_replicas);
+            }
+        }
+    }
+    let cluster_status = if unassigned_primaries > 0 {
+        "red"
+    } else if unassigned_replicas > 0 {
+        "yellow"
+    } else {
+        "green"
+    };
 
     json_resp(json!({
         "cluster_name": cfg.cluster_name,
@@ -44,7 +73,7 @@ async fn api_overview(State(state): State<AppState>) -> Response {
         "leader_node_id": state.coord.current_leader_id(),
         "es_compat_version": "8.15.0",
         "engine_version": env!("CARGO_PKG_VERSION"),
-        "status": "green",
+        "status": cluster_status,
         "simd": state.simd,
         "security_enabled": state.security.enabled,
         "cold_store_configured": state.coord.cold_store.is_some(),

@@ -156,6 +156,9 @@ pub async fn security_auth_middleware(
 }
 
 fn classify_request_privilege(method: &Method, path: &str) -> (Option<String>, ActionPrivilege) {
+    if path == "/_ui/api/security" || path.starts_with("/_ui/api/security/") {
+        return (None, ActionPrivilege::ClusterAdmin);
+    }
     if path.starts_with("/_security") && path != "/_security/_authenticate" {
         return (None, ActionPrivilege::ClusterAdmin);
     }

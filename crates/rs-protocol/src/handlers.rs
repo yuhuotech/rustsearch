@@ -77,35 +77,73 @@ async fn cluster_health_impl(
     let handles = state
         .engine
         .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
-    let active_primary_shards: usize = handles.iter().map(|h| h.shards.len()).sum();
     let sm = state.coord.store.state_snapshot();
+    let dead = state.coord.unreachable_nodes.read().clone();
+    let mut active_primary_shards = 0usize;
     let mut active_shards = 0usize;
+    let mut unassigned_primary_shards = 0usize;
+    let mut unassigned_replica_shards = 0usize;
+
     for h in &handles {
+        let desired_replicas = h.settings.read().number_of_replicas as usize;
         if let Some(rmap) = sm.shard_routing.get(&h.name) {
             for a in rmap.values() {
-                active_shards += 1 + a.replica_nodes.len();
+                if dead.contains(&a.primary_node) {
+                    unassigned_primary_shards += 1;
+                } else {
+                    active_primary_shards += 1;
+                    active_shards += 1;
+                }
+                let live_replicas = a
+                    .replica_nodes
+                    .iter()
+                    .filter(|nid| !dead.contains(nid))
+                    .count();
+                active_shards += live_replicas;
+                unassigned_replica_shards += desired_replicas.saturating_sub(live_replicas);
             }
         } else {
+            active_primary_shards += h.shards.len();
             active_shards += h.shards.len();
         }
     }
+    let unassigned_shards = unassigned_primary_shards + unassigned_replica_shards;
+    let total_expected = active_shards + unassigned_shards;
+    let status = if unassigned_primary_shards > 0 {
+        "red"
+    } else if unassigned_replica_shards > 0 {
+        "yellow"
+    } else {
+        "green"
+    };
+    let active_pct = if total_expected == 0 {
+        100.0
+    } else {
+        (active_shards as f64 / total_expected as f64) * 100.0
+    };
     let node_count = state.coord.cluster_nodes().len();
+    let live_data_nodes = state
+        .coord
+        .cluster_nodes()
+        .into_iter()
+        .filter(|n| !dead.contains(&n.node_id))
+        .count();
     Ok(es_ok(json!({
         "cluster_name": state.engine.config.cluster_name,
-        "status": "green",
+        "status": status,
         "timed_out": false,
         "number_of_nodes": node_count,
-        "number_of_data_nodes": node_count,
+        "number_of_data_nodes": live_data_nodes,
         "active_primary_shards": active_primary_shards,
         "active_shards": active_shards,
         "relocating_shards": 0,
         "initializing_shards": 0,
-        "unassigned_shards": 0,
+        "unassigned_shards": unassigned_shards,
         "delayed_unassigned_shards": 0,
         "number_of_pending_tasks": 0,
         "number_of_in_flight_fetch": 0,
         "task_max_waiting_in_queue_millis": 0,
-        "active_shards_percent_as_number": 100.0
+        "active_shards_percent_as_number": active_pct
     })))
 }
 

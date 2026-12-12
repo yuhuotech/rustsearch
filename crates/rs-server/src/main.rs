@@ -183,11 +183,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.default_shards = s.max(1);
     }
     if let Some(w) = args.wal_sync {
-        cfg.wal_sync_mode = match w.to_lowercase().as_str() {
-            "always" => WalSyncMode::Always,
-            "none" => WalSyncMode::None,
-            _ => WalSyncMode::GroupCommit,
-        };
+        cfg.wal_sync_mode = parse_wal_sync_mode(&w)?;
     }
     if let Some(cs) = args.cold_store {
         cfg.cold_store_uri = Some(cs);
@@ -229,6 +225,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.slow_query_threshold_ms = sq;
     }
 
+    validate_tls_config(&cfg)?;
+
     let simd = SimdCapabilities::detect();
     let engine = Arc::new(StorageEngine::open(cfg.clone())?);
     let coord = ClusterCoordinator::start(engine.clone()).await?;
@@ -266,29 +264,39 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = console_router()
-        .merge(es_router(state.clone()))
-        .with_state(state.clone())
-        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
-        .layer(RequestDecompressionLayer::new())
-        .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive());
+    let app = build_http_app(state.clone());
 
     let bind_addr: SocketAddr = format!("{}:{}", cfg.http_host, cfg.http_port).parse()?;
     let tls_enabled = cfg.tls_cert_path.is_some() && cfg.tls_key_path.is_some();
     let scheme = if tls_enabled { "https" } else { "http" };
+    let tls_cfg = if let (Some(cert), Some(key)) = (&cfg.tls_cert_path, &cfg.tls_key_path) {
+        Some(RustlsConfig::from_pem_file(cert, key).await?)
+    } else {
+        None
+    };
 
     if let Some(cp) = cfg.console_port {
-        let c_app = console_router()
-            .merge(es_router(state.clone()))
-            .with_state(state)
-            .layer(CorsLayer::permissive());
+        let c_app = build_http_app(state);
         let c_addr: SocketAddr = format!("{}:{}", cfg.http_host, cp).parse()?;
-        let c_listener = TcpListener::bind(c_addr).await?;
-        tracing::info!("Dedicated Console listening on http://127.0.0.1:{cp}/_ui");
-        tokio::spawn(async move {
-            let _ = axum::serve(c_listener, c_app).await;
-        });
+        if let Some(c_tls) = tls_cfg.clone() {
+            tracing::info!("Dedicated Console listening on https://127.0.0.1:{cp}/_ui");
+            tokio::spawn(async move {
+                if let Err(err) = axum_server::bind_rustls(c_addr, c_tls)
+                    .serve(c_app.into_make_service())
+                    .await
+                {
+                    tracing::error!(error = %err, "Dedicated HTTPS console server exited with error");
+                }
+            });
+        } else {
+            let c_listener = TcpListener::bind(c_addr).await?;
+            tracing::info!("Dedicated Console listening on http://127.0.0.1:{cp}/_ui");
+            tokio::spawn(async move {
+                if let Err(err) = axum::serve(c_listener, c_app).await {
+                    tracing::error!(error = %err, "Dedicated HTTP console server exited with error");
+                }
+            });
+        }
     }
 
     tracing::info!("================================================================");
@@ -313,8 +321,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("  Prometheus Metrics: {}://127.0.0.1:{}/_metrics", scheme, cfg.http_port);
     tracing::info!("================================================================");
 
-    if let (Some(cert), Some(key)) = (&cfg.tls_cert_path, &cfg.tls_key_path) {
-        let tls_cfg = RustlsConfig::from_pem_file(cert, key).await?;
+    if let Some(tls_cfg) = tls_cfg {
         let handle = axum_server::Handle::new();
         let shutdown_handle = handle.clone();
         let shutdown_engine = engine.clone();
@@ -361,5 +368,158 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+fn build_http_app(state: AppState) -> axum::Router {
+    console_router(state.clone())
+        .merge(es_router(state.clone()))
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+        .layer(RequestDecompressionLayer::new())
+        .layer(CompressionLayer::new())
+        .layer(CorsLayer::permissive())
+}
+
+fn parse_wal_sync_mode(raw: &str) -> anyhow::Result<WalSyncMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "always" => Ok(WalSyncMode::Always),
+        "none" => Ok(WalSyncMode::None),
+        "group_commit" => Ok(WalSyncMode::GroupCommit),
+        other => anyhow::bail!(
+            "invalid --wal-sync value '{other}' (expected one of: group_commit, always, none)"
+        ),
+    }
+}
+
+fn validate_tls_config(cfg: &NodeConfig) -> anyhow::Result<()> {
+    if cfg.tls_cert_path.is_some() != cfg.tls_key_path.is_some() {
+        anyhow::bail!(
+            "incomplete HTTP TLS configuration: both --tls-cert and --tls-key must be set together"
+        );
+    }
+    if cfg.transport_tls_cert_path.is_some() != cfg.transport_tls_key_path.is_some() {
+        anyhow::bail!(
+            "incomplete transport TLS configuration: both --transport-tls-cert and --transport-tls-key must be set together"
+        );
+    }
+    if cfg.transport_tls_ca_path.is_some() && cfg.transport_tls_cert_path.is_none() {
+        anyhow::bail!(
+            "incomplete transport mTLS configuration: --transport-tls-ca requires --transport-tls-cert and --transport-tls-key"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn raw_http_status(addr: SocketAddr, path: &str, auth: Option<&str>) -> u16 {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(a) = auth {
+            req.push_str(&format!("Authorization: {a}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf);
+        head.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_validate_tls_and_wal_sync_fail_fast() {
+        assert!(parse_wal_sync_mode("group_commit").is_ok());
+        assert!(parse_wal_sync_mode("always").is_ok());
+        assert!(parse_wal_sync_mode("none").is_ok());
+        assert!(parse_wal_sync_mode("sync").is_err());
+
+        let mut cfg = NodeConfig::default();
+        assert!(validate_tls_config(&cfg).is_ok());
+        cfg.tls_cert_path = Some(PathBuf::from("/tmp/cert.pem"));
+        assert!(validate_tls_config(&cfg).is_err());
+        cfg.tls_key_path = Some(PathBuf::from("/tmp/key.pem"));
+        assert!(validate_tls_config(&cfg).is_ok());
+        cfg.transport_tls_ca_path = Some(PathBuf::from("/tmp/ca.pem"));
+        assert!(validate_tls_config(&cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_console_api_enforces_auth_and_admin_rbac() {
+        let dir = std::env::temp_dir().join(format!(
+            "rs_console_auth_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = NodeConfig {
+            data_dir: dir.clone(),
+            transport_port: 29451,
+            security_enabled: true,
+            bootstrap_password: Some("adminpass".into()),
+            ..Default::default()
+        };
+        let engine = Arc::new(StorageEngine::open(cfg).unwrap());
+        let coord = ClusterCoordinator::start(engine).await.unwrap();
+        let security =
+            Arc::new(SecurityManager::open(&dir, true, Some("adminpass")).unwrap());
+        security
+            .upsert_user(
+                "bob".into(),
+                "bobpass".into(),
+                vec!["reader".into()],
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        let telemetry = Arc::new(Telemetry::new(100));
+        let state = AppState::new(coord, security, telemetry);
+        let app = build_http_app(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Unauthenticated requests to /_ui/api/* must be rejected with 401
+        assert_eq!(raw_http_status(addr, "/_ui/api/security", None).await, 401);
+        assert_eq!(raw_http_status(addr, "/_ui/api/overview", None).await, 401);
+
+        // Reader (bob:bobpass -> Ym9iOmJvYnBhc3M=) can view overview, NOT security panel
+        let bob_auth = "Basic Ym9iOmJvYnBhc3M=";
+        assert_eq!(
+            raw_http_status(addr, "/_ui/api/overview", Some(bob_auth)).await,
+            200
+        );
+        assert_eq!(
+            raw_http_status(addr, "/_ui/api/security", Some(bob_auth)).await,
+            403
+        );
+
+        // Superuser (elastic:adminpass -> ZWxhc3RpYzphZG1pbnBhc3M=) can view security panel
+        let admin_auth = "Basic ZWxhc3RpYzphZG1pbnBhc3M=";
+        assert_eq!(
+            raw_http_status(addr, "/_ui/api/security", Some(admin_auth)).await,
+            200
+        );
+
+        // Static UI entry remains reachable without credentials so login dialog can load
+        let ui_status = raw_http_status(addr, "/_ui/", None).await;
+        assert!(ui_status == 200 || ui_status == 404);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
