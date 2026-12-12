@@ -37,7 +37,13 @@ impl CircuitBreaker {
         }
         let mut current = self.used_bytes.load(Ordering::Relaxed);
         loop {
-            let next = current.saturating_add(bytes);
+            let Some(next) = current.checked_add(bytes) else {
+                self.tripped_count.fetch_add(1, Ordering::Relaxed);
+                return Err(RsError::CircuitBreaking(format!(
+                    "[{context}] data too large, requesting [+{bytes}] bytes overflows circuit breaker limit [{}] bytes",
+                    self.limit_bytes
+                )));
+            };
             if next > self.limit_bytes {
                 self.tripped_count.fetch_add(1, Ordering::Relaxed);
                 return Err(RsError::CircuitBreaking(format!(
@@ -80,9 +86,10 @@ pub struct MemoryReservation {
 
 impl MemoryReservation {
     pub fn grow(&mut self, additional: usize, context: &str) -> Result<()> {
-        let extra = self.breaker.reserve(additional, context)?;
+        let mut extra = self.breaker.reserve(additional, context)?;
         self.bytes += extra.bytes;
-        std::mem::forget(extra);
+        extra.bytes = 0;
+        drop(extra);
         Ok(())
     }
 }
@@ -113,5 +120,22 @@ mod tests {
         // Automatically released on drop
         assert_eq!(cb.stats().used_bytes, 0);
         assert!(cb.reserve(12 * 1024 * 1024, "agg").is_ok());
+    }
+
+    #[test]
+    fn test_memory_reservation_grow_does_not_leak_arc() {
+        let cb = CircuitBreaker::new(32 * 1024 * 1024);
+        assert_eq!(Arc::strong_count(&cb), 1);
+        {
+            let mut g = cb.reserve(1024, "test").unwrap();
+            assert_eq!(Arc::strong_count(&cb), 2);
+            for _ in 0..10 {
+                g.grow(1024, "test").unwrap();
+            }
+            assert_eq!(Arc::strong_count(&cb), 2, "grow leaked Arc strong count");
+            assert_eq!(cb.stats().used_bytes, 11 * 1024);
+        }
+        assert_eq!(Arc::strong_count(&cb), 1);
+        assert_eq!(cb.stats().used_bytes, 0);
     }
 }

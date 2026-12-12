@@ -3253,7 +3253,7 @@ fn eval_term_bitmap(
             let mut out = RoaringBitmap::new();
             if let Some(bcol) = seg.bool_column(field) {
                 for d in live.iter() {
-                    if bcol.get(d) == Some(*b) {
+                    if bcol.contains(d, *b) {
                         out.insert(d);
                     }
                 }

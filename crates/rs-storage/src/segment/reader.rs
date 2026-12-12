@@ -1,4 +1,5 @@
 use crate::segment::format::*;
+use bincode::Options;
 use fst::Map;
 use hashbrown::HashMap;
 use memmap2::Mmap;
@@ -11,10 +12,36 @@ use rs_vector::HnswIndex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xxhash_rust::xxh3::xxh3_64;
+
+const MAX_STORE_BLOCK_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_VECTOR_SECTION_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DECODE_POSITIONS_PER_BLOCK: usize = 2_000_000;
+
+fn checked_section_range(
+    total_len: usize,
+    off: u64,
+    len: u64,
+    min_off: usize,
+    section: &str,
+) -> Result<(usize, usize)> {
+    let start = usize::try_from(off)
+        .map_err(|_| RsError::CorruptData(format!("{section} offset overflow: {off}")))?;
+    let length = usize::try_from(len)
+        .map_err(|_| RsError::CorruptData(format!("{section} length overflow: {len}")))?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| RsError::CorruptData(format!("{section} range overflow")))?;
+    if (length > 0 && start < min_off) || end > total_len {
+        return Err(RsError::CorruptData(format!(
+            "{section} range [{start}..{end}] out of bounds (file len {total_len})"
+        )));
+    }
+    Ok((start, end))
+}
 
 #[derive(Debug, Deserialize)]
 struct FieldDirItem {
@@ -118,10 +145,26 @@ impl<'a> PostingCursor<'a> {
         let tf_bytes_len = u32::from_le_bytes(d[15..19].try_into().unwrap());
         let pos_bytes_len = u32::from_le_bytes(d[19..23].try_into().unwrap());
 
-        let doc_start = self.pos + 23;
-        let tf_start = doc_start + doc_bytes_len as usize;
-        let pos_start = tf_start + tf_bytes_len as usize;
-        let block_end = pos_start + pos_bytes_len as usize;
+        let Some(doc_start) = self.pos.checked_add(23) else {
+            self.current_header = None;
+            return None;
+        };
+        let Some(tf_start) = doc_start.checked_add(doc_bytes_len as usize) else {
+            self.current_header = None;
+            return None;
+        };
+        let Some(pos_start) = tf_start.checked_add(tf_bytes_len as usize) else {
+            self.current_header = None;
+            return None;
+        };
+        let Some(block_end) = pos_start.checked_add(pos_bytes_len as usize) else {
+            self.current_header = None;
+            return None;
+        };
+        if block_end > self.data.len() {
+            self.current_header = None;
+            return None;
+        }
 
         self.current_doc_slice = &self.data[doc_start..tf_start];
         self.current_tf_slice = &self.data[tf_start..pos_start];
@@ -189,7 +232,7 @@ impl<'a> PostingCursor<'a> {
         }
         let mut counts = Vec::with_capacity(n);
         let consumed = decode_u32_bitpack(self.current_pos_slice, n, &mut counts);
-        if consumed + 4 > self.current_pos_slice.len() {
+        if consumed == 0 || consumed.saturating_add(4) > self.current_pos_slice.len() {
             return vec![Vec::new(); n];
         }
         let total_pos = u32::from_le_bytes(
@@ -197,21 +240,26 @@ impl<'a> PostingCursor<'a> {
                 .try_into()
                 .unwrap(),
         ) as usize;
-        let mut flat = Vec::with_capacity(total_pos);
-        decode_u32_bitpack(&self.current_pos_slice[consumed + 4..], total_pos, &mut flat);
+        if total_pos > MAX_DECODE_POSITIONS_PER_BLOCK {
+            return vec![Vec::new(); n];
+        }
+        let mut flat = Vec::with_capacity(total_pos.min(4096));
+        let pos_consumed =
+            decode_u32_bitpack(&self.current_pos_slice[consumed + 4..], total_pos, &mut flat);
+        if total_pos > 0 && pos_consumed == 0 {
+            return vec![Vec::new(); n];
+        }
 
         let mut res = Vec::with_capacity(n);
         let mut cursor = 0usize;
         for c in counts {
-            let cnt = c as usize;
+            let cnt = (c as usize).min(flat.len().saturating_sub(cursor));
             let mut list = Vec::with_capacity(cnt);
             let mut prev = 0u32;
             for _ in 0..cnt {
-                if cursor < flat.len() {
-                    prev += flat[cursor];
-                    list.push(prev);
-                    cursor += 1;
-                }
+                prev = prev.saturating_add(flat[cursor]);
+                list.push(prev);
+                cursor += 1;
             }
             res.push(list);
         }
@@ -259,7 +307,7 @@ impl<'a> I64ColumnView<'a> {
                 }
                 let start = u32::from_le_bytes(offsets[idx * 4..idx * 4 + 4].try_into().unwrap()) as usize;
                 let end = u32::from_le_bytes(offsets[(idx + 1) * 4..(idx + 1) * 4 + 4].try_into().unwrap()) as usize;
-                if start == end {
+                if start >= end || end.saturating_mul(8) > values.len() {
                     return None;
                 }
                 let o = start * 8;
@@ -292,6 +340,9 @@ impl<'a> I64ColumnView<'a> {
                 }
                 let start = u32::from_le_bytes(offsets[idx * 4..idx * 4 + 4].try_into().unwrap()) as usize;
                 let end = u32::from_le_bytes(offsets[(idx + 1) * 4..(idx + 1) * 4 + 4].try_into().unwrap()) as usize;
+                if start > end || end.saturating_mul(8) > values.len() {
+                    return;
+                }
                 for pos in start..end {
                     let o = pos * 8;
                     f(i64::from_le_bytes(values[o..o + 8].try_into().unwrap()));
@@ -341,7 +392,7 @@ impl<'a> F64ColumnView<'a> {
                 }
                 let start = u32::from_le_bytes(offsets[idx * 4..idx * 4 + 4].try_into().unwrap()) as usize;
                 let end = u32::from_le_bytes(offsets[(idx + 1) * 4..(idx + 1) * 4 + 4].try_into().unwrap()) as usize;
-                if start == end {
+                if start >= end || end.saturating_mul(8) > values.len() {
                     return None;
                 }
                 let o = start * 8;
@@ -374,6 +425,9 @@ impl<'a> F64ColumnView<'a> {
                 }
                 let start = u32::from_le_bytes(offsets[idx * 4..idx * 4 + 4].try_into().unwrap()) as usize;
                 let end = u32::from_le_bytes(offsets[(idx + 1) * 4..(idx + 1) * 4 + 4].try_into().unwrap()) as usize;
+                if start > end || end.saturating_mul(8) > values.len() {
+                    return;
+                }
                 for pos in start..end {
                     let o = pos * 8;
                     f(f64::from_le_bytes(values[o..o + 8].try_into().unwrap()));
@@ -383,21 +437,76 @@ impl<'a> F64ColumnView<'a> {
     }
 }
 
-/// Zero-copy columnar view over a `bool` column.
+/// Zero-copy columnar view over a `bool` column (supports both legacy single-value and lossless multi-value sets).
 pub struct BoolColumnView<'a> {
-    valid_bits: &'a [u8],
-    value_bits: &'a [u8],
+    bits_a: &'a [u8],
+    bits_b: &'a [u8],
     doc_count: usize,
+    is_set_format: bool,
 }
 
 impl<'a> BoolColumnView<'a> {
     #[inline]
+    pub fn contains(&self, doc_id: DocId, target: bool) -> bool {
+        let idx = doc_id as usize;
+        if idx >= self.doc_count {
+            return false;
+        }
+        let mask = 1u8 << (idx % 8);
+        let byte_idx = idx / 8;
+        if self.is_set_format {
+            if target {
+                (self.bits_b[byte_idx] & mask) != 0
+            } else {
+                (self.bits_a[byte_idx] & mask) != 0
+            }
+        } else {
+            (self.bits_a[byte_idx] & mask) != 0 && ((self.bits_b[byte_idx] & mask) != 0) == target
+        }
+    }
+
+    #[inline]
+    pub fn for_each_value<F: FnMut(bool)>(&self, doc_id: DocId, mut f: F) {
+        let idx = doc_id as usize;
+        if idx >= self.doc_count {
+            return;
+        }
+        let mask = 1u8 << (idx % 8);
+        let byte_idx = idx / 8;
+        if self.is_set_format {
+            if (self.bits_b[byte_idx] & mask) != 0 {
+                f(true);
+            }
+            if (self.bits_a[byte_idx] & mask) != 0 {
+                f(false);
+            }
+        } else if (self.bits_a[byte_idx] & mask) != 0 {
+            f((self.bits_b[byte_idx] & mask) != 0);
+        }
+    }
+
+    #[inline]
     pub fn get(&self, doc_id: DocId) -> Option<bool> {
         let idx = doc_id as usize;
-        if idx >= self.doc_count || (self.valid_bits[idx / 8] & (1u8 << (idx % 8))) == 0 {
+        if idx >= self.doc_count {
             return None;
         }
-        Some((self.value_bits[idx / 8] & (1u8 << (idx % 8))) != 0)
+        let mask = 1u8 << (idx % 8);
+        let byte_idx = idx / 8;
+        if self.is_set_format {
+            if (self.bits_b[byte_idx] & mask) != 0 {
+                Some(true)
+            } else if (self.bits_a[byte_idx] & mask) != 0 {
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            if (self.bits_a[byte_idx] & mask) == 0 {
+                return None;
+            }
+            Some((self.bits_b[byte_idx] & mask) != 0)
+        }
     }
 }
 
@@ -415,12 +524,18 @@ impl<'a> KeywordColumnView<'a> {
     #[inline]
     pub fn dict_str(&self, ord: u32) -> &'a str {
         let i = ord as usize;
+        if i >= self.dict_count {
+            return "";
+        }
         let s = u32::from_le_bytes(self.dict_offsets[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
         let e = u32::from_le_bytes(
             self.dict_offsets[(i + 1) * 4..(i + 1) * 4 + 4]
                 .try_into()
                 .unwrap(),
         ) as usize;
+        if s > e || e > self.dict_blob.len() {
+            return "";
+        }
         std::str::from_utf8(&self.dict_blob[s..e]).unwrap_or("")
     }
 
@@ -445,10 +560,13 @@ impl<'a> KeywordColumnView<'a> {
                     .try_into()
                     .unwrap(),
             ) as usize;
-            if start == end {
+            if start >= end {
                 return None;
             }
-            let pos = offsets_len + start * 4;
+            let pos = offsets_len.checked_add(start.checked_mul(4)?)?;
+            if pos.checked_add(4)? > self.ords_data.len() {
+                return None;
+            }
             Some(u32::from_le_bytes(
                 self.ords_data[pos..pos + 4].try_into().unwrap(),
             ))
@@ -478,6 +596,15 @@ impl<'a> KeywordColumnView<'a> {
                     .try_into()
                     .unwrap(),
             ) as usize;
+            if start > end {
+                return;
+            }
+            let Some(end_byte) = end.checked_mul(4).and_then(|v| offsets_len.checked_add(v)) else {
+                return;
+            };
+            if end_byte > self.ords_data.len() {
+                return;
+            }
             for k in start..end {
                 let pos = offsets_len + k * 4;
                 f(u32::from_le_bytes(
@@ -574,77 +701,183 @@ impl SegmentReader {
             )));
         }
 
+        let total_len = mmap.len();
+
         // Parse ZoneMap
-        let zm_slice = &mmap[header.zonemap_off as usize
-            ..(header.zonemap_off + header.zonemap_len) as usize];
-        let zonemap: SegmentZoneMap = serde_json::from_slice(zm_slice)?;
+        let (zm_start, zm_end) = checked_section_range(
+            total_len,
+            header.zonemap_off,
+            header.zonemap_len,
+            RSEG_HEADER_SIZE,
+            "zonemap",
+        )?;
+        let zonemap: SegmentZoneMap = serde_json::from_slice(&mmap[zm_start..zm_end])
+            .map_err(|e| RsError::CorruptData(format!("corrupt zonemap JSON: {e}")))?;
+        if zonemap.keyword_blooms.values().any(|bf| !bf.is_valid()) {
+            return Err(RsError::CorruptData(format!(
+                "corrupt bloom filter in segment {}",
+                path.display()
+            )));
+        }
 
         // Parse Inverted directory
-        let inv_base = header.inverted_off as usize;
+        let (inv_base, inv_end) = checked_section_range(
+            total_len,
+            header.inverted_off,
+            header.inverted_len,
+            RSEG_HEADER_SIZE,
+            "inverted",
+        )?;
+        if inv_end - inv_base < 4 {
+            return Err(RsError::CorruptData("truncated inverted section".into()));
+        }
         let inv_dir_len =
             u32::from_le_bytes(mmap[inv_base..inv_base + 4].try_into().unwrap()) as usize;
+        let inv_payload_base = inv_base
+            .checked_add(4)
+            .and_then(|v| v.checked_add(inv_dir_len))
+            .ok_or_else(|| RsError::CorruptData("inverted dir length overflow".into()))?;
+        if inv_payload_base > inv_end {
+            return Err(RsError::CorruptData(
+                "inverted dir extends past section end".into(),
+            ));
+        }
         let inv_dir: Vec<FieldDirItem> =
-            serde_json::from_slice(&mmap[inv_base + 4..inv_base + 4 + inv_dir_len])?;
-        let inv_payload_base = inv_base + 4 + inv_dir_len;
+            serde_json::from_slice(&mmap[inv_base + 4..inv_payload_base])
+                .map_err(|e| RsError::CorruptData(format!("corrupt inverted directory: {e}")))?;
+        let inv_payload_len = inv_end - inv_payload_base;
         let mut inverted_fields = HashMap::with_capacity(inv_dir.len());
         for item in inv_dir {
+            let (fst_s, fst_e) =
+                checked_section_range(inv_payload_len, item.fst_off, item.fst_len, 0, "fst")?;
+            let (post_s, post_e) = checked_section_range(
+                inv_payload_len,
+                item.postings_off,
+                item.postings_len,
+                0,
+                "postings",
+            )?;
+            let (norm_s, norm_e) = checked_section_range(
+                inv_payload_len,
+                item.norms_off,
+                item.norms_len,
+                0,
+                "norms",
+            )?;
             inverted_fields.insert(
                 item.name,
                 FieldInvertedMeta {
-                    fst_range: (
-                        inv_payload_base + item.fst_off as usize,
-                        inv_payload_base + (item.fst_off + item.fst_len) as usize,
-                    ),
-                    postings_range: (
-                        inv_payload_base + item.postings_off as usize,
-                        inv_payload_base + (item.postings_off + item.postings_len) as usize,
-                    ),
-                    norms_range: (
-                        inv_payload_base + item.norms_off as usize,
-                        inv_payload_base + (item.norms_off + item.norms_len) as usize,
-                    ),
+                    fst_range: (inv_payload_base + fst_s, inv_payload_base + fst_e),
+                    postings_range: (inv_payload_base + post_s, inv_payload_base + post_e),
+                    norms_range: (inv_payload_base + norm_s, inv_payload_base + norm_e),
                 },
             );
         }
 
         // Parse Columnar directory
-        let col_base = header.columnar_off as usize;
+        let (col_base, col_end) = checked_section_range(
+            total_len,
+            header.columnar_off,
+            header.columnar_len,
+            RSEG_HEADER_SIZE,
+            "columnar",
+        )?;
+        if col_end - col_base < 4 {
+            return Err(RsError::CorruptData("truncated columnar section".into()));
+        }
         let col_dir_len =
             u32::from_le_bytes(mmap[col_base..col_base + 4].try_into().unwrap()) as usize;
+        let col_payload_base = col_base
+            .checked_add(4)
+            .and_then(|v| v.checked_add(col_dir_len))
+            .ok_or_else(|| RsError::CorruptData("columnar dir length overflow".into()))?;
+        if col_payload_base > col_end {
+            return Err(RsError::CorruptData(
+                "columnar dir extends past section end".into(),
+            ));
+        }
         let col_dir: Vec<ColDirItem> =
-            serde_json::from_slice(&mmap[col_base + 4..col_base + 4 + col_dir_len])?;
-        let col_payload_base = col_base + 4 + col_dir_len;
+            serde_json::from_slice(&mmap[col_base + 4..col_payload_base])
+                .map_err(|e| RsError::CorruptData(format!("corrupt columnar directory: {e}")))?;
+        let col_payload_len = col_end - col_payload_base;
         let mut columns = HashMap::with_capacity(col_dir.len());
         for item in col_dir {
+            let (cs, ce) = checked_section_range(
+                col_payload_len,
+                item.data_off,
+                item.data_len,
+                0,
+                "column",
+            )?;
             columns.insert(
                 item.name,
                 ColumnMeta {
                     kind: item.kind,
-                    range: (
-                        col_payload_base + item.data_off as usize,
-                        col_payload_base + (item.data_off + item.data_len) as usize,
-                    ),
+                    range: (col_payload_base + cs, col_payload_base + ce),
                 },
             );
         }
 
-        // Parse Store offsets
-        let store_base = header.store_off as usize;
+        // Parse Store offsets with full checked bounds
+        let (store_base, store_end) = checked_section_range(
+            total_len,
+            header.store_off,
+            header.store_len,
+            RSEG_HEADER_SIZE,
+            "store",
+        )?;
+        if store_end - store_base < 4 {
+            return Err(RsError::CorruptData("truncated store section".into()));
+        }
         let n = header.doc_count as usize;
         let meta_off = store_base + 4;
-        let id_offsets_off = meta_off + n * 24;
-        let id_blob_off = id_offsets_off + (n + 1) * 4;
+        let meta_bytes = n
+            .checked_mul(24)
+            .ok_or_else(|| RsError::CorruptData("store meta size overflow".into()))?;
+        let id_offsets_off = meta_off
+            .checked_add(meta_bytes)
+            .ok_or_else(|| RsError::CorruptData("store id_offsets overflow".into()))?;
+        let id_offsets_bytes = n
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| RsError::CorruptData("store id_offsets bytes overflow".into()))?;
+        let id_blob_off = id_offsets_off
+            .checked_add(id_offsets_bytes)
+            .ok_or_else(|| RsError::CorruptData("store id_blob_off overflow".into()))?;
+        if id_blob_off > store_end {
+            return Err(RsError::CorruptData(
+                "store id offsets extend past section end".into(),
+            ));
+        }
         let total_id_bytes = u32::from_le_bytes(
             mmap[id_offsets_off + n * 4..id_offsets_off + (n + 1) * 4]
                 .try_into()
                 .unwrap(),
         ) as usize;
-        let blk_cnt_off = id_blob_off + total_id_bytes;
+        let blk_cnt_off = id_blob_off
+            .checked_add(total_id_bytes)
+            .ok_or_else(|| RsError::CorruptData("store id blob overflow".into()))?;
+        if blk_cnt_off.checked_add(4).is_none_or(|e| e > store_end) {
+            return Err(RsError::CorruptData(
+                "store block count extends past section end".into(),
+            ));
+        }
         let blocks_count = u32::from_le_bytes(
             mmap[blk_cnt_off..blk_cnt_off + 4].try_into().unwrap(),
         ) as usize;
         let block_offsets_off = blk_cnt_off + 4;
-        let block_data_off = block_offsets_off + (blocks_count + 1) * 8;
+        let block_offsets_bytes = blocks_count
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| RsError::CorruptData("store block offsets overflow".into()))?;
+        let block_data_off = block_offsets_off
+            .checked_add(block_offsets_bytes)
+            .ok_or_else(|| RsError::CorruptData("store block data offset overflow".into()))?;
+        if block_data_off > store_end {
+            return Err(RsError::CorruptData(
+                "store block offsets extend past section end".into(),
+            ));
+        }
 
         let store = StoreOffsets {
             meta_off,
@@ -655,12 +888,22 @@ impl SegmentReader {
             block_data_off,
         };
 
-        // Load optional HNSW + SQ8 vector indices
+        // Load optional HNSW + SQ8 vector indices with bounded bincode limit
         let mut vectors = HashMap::new();
         if header.vector_len > 0 {
-            let v_slice = &mmap[header.vector_off as usize
-                ..(header.vector_off + header.vector_len) as usize];
-            let raw_map: BTreeMap<String, Vec<u8>> = bincode::deserialize(v_slice)
+            let (v_start, v_end) = checked_section_range(
+                total_len,
+                header.vector_off,
+                header.vector_len,
+                RSEG_HEADER_SIZE,
+                "vector",
+            )?;
+            let v_slice = &mmap[v_start..v_end];
+            let raw_map: BTreeMap<String, Vec<u8>> = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .allow_trailing_bytes()
+                .with_limit(MAX_VECTOR_SECTION_BYTES)
+                .deserialize(v_slice)
                 .map_err(|e| RsError::CorruptData(format!("corrupt vector section: {e}")))?;
             for (field, bytes) in raw_map {
                 let idx = HnswIndex::from_bytes(&bytes)?;
@@ -876,9 +1119,12 @@ impl SegmentReader {
         let meta = self.inverted_fields.get(field)?;
         let fst_slice = &self.mmap[meta.fst_range.0..meta.fst_range.1];
         let map = Map::new(fst_slice).ok()?;
-        let rel_off = map.get(term.as_bytes())? as usize;
-        let postings_slice = &self.mmap[meta.postings_range.0 + rel_off..meta.postings_range.1];
-        PostingCursor::new(postings_slice)
+        let rel_off = usize::try_from(map.get(term.as_bytes())?).ok()?;
+        let start = meta.postings_range.0.checked_add(rel_off)?;
+        if start > meta.postings_range.1 {
+            return None;
+        }
+        PostingCursor::new(&self.mmap[start..meta.postings_range.1])
     }
 
     /// Scans all terms in `field` matching a prefix using FST automaton streaming.
@@ -926,7 +1172,8 @@ impl SegmentReader {
 
     pub fn postings_at_offset(&self, field: &str, rel_off: u64) -> Option<PostingCursor<'_>> {
         let meta = self.inverted_fields.get(field)?;
-        let start = meta.postings_range.0 + rel_off as usize;
+        let rel = usize::try_from(rel_off).ok()?;
+        let start = meta.postings_range.0.checked_add(rel)?;
         if start >= meta.postings_range.1 {
             return None;
         }
@@ -964,6 +1211,10 @@ impl SegmentReader {
         match meta.kind {
             COL_KIND_I64_SINGLE => {
                 let bitset_len = n.div_ceil(8);
+                let needed = bitset_len.checked_add(n.checked_mul(8)?)?;
+                if data.len() < needed {
+                    return None;
+                }
                 Some(I64ColumnView::Single {
                     valid_bits: &data[..bitset_len],
                     values: &data[bitset_len..],
@@ -971,7 +1222,10 @@ impl SegmentReader {
                 })
             }
             COL_KIND_I64_MULTI => {
-                let offsets_len = (n + 1) * 4;
+                let offsets_len = n.checked_add(1)?.checked_mul(4)?;
+                if data.len() < offsets_len {
+                    return None;
+                }
                 Some(I64ColumnView::Multi {
                     offsets: &data[..offsets_len],
                     values: &data[offsets_len..],
@@ -989,6 +1243,10 @@ impl SegmentReader {
         match meta.kind {
             COL_KIND_F64_SINGLE => {
                 let bitset_len = n.div_ceil(8);
+                let needed = bitset_len.checked_add(n.checked_mul(8)?)?;
+                if data.len() < needed {
+                    return None;
+                }
                 Some(F64ColumnView::Single {
                     valid_bits: &data[..bitset_len],
                     values: &data[bitset_len..],
@@ -996,7 +1254,10 @@ impl SegmentReader {
                 })
             }
             COL_KIND_F64_MULTI => {
-                let offsets_len = (n + 1) * 4;
+                let offsets_len = n.checked_add(1)?.checked_mul(4)?;
+                if data.len() < offsets_len {
+                    return None;
+                }
                 Some(F64ColumnView::Multi {
                     offsets: &data[..offsets_len],
                     values: &data[offsets_len..],
@@ -1009,16 +1270,22 @@ impl SegmentReader {
 
     pub fn bool_column(&self, field: &str) -> Option<BoolColumnView<'_>> {
         let meta = self.columns.get(field)?;
-        if meta.kind != COL_KIND_BOOL {
-            return None;
-        }
+        let is_set_format = match meta.kind {
+            COL_KIND_BOOL => false,
+            COL_KIND_BOOL_SET => true,
+            _ => return None,
+        };
         let data = &self.mmap[meta.range.0..meta.range.1];
         let n = self.doc_count as usize;
         let bitset_len = n.div_ceil(8);
+        if data.len() < bitset_len.checked_mul(2)? {
+            return None;
+        }
         Some(BoolColumnView {
-            valid_bits: &data[..bitset_len],
-            value_bits: &data[bitset_len..bitset_len * 2],
+            bits_a: &data[..bitset_len],
+            bits_b: &data[bitset_len..bitset_len * 2],
             doc_count: n,
+            is_set_format,
         })
     }
 
@@ -1028,23 +1295,43 @@ impl SegmentReader {
             return None;
         }
         let data = &self.mmap[meta.range.0..meta.range.1];
+        if data.len() < 4 {
+            return None;
+        }
         let dict_count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-        let dict_offsets_start = 4;
-        let dict_offsets_end = dict_offsets_start + (dict_count + 1) * 4;
+        let dict_offsets_start: usize = 4;
+        let dict_offsets_len = dict_count.checked_add(1)?.checked_mul(4)?;
+        let dict_offsets_end = dict_offsets_start.checked_add(dict_offsets_len)?;
+        if dict_offsets_end > data.len() {
+            return None;
+        }
         let dict_offsets = &data[dict_offsets_start..dict_offsets_end];
         let dict_blob_len = u32::from_le_bytes(
             dict_offsets[dict_count * 4..(dict_count + 1) * 4]
                 .try_into()
                 .unwrap(),
         ) as usize;
-        let dict_blob_end = dict_offsets_end + dict_blob_len;
+        let dict_blob_end = dict_offsets_end.checked_add(dict_blob_len)?;
+        if dict_blob_end > data.len() {
+            return None;
+        }
+        let ords_data = &data[dict_blob_end..];
+        let n = self.doc_count as usize;
+        let min_ords_bytes = if meta.kind == COL_KIND_KEYWORD_SINGLE {
+            n.checked_mul(4)?
+        } else {
+            n.checked_add(1)?.checked_mul(4)?
+        };
+        if ords_data.len() < min_ords_bytes {
+            return None;
+        }
         Some(KeywordColumnView {
             dict_count,
             dict_offsets,
             dict_blob: &data[dict_offsets_end..dict_blob_end],
             kind: meta.kind,
-            ords_data: &data[dict_blob_end..],
-            doc_count: self.doc_count as usize,
+            ords_data,
+            doc_count: n,
         })
     }
 
@@ -1071,10 +1358,18 @@ impl SegmentReader {
         let s = u32::from_le_bytes(self.mmap[off_base..off_base + 4].try_into().unwrap()) as usize;
         let e =
             u32::from_le_bytes(self.mmap[off_base + 4..off_base + 8].try_into().unwrap()) as usize;
-        std::str::from_utf8(&self.mmap[self.store.id_blob_off + s..self.store.id_blob_off + e]).ok()
+        if s > e {
+            return None;
+        }
+        let start = self.store.id_blob_off.checked_add(s)?;
+        let end = self.store.id_blob_off.checked_add(e)?;
+        if end > self.mmap.len() {
+            return None;
+        }
+        std::str::from_utf8(&self.mmap[start..end]).ok()
     }
 
-    /// O(1) Zstd block lookup and decompression for a document's raw `_source` JSON bytes.
+    /// O(1) Zstd block lookup and bounded decompression for a document's raw `_source` JSON bytes.
     pub fn doc_source_bytes(&self, doc_id: DocId) -> Result<Vec<u8>> {
         if doc_id >= self.doc_count {
             return Err(RsError::Internal(format!("doc_id {doc_id} out of bounds")));
@@ -1086,30 +1381,174 @@ impl SegmentReader {
         }
 
         let off_pos = self.store.block_offsets_off + blk_idx * 8;
-        let b_start =
-            u64::from_le_bytes(self.mmap[off_pos..off_pos + 8].try_into().unwrap()) as usize;
-        let b_end =
-            u64::from_le_bytes(self.mmap[off_pos + 8..off_pos + 16].try_into().unwrap()) as usize;
-        let compressed =
-            &self.mmap[self.store.block_data_off + b_start..self.store.block_data_off + b_end];
-        let raw = zstd::stream::decode_all(compressed)
-            .map_err(|e| RsError::CorruptData(format!("zstd decode failed: {e}")))?;
+        let b_start = usize::try_from(u64::from_le_bytes(
+            self.mmap[off_pos..off_pos + 8].try_into().unwrap(),
+        ))
+        .map_err(|_| RsError::CorruptData("store block start overflow".into()))?;
+        let b_end = usize::try_from(u64::from_le_bytes(
+            self.mmap[off_pos + 8..off_pos + 16].try_into().unwrap(),
+        ))
+        .map_err(|_| RsError::CorruptData("store block end overflow".into()))?;
+        if b_start > b_end {
+            return Err(RsError::CorruptData("inverted store block offsets".into()));
+        }
+        let abs_start = self
+            .store
+            .block_data_off
+            .checked_add(b_start)
+            .ok_or_else(|| RsError::CorruptData("store block start offset overflow".into()))?;
+        let abs_end = self
+            .store
+            .block_data_off
+            .checked_add(b_end)
+            .ok_or_else(|| RsError::CorruptData("store block end offset overflow".into()))?;
+        if abs_end > self.mmap.len() {
+            return Err(RsError::CorruptData(
+                "store block slice extends past end of segment".into(),
+            ));
+        }
 
+        let compressed = &self.mmap[abs_start..abs_end];
+        let decoder = zstd::stream::read::Decoder::new(compressed)
+            .map_err(|e| RsError::CorruptData(format!("zstd decoder init failed: {e}")))?;
+        let mut raw = Vec::new();
+        decoder
+            .take(MAX_STORE_BLOCK_DECOMPRESSED_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| RsError::CorruptData(format!("zstd decode failed: {e}")))?;
+        if raw.len() as u64 > MAX_STORE_BLOCK_DECOMPRESSED_BYTES {
+            return Err(RsError::CorruptData(format!(
+                "decompressed store block exceeds safety limit ({MAX_STORE_BLOCK_DECOMPRESSED_BYTES} bytes)"
+            )));
+        }
+
+        if raw.len() < 4 {
+            return Err(RsError::CorruptData("truncated store block header".into()));
+        }
         let cnt = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
         if in_blk_idx >= cnt {
             return Err(RsError::CorruptData("in-block doc index out of range".into()));
         }
+        let header_end = cnt
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| RsError::CorruptData("store block doc table overflow".into()))?;
+        if header_end > raw.len() {
+            return Err(RsError::CorruptData(
+                "store block length table truncated".into(),
+            ));
+        }
 
-        let mut payload_off = 4 + cnt * 4;
+        let mut payload_off = header_end;
         let mut target_len = 0usize;
         for i in 0..=in_blk_idx {
-            let l = u32::from_le_bytes(raw[4 + i * 4..4 + (i + 1) * 4].try_into().unwrap()) as usize;
+            let l =
+                u32::from_le_bytes(raw[4 + i * 4..4 + (i + 1) * 4].try_into().unwrap()) as usize;
             if i == in_blk_idx {
                 target_len = l;
             } else {
-                payload_off += l;
+                payload_off = payload_off
+                    .checked_add(l)
+                    .ok_or_else(|| RsError::CorruptData("store block payload offset overflow".into()))?;
             }
         }
-        Ok(raw[payload_off..payload_off + target_len].to_vec())
+        let payload_end = payload_off
+            .checked_add(target_len)
+            .ok_or_else(|| RsError::CorruptData("store block payload length overflow".into()))?;
+        if payload_end > raw.len() {
+            return Err(RsError::CorruptData(
+                "store block document payload truncated".into(),
+            ));
+        }
+        Ok(raw[payload_off..payload_end].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::segment::builder::{StagedDoc, build_segment};
+    use rs_schema::{FieldMapping, FieldType, IndexMapping};
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_segment_nonfinite_float_multivalue_text_bool_and_corrupt_bounds() {
+        let dir = tempdir().unwrap();
+
+        // 1. Non-finite floats must be rejected by mapping extraction AND skipped by builder
+        let mut mapping = IndexMapping::default();
+        mapping
+            .properties
+            .insert("price".into(), FieldMapping::simple(FieldType::Double));
+        let val_inf = json!({"price": "inf"});
+        assert!(
+            mapping.extract_document(&val_inf).is_err(),
+            "mapping accepted non-finite float string 'inf'"
+        );
+
+        let mut extracted_bad = rs_schema::ExtractedDoc::default();
+        extracted_bad.f64_fields.push(("price".into(), f64::INFINITY));
+        extracted_bad
+            .text_fields
+            .push(("body".into(), "hello world".into(), "standard".into()));
+        extracted_bad
+            .text_fields
+            .push(("body".into(), "foo bar".into(), "standard".into()));
+        extracted_bad.bool_fields.push(("flags".into(), true));
+        extracted_bad.bool_fields.push(("flags".into(), false));
+        extracted_bad.present_fields.push("body".into());
+        extracted_bad.present_fields.push("flags".into());
+
+        let doc = StagedDoc {
+            id: "1".into(),
+            meta: DocMeta {
+                seq_no: 1,
+                primary_term: 1,
+                version: 1,
+            },
+            source: br#"{"body":["hello world","foo bar"],"flags":[true,false]}"#.to_vec(),
+            extracted: extracted_bad,
+        };
+        let seg_path = dir.path().join("seg_0001.rseg");
+        build_segment(1, &[doc], &seg_path).unwrap();
+
+        // Opening must succeed even though f64::INFINITY was passed to builder
+        let reader = SegmentReader::open(&seg_path).unwrap();
+
+        // 2. Multi-value text must have position_increment_gap between values
+        let mut world_cur = reader.term_postings("body", "world").unwrap();
+        world_cur.next_block().unwrap();
+        let world_pos = world_cur.decode_positions()[0][0];
+        let mut foo_cur = reader.term_postings("body", "foo").unwrap();
+        foo_cur.next_block().unwrap();
+        let foo_pos = foo_cur.decode_positions()[0][0];
+        assert!(
+            foo_pos > world_pos + 1,
+            "multi-value text lacks position gap: world={world_pos}, foo={foo_pos}"
+        );
+
+        // 3. Multi-value bool [true, false] must match BOTH true and false
+        let bcol = reader.bool_column("flags").unwrap();
+        let mut seen = Vec::new();
+        // Also verify via get/for_each once supported; right now check false wasn't lost
+        if let Some(v) = bcol.get(0) {
+            seen.push(v);
+        }
+        assert!(
+            bcol.contains(0, true) && bcol.contains(0, false),
+            "multi-value bool lost false value: seen={seen:?}"
+        );
+
+        // 4. Corrupted header offsets (with valid checksum) must return CorruptData, never panic
+        let mut bad_bytes = std::fs::read(&seg_path).unwrap();
+        // Corrupt zonemap_off to 999999 and recompute checksum
+        bad_bytes[24..32].copy_from_slice(&999_999u64.to_le_bytes());
+        let new_ck = xxh3_64(&bad_bytes[RSEG_HEADER_SIZE..]);
+        bad_bytes[88..96].copy_from_slice(&new_ck.to_le_bytes());
+        let err = SegmentReader::open_from_bytes(bad_bytes, dir.path().join("corrupt.rseg"))
+            .err()
+            .expect("corrupt segment should fail");
+        assert!(matches!(err, RsError::CorruptData(_)), "expected CorruptData, got {err:?}");
     }
 }

@@ -94,13 +94,25 @@ pub fn decode_u32_bitpack(input: &[u8], count: usize, out: &mut Vec<u32>) -> usi
         return if input.is_empty() { 0 } else { 1 };
     }
     let bit_width = input[0] as usize;
+    if bit_width > 32 {
+        return 0;
+    }
     if bit_width == 0 {
         out.resize(count, 0);
         return 1;
     }
 
-    let total_bytes = (count * bit_width).div_ceil(8);
-    let buf = &input[1..1 + total_bytes];
+    let Some(total_bits) = count.checked_mul(bit_width) else {
+        return 0;
+    };
+    let total_bytes = total_bits.div_ceil(8);
+    let Some(end_off) = 1usize.checked_add(total_bytes) else {
+        return 0;
+    };
+    if end_off > input.len() {
+        return 0;
+    }
+    let buf = &input[1..end_off];
     out.reserve(count);
 
     // Fast unrolled byte-aligned lanes for common bit widths (8, 16, 32).
@@ -149,14 +161,18 @@ pub fn decode_u32_bitpack(input: &[u8], count: usize, out: &mut Vec<u32>) -> usi
 
 /// Delta + Bitpacking encoder for strictly increasing doc_id blocks (up to 128 docs per block).
 pub fn encode_u32_delta_block(sorted_docs: &[u32], base_doc: u32, out: &mut Vec<u8>) {
+    assert!(
+        sorted_docs.len() <= 128,
+        "encode_u32_delta_block supports at most 128 docs per block, got {}",
+        sorted_docs.len()
+    );
     let mut deltas = [0u32; 128];
-    debug_assert!(sorted_docs.len() <= 128);
     let mut prev = base_doc;
     for (i, &doc) in sorted_docs.iter().enumerate() {
         deltas[i] = if i == 0 && base_doc == 0 {
             doc
         } else {
-            doc - prev
+            doc.saturating_sub(prev)
         };
         prev = doc;
     }
@@ -269,18 +285,27 @@ unsafe fn avx2_prefix_sum_u32(vals: &mut [u32], base_doc: u32) {
 }
 
 /// Vectorized sum + min + max + sum_of_squares over f64 columnar batches (used by 4096-row aggs).
+/// Ignores NaN elements consistently across scalar, NEON, and AVX2 paths.
 pub fn simd_stats_f64(vals: &[f64], need_ssq: bool) -> (f64, f64, f64, f64) {
     if vals.is_empty() {
         return (0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY);
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return unsafe { neon_stats_f64(vals, need_ssq) };
+        let res = unsafe { neon_stats_f64(vals, need_ssq) };
+        if !res.0.is_nan() && !res.2.is_nan() && !res.3.is_nan() {
+            return res;
+        }
+        return scalar_stats_f64(vals, need_ssq);
     }
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
-            return unsafe { avx2_stats_f64(vals, need_ssq) };
+            let res = unsafe { avx2_stats_f64(vals, need_ssq) };
+            if !res.0.is_nan() && !res.2.is_nan() && !res.3.is_nan() {
+                return res;
+            }
+            return scalar_stats_f64(vals, need_ssq);
         }
     }
     #[allow(unreachable_code)]
@@ -293,6 +318,9 @@ fn scalar_stats_f64(vals: &[f64], need_ssq: bool) -> (f64, f64, f64, f64) {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     for &v in vals {
+        if v.is_nan() {
+            continue;
+        }
         sum += v;
         if need_ssq {
             ssq += v * v;
@@ -450,15 +478,40 @@ pub fn simd_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// SIMD-accelerated cosine similarity in `[-1.0, 1.0]`.
+/// Falls back to max-abs scaled f64 computation if f32 norms overflow or underflow.
 #[inline]
 pub fn simd_cosine_f32(a: &[f32], b: &[f32]) -> f32 {
     let dot = simd_dot_f32(a, b);
-    let na = simd_dot_f32(a, a).sqrt();
-    let nb = simd_dot_f32(b, b).sqrt();
-    if na == 0.0 || nb == 0.0 {
+    let aa = simd_dot_f32(a, a);
+    let bb = simd_dot_f32(b, b);
+    if dot.is_finite() && aa.is_finite() && bb.is_finite() && aa > 0.0 && bb > 0.0 {
+        return (dot / (aa.sqrt() * bb.sqrt())).clamp(-1.0, 1.0);
+    }
+    let len = a.len().min(b.len());
+    let max_a = a[..len]
+        .iter()
+        .map(|v| (*v as f64).abs())
+        .fold(0.0_f64, f64::max);
+    let max_b = b[..len]
+        .iter()
+        .map(|v| (*v as f64).abs())
+        .fold(0.0_f64, f64::max);
+    if !max_a.is_finite() || !max_b.is_finite() || max_a == 0.0 || max_b == 0.0 {
+        return 0.0;
+    }
+    let (mut s_dot, mut s_aa, mut s_bb) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..len {
+        let xa = (a[i] as f64) / max_a;
+        let xb = (b[i] as f64) / max_b;
+        s_dot += xa * xb;
+        s_aa += xa * xa;
+        s_bb += xb * xb;
+    }
+    let denom = s_aa.sqrt() * s_bb.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
         0.0
     } else {
-        (dot / (na * nb)).clamp(-1.0, 1.0)
+        (s_dot / denom).clamp(-1.0, 1.0) as f32
     }
 }
 
@@ -582,30 +635,51 @@ impl BloomFilter {
         }
     }
 
+    /// Checks internal invariants so corrupted deserialized filters can never panic or DoS.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        if self.num_bits == 0 {
+            return true;
+        }
+        self.num_hashes <= 64
+            && !self.bits.is_empty()
+            && (self.bits.len() as u64).saturating_mul(64) >= self.num_bits
+    }
+
     #[inline]
     pub fn insert(&mut self, bytes: &[u8]) {
+        if self.num_bits == 0 || !self.is_valid() {
+            return;
+        }
         let hash = xxh3_128(bytes);
         let h1 = hash as u64;
         let h2 = (hash >> 64) as u64;
-        for i in 0..self.num_hashes as u64 {
+        for i in 0..self.num_hashes.min(64) as u64 {
             let combined = h1.wrapping_add(i.wrapping_mul(h2));
             let bit_idx = (combined % self.num_bits) as usize;
-            self.bits[bit_idx / 64] |= 1u64 << (bit_idx % 64);
+            let word = bit_idx / 64;
+            if word < self.bits.len() {
+                self.bits[word] |= 1u64 << (bit_idx % 64);
+            }
         }
     }
 
     #[inline]
     pub fn may_contain(&self, bytes: &[u8]) -> bool {
-        if self.num_bits == 0 {
+        if self.num_bits == 0 || !self.is_valid() {
             return true;
         }
         let hash = xxh3_128(bytes);
         let h1 = hash as u64;
         let h2 = (hash >> 64) as u64;
-        for i in 0..self.num_hashes as u64 {
+        for i in 0..self.num_hashes.min(64) as u64 {
             let combined = h1.wrapping_add(i.wrapping_mul(h2));
             let bit_idx = (combined % self.num_bits) as usize;
-            if (self.bits[bit_idx / 64] & (1u64 << (bit_idx % 64))) == 0 {
+            let word = bit_idx / 64;
+            if word >= self.bits.len() {
+                return true;
+            }
+            if (self.bits[word] & (1u64 << (bit_idx % 64))) == 0 {
                 return false;
             }
         }
@@ -687,5 +761,35 @@ mod tests {
             }
         }
         assert!(fps < 40, "too many false positives: {fps}");
+    }
+
+    #[test]
+    fn test_simd_safety_nan_overflow_corrupt_bitpack_and_bloom() {
+        // 1. Corrupt bit_width > 32 or truncated input must not panic
+        let mut out = Vec::new();
+        assert_eq!(decode_u32_bitpack(&[64, 0, 0, 0], 4, &mut out), 0);
+        assert!(out.is_empty());
+        assert_eq!(decode_u32_bitpack(&[16, 1], 4, &mut out), 0);
+        assert!(out.is_empty());
+
+        // 2. simd_stats_f64 with NaN must ignore NaN and preserve finite min/max/sum consistently
+        let with_nan = [10.0_f64, f64::NAN, -5.0, 20.0, f64::NAN, 3.0, 2.0, 1.0, 4.0];
+        let (sum, ssq, min, max) = simd_stats_f64(&with_nan, true);
+        assert!(sum.is_finite() && (sum - 35.0).abs() < 1e-9, "sum={sum}");
+        assert!(ssq.is_finite(), "ssq={ssq}");
+        assert_eq!(min, -5.0, "min corrupted by NaN");
+        assert_eq!(max, 20.0, "max corrupted by NaN");
+
+        // 3. simd_cosine_f32 must not overflow to NaN on large-magnitude vectors
+        let big = [1e20_f32, 1e20, 1e20, 1e20];
+        let cos = simd_cosine_f32(&big, &big);
+        assert!(cos.is_finite() && (cos - 1.0).abs() < 1e-5, "big cosine={cos}");
+
+        // 4. Malformed deserialized BloomFilter must not panic on lookup
+        let bad_bf: BloomFilter = serde_json::from_str(
+            r#"{"bits":[0],"num_bits":100000,"num_hashes":7}"#,
+        )
+        .unwrap();
+        assert!(bad_bf.may_contain(b"anything"));
     }
 }

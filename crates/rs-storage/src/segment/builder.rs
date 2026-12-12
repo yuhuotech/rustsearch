@@ -83,20 +83,37 @@ pub fn build_segment_with_analysis(
         }
 
         // Analyze text fields -> inverted postings with positions + norms.
+        // Separate distinct values of the same multi-valued field with ES's default position_increment_gap (100)
+        // so phrase queries never falsely match across array element boundaries.
+        const POSITION_INCREMENT_GAP: u32 = 100;
         let mut per_doc_text_terms: HashMap<(&str, String), Vec<u32>> = HashMap::new();
         let mut per_doc_field_lens: HashMap<&str, u32> = HashMap::new();
+        let mut per_doc_next_pos: HashMap<&str, u32> = HashMap::new();
 
         for (field, text, analyzer) in &doc.extracted.text_fields {
-            let base_pos = *per_doc_field_lens.get(field.as_str()).unwrap_or(&0);
+            let base_pos = match per_doc_next_pos.get(field.as_str()).copied() {
+                Some(next) => next.saturating_add(POSITION_INCREMENT_GAP),
+                None => 0,
+            };
             let tokens = AnalyzerRegistry::analyze_with_settings(analyzer, text, analysis);
             let tok_len = tokens.len() as u32;
             *per_doc_field_lens.entry(field.as_str()).or_insert(0) += tok_len;
+            let mut max_rel_pos: Option<u32> = None;
             for tok in tokens {
+                max_rel_pos = Some(match max_rel_pos {
+                    Some(m) => m.max(tok.position),
+                    None => tok.position,
+                });
                 per_doc_text_terms
                     .entry((field.as_str(), tok.text))
                     .or_default()
-                    .push(base_pos + tok.position);
+                    .push(base_pos.saturating_add(tok.position));
             }
+            let next_pos = match max_rel_pos {
+                Some(m) => base_pos.saturating_add(m).saturating_add(1),
+                None => base_pos,
+            };
+            per_doc_next_pos.insert(field.as_str(), next_pos);
         }
 
         for (field, len) in per_doc_field_lens {
@@ -180,7 +197,7 @@ pub fn build_segment_with_analysis(
 
         // Numeric f64 columns + segment & 4096-doc block zone map.
         for (field, val) in &doc.extracted.f64_fields {
-            if val.is_nan() {
+            if !val.is_finite() {
                 continue;
             }
             f64_cols.entry(field.clone()).or_default().push((doc_id, *val));
@@ -617,23 +634,24 @@ fn encode_columnar_section(
         });
     }
 
-    // 3. bool columns (2 bitsets: valid + value)
+    // 3. bool columns (2 bitsets: has_false + has_true so multi-valued [true, false] is lossless)
     for (field, pairs) in bool_cols {
         let off = payload.len() as u64;
-        let mut valid = vec![0u8; bitset_len];
-        let mut values = vec![0u8; bitset_len];
+        let mut has_false = vec![0u8; bitset_len];
+        let mut has_true = vec![0u8; bitset_len];
         for &(d, v) in pairs {
             let di = d as usize;
-            valid[di / 8] |= 1u8 << (di % 8);
             if v {
-                values[di / 8] |= 1u8 << (di % 8);
+                has_true[di / 8] |= 1u8 << (di % 8);
+            } else {
+                has_false[di / 8] |= 1u8 << (di % 8);
             }
         }
-        payload.extend_from_slice(&valid);
-        payload.extend_from_slice(&values);
+        payload.extend_from_slice(&has_false);
+        payload.extend_from_slice(&has_true);
         dir.push(ColDirItem {
             name: field.clone(),
-            kind: COL_KIND_BOOL,
+            kind: COL_KIND_BOOL_SET,
             data_off: off,
             data_len: payload.len() as u64 - off,
         });

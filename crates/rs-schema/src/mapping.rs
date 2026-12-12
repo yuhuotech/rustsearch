@@ -835,7 +835,7 @@ fn extract_value_with_mapping(
             FieldType::RankFeatures => {
                 if let Some(map) = val.as_object() {
                     for (k, v) in map {
-                        if let Some(num) = v.as_f64() {
+                        if let Some(num) = v.as_f64().filter(|f| f.is_finite()) {
                             let sub = format!("{full_path}.{k}");
                             out.f64_fields.push((sub.clone(), num));
                             out.present_fields.push(sub);
@@ -849,7 +849,7 @@ fn extract_value_with_mapping(
                 if let Some(map) = val.as_object() {
                     let mut tokens = Vec::new();
                     for (k, v) in map {
-                        if let Some(w) = v.as_f64() {
+                        if let Some(w) = v.as_f64().filter(|f| f.is_finite()) {
                             let sub = format!("{full_path}.{k}");
                             out.f64_fields.push((sub, w));
                             tokens.push(k.as_str());
@@ -886,11 +886,15 @@ fn extract_value_with_mapping(
             if ft == Some(FieldType::DenseVector) {
                 let mut vec = Vec::with_capacity(items.len());
                 for item in items {
-                    let f = item.as_f64().ok_or_else(|| {
-                        RsError::MapperParsing(format!(
-                            "dense_vector field [{full_path}] elements must be numbers"
-                        ))
-                    })? as f32;
+                    let f = item
+                        .as_f64()
+                        .map(|n| n as f32)
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| {
+                            RsError::MapperParsing(format!(
+                                "dense_vector field [{full_path}] elements must be finite numbers"
+                            ))
+                        })?;
                     vec.push(f);
                 }
                 if let Some(expected_dims) = fm.dims {
@@ -1149,7 +1153,8 @@ fn extract_range_field(val: &Value, path: &str, ft: FieldType, out: &mut Extract
                 .map(|ip| ip as f64),
             _ => v
                 .as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())),
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                .filter(|f| f.is_finite()),
         }
     };
     if let Some(lo) = map.get("gte").or_else(|| map.get("gt")).and_then(parse_bound) {
@@ -1249,6 +1254,7 @@ fn extract_scalar(
                 Value::String(s) if allow_coerce => s.trim().parse::<f64>().ok(),
                 _ => None,
             }
+            .filter(|f| f.is_finite())
             .ok_or_else(|| {
                 RsError::MapperParsing(format!(
                     "failed to parse field [{path}] of type [{ft:?}] from value [{val}]"

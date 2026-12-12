@@ -65,7 +65,7 @@ pub fn shard_for_routing(routing: &str, num_shards: u32) -> ShardId {
         return 0;
     }
     let hash = murmur3_32(routing);
-    hash.rem_euclid(num_shards as i32) as ShardId
+    (hash as i64).rem_euclid(num_shards as i64) as ShardId
 }
 
 #[cfg(test)]
@@ -87,5 +87,13 @@ mod tests {
         assert_eq!(murmur3_32("hell"), 0x5a0c_b7c3_u32 as i32);
         assert_eq!(murmur3_32("hello"), 0xd7c3_1989_u32 as i32);
         assert_eq!(murmur3_32("hello w"), 0x22ab_2984_u32 as i32);
+    }
+
+    #[test]
+    fn test_shard_for_routing_large_u32_num_shards() {
+        // num_shards > i32::MAX (e.g. u32::MAX) used to cast to -1 as i32 and produce wrong results.
+        let s = shard_for_routing("hello", u32::MAX);
+        let expected = (murmur3_32("hello") as i64).rem_euclid(u32::MAX as i64) as u32;
+        assert_eq!(s, expected);
     }
 }

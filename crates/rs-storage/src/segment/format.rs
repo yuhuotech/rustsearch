@@ -16,6 +16,7 @@ pub const COL_KIND_F64_MULTI: u8 = 4;
 pub const COL_KIND_BOOL: u8 = 5;
 pub const COL_KIND_KEYWORD_SINGLE: u8 = 6;
 pub const COL_KIND_KEYWORD_MULTI: u8 = 7;
+pub const COL_KIND_BOOL_SET: u8 = 8;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SegmentHeader {

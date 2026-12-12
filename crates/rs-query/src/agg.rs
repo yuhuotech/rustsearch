@@ -1980,13 +1980,13 @@ where
                 let mut t_docs = Vec::new();
                 let mut f_docs = Vec::new();
                 for &doc_id in docs {
-                    if let Some(b) = b_col.get(doc_id) {
+                    b_col.for_each_value(doc_id, |b| {
                         if b {
                             t_docs.push(doc_id);
                         } else {
                             f_docs.push(doc_id);
                         }
-                    }
+                    });
                 }
                 let mut buckets = HashMap::new();
                 for (label, dlist) in [("true", t_docs), ("false", f_docs)] {
