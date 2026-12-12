@@ -391,6 +391,22 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut s = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn cache_key_filename(key: &str) -> String {
+    format!("{}.cache", sha256_hex(key.as_bytes()))
+}
+
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Bounded local NVMe block cache for Cold Tier segments fetched on-demand via Range Read.
 pub struct ColdSegmentCache {
     cache_dir: PathBuf,
@@ -418,24 +434,69 @@ pub struct ColdCacheStats {
 impl ColdSegmentCache {
     pub fn open(cache_dir: PathBuf, max_bytes: u64) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cache_dir)?;
+        let max_bytes = max_bytes.max(16 * 1024 * 1024);
+
+        let mut existing: Vec<(std::time::SystemTime, String, PathBuf, u64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Some(name) = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                if name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(&p);
+                    continue;
+                }
+                if !name.ends_with(".cache") {
+                    continue;
+                }
+                if let Ok(meta) = ent.metadata() {
+                    if meta.is_file() {
+                        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        existing.push((mtime, name, p, meta.len()));
+                    }
+                }
+            }
+        }
+        existing.sort_by_key(|(mtime, _, _, _)| *mtime);
+
+        let mut state = ColdCacheState {
+            used_bytes: 0,
+            order: VecDeque::new(),
+            entries: BTreeMap::new(),
+            hits: 0,
+            misses: 0,
+        };
+        for (_, name, path, sz) in existing {
+            state.used_bytes = state.used_bytes.saturating_add(sz);
+            state.order.push_back((name.clone(), sz));
+            state.entries.insert(name, path);
+        }
+        while state.used_bytes > max_bytes {
+            let Some((old_name, old_sz)) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(old_p) = state.entries.remove(&old_name) {
+                let _ = std::fs::remove_file(old_p);
+            }
+            state.used_bytes = state.used_bytes.saturating_sub(old_sz);
+        }
+
         Ok(Arc::new(Self {
             cache_dir,
-            max_bytes: max_bytes.max(16 * 1024 * 1024),
-            state: Mutex::new(ColdCacheState {
-                used_bytes: 0,
-                order: VecDeque::new(),
-                entries: BTreeMap::new(),
-                hits: 0,
-                misses: 0,
-            }),
+            max_bytes,
+            state: Mutex::new(state),
         }))
     }
 
     /// Synchronous cache lookup/fetch helper for `ObjectStoreBackend::Fs` (avoids nested runtime blocking).
     pub fn fetch_or_get_fs_sync(&self, root: &std::path::Path, key: &str) -> Result<PathBuf> {
+        let src_path = resolve_safe_fs_path(root, key)?;
+        let cache_name = cache_key_filename(key);
         {
             let mut st = self.state.lock();
-            if let Some(p) = st.entries.get(key).cloned() {
+            if let Some(p) = st.entries.get(&cache_name).cloned() {
                 if p.exists() {
                     st.hits += 1;
                     return Ok(p);
@@ -443,29 +504,60 @@ impl ColdSegmentCache {
             }
             st.misses += 1;
         }
-        let data = std::fs::read(root.join(key))?;
-        self.insert_cached_bytes(key, &data)
+        let data = std::fs::read(&src_path)?;
+        self.insert_cached_bytes(&cache_name, &data)
     }
 
-    fn insert_cached_bytes(&self, key: &str, data: &[u8]) -> Result<PathBuf> {
+    fn insert_cached_bytes(&self, cache_name: &str, data: &[u8]) -> Result<PathBuf> {
+        use std::io::Write;
         let sz = data.len() as u64;
-        let safe_name = key.replace('/', "_");
-        let local_path = self.cache_dir.join(safe_name);
-        std::fs::write(&local_path, data)?;
+        let local_path = self.cache_dir.join(cache_name);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self
+            .cache_dir
+            .join(format!("{cache_name}.{}.{seq}.tmp", std::process::id()));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
 
         let mut st = self.state.lock();
-        while st.used_bytes + sz > self.max_bytes {
+        if st.entries.contains_key(cache_name) {
+            let mut removed_sz = 0u64;
+            st.order.retain(|(k, s)| {
+                if k == cache_name {
+                    removed_sz = removed_sz.saturating_add(*s);
+                    false
+                } else {
+                    true
+                }
+            });
+            st.used_bytes = st.used_bytes.saturating_sub(removed_sz);
+        }
+        while st.used_bytes.saturating_add(sz) > self.max_bytes {
             let Some((old_k, old_sz)) = st.order.pop_front() else {
                 break;
             };
+            if old_k == cache_name {
+                continue;
+            }
             if let Some(old_p) = st.entries.remove(&old_k) {
                 let _ = std::fs::remove_file(old_p);
             }
             st.used_bytes = st.used_bytes.saturating_sub(old_sz);
         }
-        st.used_bytes += sz;
-        st.order.push_back((key.to_string(), sz));
-        st.entries.insert(key.to_string(), local_path.clone());
+        if let Err(e) = std::fs::rename(&tmp_path, &local_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(RsError::from(e));
+        }
+        st.used_bytes = st.used_bytes.saturating_add(sz);
+        st.order.push_back((cache_name.to_string(), sz));
+        st.entries.insert(cache_name.to_string(), local_path.clone());
         Ok(local_path)
     }
 
@@ -475,9 +567,10 @@ impl ColdSegmentCache {
         store: &ObjectStore,
         key: &str,
     ) -> Result<PathBuf> {
+        let cache_name = cache_key_filename(key);
         {
             let mut st = self.state.lock();
-            if let Some(p) = st.entries.get(key).cloned() {
+            if let Some(p) = st.entries.get(&cache_name).cloned() {
                 if p.exists() {
                     st.hits += 1;
                     return Ok(p);
@@ -487,7 +580,7 @@ impl ColdSegmentCache {
         }
 
         let data = store.get(key).await?;
-        self.insert_cached_bytes(key, &data)
+        self.insert_cached_bytes(&cache_name, &data)
     }
 
     pub fn stats(&self) -> ColdCacheStats {
@@ -523,12 +616,30 @@ impl rs_storage::ColdSegmentFetcher for ColdStoreFetcher {
                 std::fs::read(&p).map_err(RsError::from)
             }
             ObjectStoreBackend::S3 { .. } => {
-                let p = if tokio::runtime::Handle::try_current().is_ok() {
-                    tokio::task::block_in_place(|| {
-                        self.rt.block_on(self.cache.fetch_or_get(&self.store, object_key))
-                    })?
-                } else {
-                    self.rt.block_on(self.cache.fetch_or_get(&self.store, object_key))?
+                let p = match tokio::runtime::Handle::try_current() {
+                    Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                        tokio::task::block_in_place(|| {
+                            self.rt
+                                .block_on(self.cache.fetch_or_get(&self.store, object_key))
+                        })?
+                    }
+                    Ok(_) => {
+                        let store = self.store.clone();
+                        let cache = self.cache.clone();
+                        let key = object_key.to_string();
+                        std::thread::spawn(move || -> Result<PathBuf> {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| RsError::Internal(e.to_string()))?;
+                            rt.block_on(cache.fetch_or_get(&store, &key))
+                        })
+                        .join()
+                        .map_err(|_| RsError::Internal("cold fetch thread panicked".into()))??
+                    }
+                    Err(_) => self
+                        .rt
+                        .block_on(self.cache.fetch_or_get(&self.store, object_key))?,
                 };
                 std::fs::read(&p).map_err(RsError::from)
             }
@@ -544,7 +655,8 @@ pub async fn archive_and_offload_shard_segments(
     shard: &Arc<rs_storage::Shard>,
 ) -> Result<usize> {
     let _ = shard.refresh();
-    let segments = shard.segments_snapshot();
+    // Use hot_segments_snapshot() so already-cold segments are NEVER re-hydrated on ILM ticks.
+    let segments = shard.hot_segments_snapshot();
     let mut offloaded = 0usize;
     for seg in segments.iter() {
         if seg
@@ -557,13 +669,14 @@ pub async fn archive_and_offload_shard_segments(
             continue;
         }
         let raw = std::fs::read(&seg.path)?;
+        let content_tag = &sha256_hex(&raw)[..16];
         let key = format!(
-            "cold/{index_name}/shard_{}/seg_{:016x}.rseg",
+            "cold/{index_name}/shard_{}/seg_{:016x}_{content_tag}.rseg",
             shard.shard_id, seg.segment_id
         );
         store.put(&key, raw).await?;
         let zm_key = format!(
-            "cold/{index_name}/shard_{}/seg_{:016x}.zonemap.json",
+            "cold/{index_name}/shard_{}/seg_{:016x}_{content_tag}.zonemap.json",
             shard.shard_id, seg.segment_id
         );
         store.put(&zm_key, serde_json::to_vec(&seg.zonemap)?).await?;
@@ -589,14 +702,15 @@ pub async fn archive_shard_segments_to_cold(
             continue;
         }
         let raw = std::fs::read(&seg.path)?;
+        let content_tag = &sha256_hex(&raw)[..16];
         let key = format!(
-            "cold/{index_name}/shard_{shard_id}/seg_{:016x}.rseg",
+            "cold/{index_name}/shard_{shard_id}/seg_{:016x}_{content_tag}.rseg",
             seg.segment_id
         );
         store.put(&key, raw).await?;
         // Persist lightweight ZoneMap summary alongside object
         let zm_key = format!(
-            "cold/{index_name}/shard_{shard_id}/seg_{:016x}.zonemap.json",
+            "cold/{index_name}/shard_{shard_id}/seg_{:016x}_{content_tag}.zonemap.json",
             seg.segment_id
         );
         store.put(&zm_key, serde_json::to_vec(&seg.zonemap)?).await?;
@@ -673,5 +787,140 @@ mod tests {
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("TOP_SECRET_VALUE"));
+    }
+
+    struct CountingFetcher {
+        fetches: std::sync::atomic::AtomicUsize,
+        store: ObjectStore,
+        cache: Arc<ColdSegmentCache>,
+    }
+
+    impl rs_storage::ColdSegmentFetcher for CountingFetcher {
+        fn fetch_segment(&self, object_key: &str) -> Result<Vec<u8>> {
+            self.fetches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.store.backend {
+                ObjectStoreBackend::Fs { root } => {
+                    let p = self.cache.fetch_or_get_fs_sync(root, object_key)?;
+                    std::fs::read(&p).map_err(RsError::from)
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cold_cache_collision_restart_accounting_and_no_cold_reload_loop() {
+        let store_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let store = ObjectStore::from_uri(
+            &format!("fs://{}", store_dir.path().display()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 1. Distinct keys that share the same naive '/' -> '_' replacement must not collide.
+        store.put("a/b_c", b"payload-one".to_vec()).await.unwrap();
+        store.put("a_b/c", b"payload-two".to_vec()).await.unwrap();
+        let cache = ColdSegmentCache::open(cache_dir.path().to_path_buf(), 16 * 1024 * 1024).unwrap();
+        let p1 = cache.fetch_or_get(&store, "a/b_c").await.unwrap();
+        let p2 = cache.fetch_or_get(&store, "a_b/c").await.unwrap();
+        assert_ne!(p1, p2, "keys with different slash/underscore placement must not collide");
+        assert_eq!(std::fs::read(&p1).unwrap(), b"payload-one");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"payload-two");
+
+        // 2. fetch_or_get_fs_sync must reject path traversal.
+        assert!(cache.fetch_or_get_fs_sync(store_dir.path(), "../escape").is_err());
+
+        // 3. Reopening ColdSegmentCache must account for existing files on disk and serve warm hits.
+        drop(cache);
+        let reopened =
+            ColdSegmentCache::open(cache_dir.path().to_path_buf(), 16 * 1024 * 1024).unwrap();
+        assert_eq!(reopened.stats().cached_segments, 2);
+        assert_eq!(
+            reopened.stats().used_bytes,
+            (b"payload-one".len() + b"payload-two".len()) as u64
+        );
+        let p1_again = reopened.fetch_or_get(&store, "a/b_c").await.unwrap();
+        assert_eq!(std::fs::read(&p1_again).unwrap(), b"payload-one");
+        assert_eq!(reopened.stats().hits, 1);
+        assert_eq!(reopened.stats().misses, 0);
+
+        // 4. Repeated archive_and_offload_shard_segments must NOT re-hydrate already-cold segments.
+        let shard_dir_a = tempdir().unwrap();
+        let shard_dir_b = tempdir().unwrap();
+        let fetcher = Arc::new(CountingFetcher {
+            fetches: std::sync::atomic::AtomicUsize::new(0),
+            store: store.clone(),
+            cache: reopened.clone(),
+        });
+        let engine_a = rs_storage::StorageEngine::open(rs_common::NodeConfig {
+            data_dir: shard_dir_a.path().to_path_buf(),
+            ..rs_common::NodeConfig::default()
+        })
+        .unwrap();
+        engine_a.set_cold_fetcher(fetcher.clone());
+        let h_a = engine_a.create_index("logs", None, None, None).unwrap();
+        engine_a
+            .index_doc(
+                "logs",
+                "1".into(),
+                br#"{"msg":"node-a-doc"}"#.to_vec(),
+                None,
+                rs_storage::WriteOpType::Index,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        let off1 = archive_and_offload_shard_segments(&store, "logs", &h_a.shards[0])
+            .await
+            .unwrap();
+        assert_eq!(off1, 1);
+        // Second ILM tick must not call ColdSegmentFetcher to re-hydrate cold segments!
+        let off2 = archive_and_offload_shard_segments(&store, "logs", &h_a.shards[0])
+            .await
+            .unwrap();
+        assert_eq!(off2, 0);
+        assert_eq!(
+            fetcher.fetches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "second archive tick must not re-hydrate already-cold segments"
+        );
+
+        // 5. Another node archiving a different segment with the same segment_id must not clobber node A.
+        let engine_b = rs_storage::StorageEngine::open(rs_common::NodeConfig {
+            data_dir: shard_dir_b.path().to_path_buf(),
+            ..rs_common::NodeConfig::default()
+        })
+        .unwrap();
+        engine_b.set_cold_fetcher(fetcher.clone());
+        let h_b = engine_b.create_index("logs", None, None, None).unwrap();
+        engine_b
+            .index_doc(
+                "logs",
+                "2".into(),
+                br#"{"msg":"node-b-doc"}"#.to_vec(),
+                None,
+                rs_storage::WriteOpType::Index,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        let off_b = archive_and_offload_shard_segments(&store, "logs", &h_b.shards[0])
+            .await
+            .unwrap();
+        assert_eq!(off_b, 1);
+
+        // Node A's cold segment must still return node-a-doc when queried/read!
+        let doc_a = h_a.shards[0]
+            .get_doc("1")
+            .unwrap()
+            .expect("node A doc must survive");
+        assert!(String::from_utf8_lossy(&doc_a.source).contains("node-a-doc"));
     }
 }

@@ -65,6 +65,14 @@ impl Default for IlmCatalog {
 pub struct IlmManager {
     path: PathBuf,
     data: RwLock<IlmCatalog>,
+    persist_lock: parking_lot::Mutex<()>,
+}
+
+fn parse_phase_min_age_ms(min_age: Option<&str>) -> Option<i64> {
+    match min_age {
+        None => Some(0),
+        Some(raw) => parse_duration_ms(raw),
+    }
 }
 
 impl IlmManager {
@@ -78,18 +86,38 @@ impl IlmManager {
         Ok(Self {
             path,
             data: RwLock::new(cat),
+            persist_lock: parking_lot::Mutex::new(()),
         })
     }
 
     fn persist(&self) -> Result<()> {
+        use std::io::Write;
+        let _guard = self.persist_lock.lock();
         let bytes = serde_json::to_vec_pretty(&*self.data.read())?;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes)?;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 
     pub fn put_policy(&self, name: String, phases: BTreeMap<String, IlmPhaseSpec>) -> Result<()> {
+        for (phase_name, spec) in &phases {
+            if let Some(ref raw) = spec.min_age {
+                if parse_duration_ms(raw).is_none() {
+                    return Err(RsError::IllegalArgument(format!(
+                        "invalid ILM min_age [{raw}] in phase [{phase_name}]"
+                    )));
+                }
+            }
+        }
         self.data
             .write()
             .policies
@@ -223,13 +251,24 @@ impl IlmManager {
                 )));
             }
         }
+        let prev_archived = self
+            .data
+            .read()
+            .states
+            .get(&h.name)
+            .map(|s| s.cold_archived_segments)
+            .unwrap_or(0);
         self.data.write().states.insert(
             h.name.clone(),
             IlmIndexState {
                 index: h.name.clone(),
                 policy: policy_name,
                 phase: target_phase.to_string(),
-                cold_archived_segments: archived,
+                cold_archived_segments: if target_phase == "cold" {
+                    prev_archived + archived
+                } else {
+                    archived
+                },
                 updated_at_ms: now,
                 failed_step: None,
                 step_info: None,
@@ -276,7 +315,9 @@ impl IlmManager {
                 }
             }
             if let Some(max_age) = conds.get("max_age").and_then(|v| v.as_str()) {
-                let limit_ms = parse_duration_ms(max_age).unwrap_or(i64::MAX);
+                let limit_ms = parse_duration_ms(max_age).ok_or_else(|| {
+                    RsError::IllegalArgument(format!("invalid rollover max_age [{max_age}]"))
+                })?;
                 let met = age_ms >= limit_ms;
                 cond_results.insert(format!("max_age: {max_age}"), json!(met));
                 if met {
@@ -342,94 +383,86 @@ impl IlmManager {
 
             // 1. Delete phase check
             if let Some(del_phase) = policy.phases.get("delete") {
-                let min_ms = del_phase
-                    .min_age
-                    .as_deref()
-                    .and_then(parse_duration_ms)
-                    .unwrap_or(i64::MAX);
-                if age_ms >= min_ms {
-                    let _ = engine.delete_index(&h.name);
-                    self.data.write().states.remove(&h.name);
-                    transitions += 1;
-                    continue;
+                if let Some(min_ms) = del_phase.min_age.as_deref().and_then(parse_duration_ms) {
+                    if age_ms >= min_ms && engine.delete_index(&h.name).is_ok() {
+                        self.data.write().states.remove(&h.name);
+                        transitions += 1;
+                        continue;
+                    }
                 }
             }
 
             // 2. Cold phase check (archive & offload local segments to S3/FS cold object store!)
             if let Some(cold_phase) = policy.phases.get("cold") {
-                let min_ms = cold_phase
-                    .min_age
-                    .as_deref()
-                    .and_then(parse_duration_ms)
-                    .unwrap_or(0);
-                if age_ms >= min_ms {
-                    let mut archived = 0usize;
-                    let mut err_msg = None;
-                    if let Some(store) = cold_store {
-                        for shard in &h.shards {
-                            match archive_and_offload_shard_segments(store, &h.name, shard).await {
-                                Ok(n) => archived += n,
-                                Err(e) => {
-                                    err_msg = Some(e.to_string());
-                                    break;
+                if let Some(min_ms) = parse_phase_min_age_ms(cold_phase.min_age.as_deref()) {
+                    if age_ms >= min_ms {
+                        let mut archived = 0usize;
+                        let mut err_msg = None;
+                        if let Some(store) = cold_store {
+                            for shard in &h.shards {
+                                match archive_and_offload_shard_segments(store, &h.name, shard)
+                                    .await
+                                {
+                                    Ok(n) => archived += n,
+                                    Err(e) => {
+                                        err_msg = Some(e.to_string());
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        let prev_archived = self
+                            .data
+                            .read()
+                            .states
+                            .get(&h.name)
+                            .map(|s| s.cold_archived_segments)
+                            .unwrap_or(0);
+                        self.data.write().states.insert(
+                            h.name.clone(),
+                            IlmIndexState {
+                                index: h.name.clone(),
+                                policy: policy_name.clone(),
+                                phase: "cold".into(),
+                                cold_archived_segments: prev_archived + archived,
+                                updated_at_ms: now,
+                                failed_step: err_msg.as_ref().map(|_| "cold_archive".to_string()),
+                                step_info: err_msg,
+                            },
+                        );
+                        if archived > 0 {
+                            transitions += 1;
+                        }
+                        continue;
                     }
-                    let prev_archived = self
-                        .data
-                        .read()
-                        .states
-                        .get(&h.name)
-                        .map(|s| s.cold_archived_segments)
-                        .unwrap_or(0);
-                    self.data.write().states.insert(
-                        h.name.clone(),
-                        IlmIndexState {
-                            index: h.name.clone(),
-                            policy: policy_name.clone(),
-                            phase: "cold".into(),
-                            cold_archived_segments: prev_archived + archived,
-                            updated_at_ms: now,
-                            failed_step: err_msg.as_ref().map(|_| "cold_archive".to_string()),
-                            step_info: err_msg,
-                        },
-                    );
-                    if archived > 0 {
-                        transitions += 1;
-                    }
-                    continue;
                 }
             }
 
             // 3. Warm phase check (ForceMerge into compact 1-segment per shard)
             if let Some(warm_phase) = policy.phases.get("warm") {
-                let min_ms = warm_phase
-                    .min_age
-                    .as_deref()
-                    .and_then(parse_duration_ms)
-                    .unwrap_or(0);
-                if age_ms >= min_ms {
-                    let mut merged = 0usize;
-                    for shard in &h.shards {
-                        merged += shard.force_merge(1).unwrap_or(0);
+                if let Some(min_ms) = parse_phase_min_age_ms(warm_phase.min_age.as_deref()) {
+                    if age_ms >= min_ms {
+                        let mut merged = 0usize;
+                        for shard in &h.shards {
+                            merged += shard.force_merge(1).unwrap_or(0);
+                        }
+                        self.data.write().states.insert(
+                            h.name.clone(),
+                            IlmIndexState {
+                                index: h.name.clone(),
+                                policy: policy_name.clone(),
+                                phase: "warm".into(),
+                                cold_archived_segments: 0,
+                                updated_at_ms: now,
+                                failed_step: None,
+                                step_info: None,
+                            },
+                        );
+                        if merged > 0 {
+                            transitions += 1;
+                        }
+                        continue;
                     }
-                    self.data.write().states.insert(
-                        h.name.clone(),
-                        IlmIndexState {
-                            index: h.name.clone(),
-                            policy: policy_name.clone(),
-                            phase: "warm".into(),
-                            cold_archived_segments: 0,
-                            updated_at_ms: now,
-                            failed_step: None,
-                            step_info: None,
-                        },
-                    );
-                    if merged > 0 {
-                        transitions += 1;
-                    }
-                    continue;
                 }
             }
 
@@ -463,4 +496,72 @@ fn next_rollover_name(current: &str) -> String {
         }
     }
     format!("{current}-000002")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn test_ilm_rejects_invalid_min_age_and_does_not_immediately_transition() {
+        let dir = tempdir().unwrap();
+        let ilm = IlmManager::open(dir.path()).unwrap();
+
+        let mut bad_phases = BTreeMap::new();
+        bad_phases.insert(
+            "cold".to_string(),
+            IlmPhaseSpec {
+                min_age: Some("not-a-duration".to_string()),
+                actions: BTreeMap::new(),
+            },
+        );
+        assert!(
+            ilm.put_policy("bad-pol".to_string(), bad_phases).is_err(),
+            "put_policy must reject unparseable min_age"
+        );
+
+        // Simulate a legacy persisted policy with invalid min_age on disk: evaluate_once must
+        // NOT fall back to 0ms and immediately transition a fresh index.
+        let legacy_json = json!({
+            "running": true,
+            "policies": {
+                "legacy-bad": {
+                    "name": "legacy-bad",
+                    "phases": {
+                        "cold": { "min_age": "bad-duration", "actions": {} },
+                        "warm": { "min_age": "bad-duration", "actions": {} }
+                    }
+                }
+            },
+            "states": {}
+        });
+        std::fs::write(
+            dir.path().join("ilm_policies.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let ilm_reloaded = IlmManager::open(dir.path()).unwrap();
+        let engine = StorageEngine::open(rs_common::NodeConfig {
+            data_dir: dir.path().join("storage"),
+            ..rs_common::NodeConfig::default()
+        })
+        .unwrap();
+        let mut settings = rs_storage::IndexSettings::default();
+        settings.ilm_policy = Some("legacy-bad".to_string());
+        engine
+            .create_index("fresh-logs", Some(settings), None, None)
+            .unwrap();
+
+        ilm_reloaded.evaluate_once(&engine, None).await.unwrap();
+        let st = ilm_reloaded
+            .index_states()
+            .into_iter()
+            .find(|s| s.index == "fresh-logs")
+            .unwrap();
+        assert_eq!(
+            st.phase, "hot",
+            "invalid min_age must never default to 0ms and immediately move fresh index out of hot"
+        );
+    }
 }
