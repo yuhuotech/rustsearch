@@ -1669,7 +1669,92 @@ pub fn merge_agg_maps(
     }
 }
 
+/// Per-segment security context enforcing Document-Level Security (DLS) and Field-Level Security (FLS)
+/// inside all aggregations (including `global`, `significant_terms`, `top_hits`, and `scripted_metric`).
+#[derive(Default, Clone, Copy)]
+pub struct AggSecurityCtx<'a> {
+    pub dls_bm: Option<&'a RoaringBitmap>,
+    pub fls_includes: &'a [String],
+    pub fls_excludes: &'a [String],
+}
+
+impl<'a> AggSecurityCtx<'a> {
+    pub fn has_fls(&self) -> bool {
+        !self.fls_includes.is_empty() || !self.fls_excludes.is_empty()
+    }
+
+    pub fn field_allowed(&self, field: &str, mapping: &IndexMapping) -> bool {
+        if !self.has_fls() {
+            return true;
+        }
+        let resolved = mapping.resolve_alias(field);
+        crate::executor::fls_allows_field(field, self.fls_includes, self.fls_excludes)
+            && crate::executor::fls_allows_field(resolved, self.fls_includes, self.fls_excludes)
+    }
+}
+
+fn agg_spec_fields_allowed(spec: &AggSpec, mapping: &IndexMapping, sec: &AggSecurityCtx<'_>) -> bool {
+    if !sec.has_fls() {
+        return true;
+    }
+    match spec {
+        AggSpec::Avg { field }
+        | AggSpec::Sum { field }
+        | AggSpec::Min { field }
+        | AggSpec::Max { field }
+        | AggSpec::Stats { field }
+        | AggSpec::ExtendedStats { field, .. }
+        | AggSpec::ValueCount { field }
+        | AggSpec::Cardinality { field }
+        | AggSpec::Percentiles { field, .. }
+        | AggSpec::PercentileRanks { field, .. }
+        | AggSpec::MedianAbsoluteDeviation { field }
+        | AggSpec::StringStats { field }
+        | AggSpec::Terms { field, .. }
+        | AggSpec::Histogram { field, .. }
+        | AggSpec::DateHistogram { field, .. }
+        | AggSpec::AutoDateHistogram { field, .. }
+        | AggSpec::Range { field, .. }
+        | AggSpec::DateRange { field, .. }
+        | AggSpec::IpRange { field, .. }
+        | AggSpec::GeoDistance { field, .. }
+        | AggSpec::GeohashGrid { field, .. }
+        | AggSpec::GeoBounds { field }
+        | AggSpec::GeoCentroid { field }
+        | AggSpec::SignificantTerms { field, .. }
+        | AggSpec::Missing { field, .. } => sec.field_allowed(field, mapping),
+        AggSpec::WeightedAvg {
+            value_field,
+            weight_field,
+        } => sec.field_allowed(value_field, mapping) && sec.field_allowed(weight_field, mapping),
+        AggSpec::MultiTerms { fields, .. } => fields
+            .iter()
+            .all(|f| sec.field_allowed(f, mapping)),
+        AggSpec::Composite { sources, .. } => sources
+            .iter()
+            .all(|s| sec.field_allowed(&s.field, mapping)),
+        AggSpec::TopMetrics { metrics, sort, .. } => {
+            metrics.iter().all(|m| sec.field_allowed(m, mapping))
+                && sort
+                    .iter()
+                    .all(|s| s.field.starts_with('_') || sec.field_allowed(&s.field, mapping))
+        }
+        AggSpec::Nested { path, .. } => sec.field_allowed(path, mapping),
+        AggSpec::TopHits { sort, .. } => sort
+            .iter()
+            .all(|s| s.field.starts_with('_') || sec.field_allowed(&s.field, mapping)),
+        AggSpec::Filter { .. }
+        | AggSpec::Filters { .. }
+        | AggSpec::Global { .. }
+        | AggSpec::ReverseNested { .. }
+        | AggSpec::Sampler { .. }
+        | AggSpec::ScriptedMetric { .. }
+        | AggSpec::Pipeline(_) => true,
+    }
+}
+
 /// Evaluates aggregations over a segment's matched `doc_ids` using 4096-doc SIMD columnar batches.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_segment_aggs<F>(
     index_name: &str,
     specs: &BTreeMap<String, AggSpec>,
@@ -1678,6 +1763,7 @@ pub fn execute_segment_aggs<F>(
     mapping: &IndexMapping,
     now_ms: i64,
     eval_filter: &F,
+    sec: &AggSecurityCtx<'_>,
 ) -> BTreeMap<String, AggState>
 where
     F: Fn(&crate::dsl::QueryNode, &SegmentReader, &IndexMapping, i64) -> RoaringBitmap,
@@ -1699,6 +1785,7 @@ where
                 mapping,
                 now_ms,
                 eval_filter,
+                sec,
             )
         };
         results.insert(name.clone(), state);
@@ -1706,6 +1793,7 @@ where
     results
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_single_agg<F>(
     index_name: &str,
     spec: &AggSpec,
@@ -1714,10 +1802,14 @@ fn eval_single_agg<F>(
     mapping: &IndexMapping,
     now_ms: i64,
     eval_filter: &F,
+    sec: &AggSecurityCtx<'_>,
 ) -> AggState
 where
     F: Fn(&crate::dsl::QueryNode, &SegmentReader, &IndexMapping, i64) -> RoaringBitmap,
 {
+    if !agg_spec_fields_allowed(spec, mapping, sec) {
+        return AggState::empty_from_spec(spec);
+    }
     match spec {
         AggSpec::Pipeline(p) => AggState::Pipeline(p.clone()),
         AggSpec::Terms {
@@ -1800,6 +1892,7 @@ where
                                 mapping,
                                 now_ms,
                                 eval_filter,
+                                sec,
                             );
                             buckets.insert(k.to_string(), (cnt, sub));
                         }
@@ -1815,6 +1908,7 @@ where
                                 mapping,
                                 now_ms,
                                 eval_filter,
+                                sec,
                             );
                             buckets.insert(miss_key.clone(), (cnt, sub));
                         }
@@ -1855,6 +1949,7 @@ where
                         mapping,
                         now_ms,
                         eval_filter,
+                        sec,
                     );
                     buckets.insert(ks, (cnt, sub));
                 }
@@ -1869,6 +1964,7 @@ where
                             mapping,
                             now_ms,
                             eval_filter,
+                            sec,
                         );
                         buckets.insert(miss_key.clone(), (cnt, sub));
                     }
@@ -1904,6 +2000,7 @@ where
                             mapping,
                             now_ms,
                             eval_filter,
+                            sec,
                         );
                         buckets.insert(label.to_string(), (cnt, sub));
                     }
@@ -1926,6 +2023,7 @@ where
                         mapping,
                         now_ms,
                         eval_filter,
+                        sec,
                     );
                     buckets.insert(miss_key.clone(), (docs.len() as u64, sub));
                 }
@@ -1968,6 +2066,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 );
                 buckets.insert(k, (cnt, sub));
             }
@@ -2015,6 +2114,7 @@ where
                             mapping,
                             now_ms,
                             eval_filter,
+                            sec,
                         );
                         buckets.insert(b, (cnt, sub));
                     }
@@ -2060,6 +2160,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 );
                 raw_buckets.insert(k, (cnt, sub));
             }
@@ -2092,6 +2193,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 );
                 buckets.insert(b, (cnt, sub));
             }
@@ -2137,6 +2239,7 @@ where
                             mapping,
                             now_ms,
                             eval_filter,
+                            sec,
                         )
                     };
                     (cnt, sub)
@@ -2167,6 +2270,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 )
             };
             AggState::Filter {
@@ -2195,6 +2299,7 @@ where
                         mapping,
                         now_ms,
                         eval_filter,
+                        sec,
                     )
                 };
                 buckets.insert(name.clone(), (cnt, sub));
@@ -2227,6 +2332,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 )
             };
             AggState::Missing {
@@ -2274,6 +2380,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 );
                 buckets.insert(k, (cnt, sub));
             }
@@ -2407,6 +2514,7 @@ where
                             mapping,
                             now_ms,
                             eval_filter,
+                            sec,
                         )
                     };
                     (cnt, sub)
@@ -2463,6 +2571,7 @@ where
                             mapping,
                             now_ms,
                             eval_filter,
+                            sec,
                         )
                     };
                     (cnt, sub)
@@ -2503,6 +2612,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 );
                 buckets.insert(gh, (cnt, sub));
             }
@@ -2512,8 +2622,12 @@ where
             }
         }
         AggSpec::Global { sub_aggs } => {
-            let del = seg.deleted_bitmap_clone();
-            let all_live: Vec<DocId> = (0..seg.doc_count).filter(|d| !del.contains(*d)).collect();
+            let all_live: Vec<DocId> = if let Some(dls) = sec.dls_bm {
+                dls.iter().collect()
+            } else {
+                let del = seg.deleted_bitmap_clone();
+                (0..seg.doc_count).filter(|d| !del.contains(*d)).collect()
+            };
             let doc_count = all_live.len() as u64;
             let sub = if all_live.is_empty() {
                 empty_agg_map(sub_aggs)
@@ -2526,6 +2640,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 )
             };
             AggState::Filter {
@@ -2561,6 +2676,7 @@ where
                     mapping,
                     now_ms,
                     eval_filter,
+                    sec,
                 )
             };
             AggState::Filter {
@@ -2578,6 +2694,7 @@ where
                 mapping,
                 now_ms,
                 eval_filter,
+                sec,
             );
             AggState::Filter {
                 doc_count,
@@ -2590,14 +2707,24 @@ where
             sub_aggs,
         } => {
             let del = seg.deleted_bitmap_clone();
-            let bg_total = seg.doc_count.saturating_sub(del.len() as u32) as u64;
+            let bg_total = if let Some(dls) = sec.dls_bm {
+                dls.len()
+            } else {
+                seg.doc_count.saturating_sub(del.len() as u32) as u64
+            };
             let fg_total = docs.len() as u64;
             let mut buckets = HashMap::new();
             if let Some(kw) = seg.keyword_column(field) {
                 let mut bg_counts = vec![0u64; kw.dict_count];
-                for d in 0..seg.doc_count {
-                    if !del.contains(d) {
+                if let Some(dls) = sec.dls_bm {
+                    for d in dls.iter() {
                         kw.for_each_ord(d, |o| bg_counts[o as usize] += 1);
+                    }
+                } else {
+                    for d in 0..seg.doc_count {
+                        if !del.contains(d) {
+                            kw.for_each_ord(d, |o| bg_counts[o as usize] += 1);
+                        }
                     }
                 }
                 let mut fg_docs: Vec<Vec<DocId>> = vec![Vec::new(); kw.dict_count];
@@ -2616,6 +2743,7 @@ where
                             mapping,
                             now_ms,
                             eval_filter,
+                            sec,
                         );
                         buckets.insert(kw.dict_str(ord as u32).to_string(), (fg, bg, sub));
                     }
@@ -2641,6 +2769,7 @@ where
                 mapping,
                 now_ms,
                 eval_filter,
+                sec,
             );
             AggState::Filter {
                 doc_count: sampled.len() as u64,
@@ -2791,7 +2920,14 @@ where
             let mut vals = Vec::new();
             for &d in docs {
                 if let Ok(bytes) = seg.doc_source_bytes(d) {
-                    if let Ok(doc_v) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Ok(mut doc_v) = serde_json::from_slice::<Value>(&bytes) {
+                        if sec.has_fls() {
+                            doc_v = crate::executor::filter_json_fields(
+                                doc_v,
+                                sec.fls_includes,
+                                sec.fls_excludes,
+                            );
+                        }
                         if let Ok(res) = eval_script_value(map_script, &doc_v) {
                             if !res.is_null() {
                                 vals.push(res);
@@ -2829,11 +2965,18 @@ where
                 .into_iter()
                 .filter_map(|(sc, d)| {
                     let id = seg.doc_id_str(d)?.to_string();
-                    let src = seg
+                    let mut src = seg
                         .doc_source_bytes(d)
                         .ok()
                         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                         .unwrap_or(Value::Null);
+                    if sec.has_fls() {
+                        src = crate::executor::filter_json_fields(
+                            src,
+                            sec.fls_includes,
+                            sec.fls_excludes,
+                        );
+                    }
                     Some((sc, index_name.to_string(), id, src))
                 })
                 .collect();

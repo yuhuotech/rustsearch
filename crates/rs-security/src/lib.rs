@@ -436,11 +436,21 @@ impl SecurityManager {
     }
 
     /// Resolves effective Document-Level Security (DLS) query and Field-Level Security (FLS) filters
-    /// for a principal reading `index_target`.
+    /// for a principal reading `index_target` (plus optional extra target names such as data stream name).
+    /// Strictly Fail-Closed: malformed DLS queries or missing read rules yield `match_none`.
     pub fn resolve_dls_fls(
         &self,
         principal: &AuthenticatedPrincipal,
         index_target: &str,
+    ) -> DlsFlsPolicy {
+        self.resolve_dls_fls_with_aliases(principal, index_target, &[])
+    }
+
+    pub fn resolve_dls_fls_with_aliases(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        index_target: &str,
+        extra_names: &[&str],
     ) -> DlsFlsPolicy {
         if !self.enabled || principal.roles.iter().any(|r| r == "superuser") {
             return DlsFlsPolicy {
@@ -449,6 +459,7 @@ impl SecurityManager {
             };
         }
         let guard = self.data.read();
+        let mut matched_any_rule = false;
         let mut dls_queries: Vec<Value> = Vec::new();
         let mut any_unrestricted_docs = false;
         let mut fls_grants: Vec<String> = Vec::new();
@@ -460,12 +471,11 @@ impl SecurityManager {
                 continue;
             };
             for rule in &role.indices {
-                let name_ok = index_target == "_all"
-                    || index_target == "*"
-                    || rule
-                        .names
-                        .iter()
-                        .any(|pat| pat == "*" || wildcard_match(pat, index_target));
+                let name_ok = rule.names.iter().any(|pat| {
+                    pat == "*"
+                        || wildcard_match(pat, index_target)
+                        || extra_names.iter().any(|alt| wildcard_match(pat, alt))
+                });
                 if !name_ok {
                     continue;
                 }
@@ -476,19 +486,22 @@ impl SecurityManager {
                 if !can_read {
                     continue;
                 }
+                matched_any_rule = true;
                 if let Some(q) = &rule.query {
-                    // ES allows `query` to be either a JSON object or a stringified JSON query
+                    // ES allows `query` to be either a JSON object or a stringified JSON query.
+                    // Fail-Closed: invalid DLS syntax evaluates to `match_none` instead of opening access.
                     let parsed_q = if let Some(s) = q.as_str() {
-                        serde_json::from_str::<Value>(s).ok()
+                        serde_json::from_str::<Value>(s)
+                            .ok()
+                            .filter(|v| v.is_object())
                     } else if q.is_object() {
                         Some(q.clone())
                     } else {
                         None
                     };
-                    if let Some(pq) = parsed_q {
-                        dls_queries.push(pq);
-                    } else {
-                        any_unrestricted_docs = true;
+                    match parsed_q {
+                        Some(pq) => dls_queries.push(pq),
+                        None => dls_queries.push(serde_json::json!({ "match_none": {} })),
                     }
                 } else {
                     any_unrestricted_docs = true;
@@ -509,6 +522,15 @@ impl SecurityManager {
                     any_unrestricted_fields = true;
                 }
             }
+        }
+
+        if !matched_any_rule {
+            return DlsFlsPolicy {
+                unrestricted: false,
+                dls_query: Some(serde_json::json!({ "match_none": {} })),
+                fls_includes: Vec::new(),
+                fls_excludes: vec!["*".into()],
+            };
         }
 
         let dls_query = if any_unrestricted_docs || dls_queries.is_empty() {

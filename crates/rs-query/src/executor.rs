@@ -1,5 +1,6 @@
 use crate::agg::{
-    AggState, empty_agg_map, execute_segment_aggs, finalize_aggs_with_pipelines, merge_agg_maps,
+    AggSecurityCtx, AggState, empty_agg_map, execute_segment_aggs, finalize_aggs_with_pipelines,
+    merge_agg_maps,
 };
 use crate::cache::{PitSession, global_filter_cache};
 use crate::dsl::{
@@ -276,6 +277,8 @@ struct ExecCounters {
     zm_skipped_blocks: AtomicUsize,
     bmw_skipped_blocks: AtomicUsize,
     filter_cache_hits: AtomicUsize,
+    fls_includes: Vec<String>,
+    fls_excludes: Vec<String>,
 }
 
 impl Default for ExecCounters {
@@ -284,7 +287,23 @@ impl Default for ExecCounters {
             zm_skipped_blocks: AtomicUsize::new(0),
             bmw_skipped_blocks: AtomicUsize::new(0),
             filter_cache_hits: AtomicUsize::new(0),
+            fls_includes: Vec::new(),
+            fls_excludes: Vec::new(),
         }
+    }
+}
+
+impl ExecCounters {
+    fn with_fls(includes: &[String], excludes: &[String]) -> Self {
+        Self {
+            fls_includes: includes.to_vec(),
+            fls_excludes: excludes.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn has_fls(&self) -> bool {
+        !self.fls_includes.is_empty() || !self.fls_excludes.is_empty()
     }
 }
 
@@ -700,15 +719,22 @@ fn execute_segment_work(
         } else {
             None
         };
+        // Enforce Field-Level Security BEFORE highlight, script_fields, runtime_mappings,
+        // stored_fields, and nested inner_hits so forbidden fields can never leak through any side channel.
+        let fls_val = if has_fls {
+            raw_val.map(|v| filter_json_fields(v, &req.fls_includes, &req.fls_excludes))
+        } else {
+            raw_val
+        };
 
-        let highlight = match (&req.highlight, &raw_val) {
+        let highlight = match (&req.highlight, &fls_val) {
             (Some(hl_spec), Some(val)) => build_highlights(val, hl_spec, &highlight_terms),
             _ => None,
         };
 
         // Evaluate script_fields, runtime_mappings, and requested `fields` / `stored_fields`
         let mut fields_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        if let Some(val) = &raw_val {
+        if let Some(val) = &fls_val {
             for (fname, spec) in &req.script_fields {
                 if let Ok(v) = eval_script_value(spec, val) {
                     if !v.is_null() {
@@ -750,7 +776,7 @@ fn execute_segment_work(
 
         // Compute `nested.inner_hits` if requested in query
         let inner_hits = if !nested_ih_specs.is_empty() {
-            if let Some(val) = &raw_val {
+            if let Some(val) = &fls_val {
                 let mut ih_out = BTreeMap::new();
                 for (npath, nq, ih_spec) in &nested_ih_specs {
                     let name = ih_spec.name.clone().unwrap_or_else(|| npath.clone());
@@ -798,17 +824,14 @@ fn execute_segment_work(
             None
         };
 
-        let mut source = match (&req.source_filter, raw_val) {
+        let source = match (&req.source_filter, fls_val) {
             (SourceFilter::None, _) => None,
             (SourceFilter::All, v) => v,
             (SourceFilter::Patterns { includes, excludes }, Some(v)) => {
-                Some(apply_source_filter(v, includes, excludes))
+                Some(filter_json_fields(v, includes, excludes))
             }
             _ => None,
         };
-        if has_fls {
-            source = source.map(|v| apply_source_filter(v, &req.fls_includes, &req.fls_excludes));
-        }
 
         let sort_values = if has_custom_sort {
             cand.sort_keys.iter().map(|k| k.to_json()).collect()
@@ -919,7 +942,7 @@ fn execute_on_segment_inner(
     needed_top: usize,
 ) -> SegmentExecOutput {
     let q_start = Instant::now();
-    let counters = ExecCounters::default();
+    let counters = ExecCounters::with_fls(&req.fls_includes, &req.fls_excludes);
     let has_global_agg = req
         .aggs
         .values()
@@ -978,7 +1001,14 @@ fn execute_on_segment_inner(
             ));
         }
         for kreq in all_knns {
-            lists.push(eval_knn_scored(kreq, &w.seg, &w.mapping, req.now_ms, &counters));
+            lists.push(eval_knn_scored(
+                kreq,
+                &w.seg,
+                &w.mapping,
+                req.now_ms,
+                &counters,
+                dls_bm.as_ref(),
+            ));
         }
         let fused = if lists.len() == 1 {
             lists.pop().unwrap()
@@ -1085,6 +1115,11 @@ fn execute_on_segment_inner(
             }
             bm
         };
+        let agg_sec = AggSecurityCtx {
+            dls_bm: dls_bm.as_ref(),
+            fls_includes: &req.fls_includes,
+            fls_excludes: &req.fls_excludes,
+        };
         execute_segment_aggs(
             &w.index_name,
             &req.aggs,
@@ -1093,6 +1128,7 @@ fn execute_on_segment_inner(
             &w.mapping,
             req.now_ms,
             &eval_fn,
+            &agg_sec,
         )
     } else {
         empty_agg_map(&req.aggs)
@@ -1238,15 +1274,19 @@ fn eval_knn_scored(
     mapping: &IndexMapping,
     now_ms: i64,
     counters: &ExecCounters,
+    dls_bm: Option<&RoaringBitmap>,
 ) -> Vec<(DocId, f32)> {
     let Some(hnsw) = seg.vector_index(&knn.field) else {
         return Vec::new();
     };
-    let allowed = if let Some(filter_q) = &knn.filter {
+    let mut allowed = if let Some(filter_q) = &knn.filter {
         eval_filter_bitmap(filter_q, seg, mapping, now_ms, counters)
     } else {
         live_docs_bitmap(seg)
     };
+    if let Some(dls) = dls_bm {
+        allowed &= dls;
+    }
     match hnsw.search(&knn.query_vector, knn.k, knn.num_candidates, &allowed) {
         Ok(res) => res
             .into_iter()
@@ -1791,7 +1831,14 @@ fn eval_filter_uncached(
             let mut bm = RoaringBitmap::new();
             for d in live.iter() {
                 if let Ok(raw) = seg.doc_source_bytes(d) {
-                    if let Ok(doc_val) = serde_json::from_slice::<Value>(&raw) {
+                    if let Ok(mut doc_val) = serde_json::from_slice::<Value>(&raw) {
+                        if counters.has_fls() {
+                            doc_val = filter_json_fields(
+                                doc_val,
+                                &counters.fls_includes,
+                                &counters.fls_excludes,
+                            );
+                        }
                         if eval_bool_expr(&script.source, &doc_val, &script.params).unwrap_or(false)
                         {
                             bm.insert(d);
@@ -2101,7 +2148,7 @@ fn eval_filter_uncached(
             }
             bm
         }
-        QueryNode::Knn(knn) => eval_knn_scored(knn, seg, mapping, now_ms, counters)
+        QueryNode::Knn(knn) => eval_knn_scored(knn, seg, mapping, now_ms, counters, None)
             .into_iter()
             .map(|(d, _)| d)
             .collect(),
@@ -2401,7 +2448,7 @@ fn eval_scored_map(
                 bmw_top_k,
             )
         }
-        QueryNode::Knn(knn) => eval_knn_scored(knn, seg, mapping, now_ms, counters)
+        QueryNode::Knn(knn) => eval_knn_scored(knn, seg, mapping, now_ms, counters, None)
             .into_iter()
             .collect(),
         QueryNode::Term {
@@ -2692,7 +2739,14 @@ fn eval_scored_map(
                     }
                     if let Some(script) = script_score {
                         if let Ok(raw) = seg.doc_source_bytes(d) {
-                            if let Ok(doc_v) = serde_json::from_slice::<Value>(&raw) {
+                            if let Ok(mut doc_v) = serde_json::from_slice::<Value>(&raw) {
+                                if counters.has_fls() {
+                                    doc_v = filter_json_fields(
+                                        doc_v,
+                                        &counters.fls_includes,
+                                        &counters.fls_excludes,
+                                    );
+                                }
                                 if let Ok(sv) =
                                     eval_numeric_expr(&script.source, &doc_v, &script.params)
                                 {
@@ -2709,7 +2763,7 @@ fn eval_scored_map(
                             continue;
                         }
                     }
-                    func_scores.push(eval_single_score_fn(seg, d, fspec));
+                    func_scores.push(eval_single_score_fn(seg, d, fspec, counters));
                 }
                 let combined: f64 = if func_scores.is_empty() {
                     1.0
@@ -3615,17 +3669,301 @@ fn compare_search_hits(a: &SearchHit, b: &SearchHit, sorts: &[SortSpec]) -> Orde
     a.id.cmp(&b.id)
 }
 
-fn apply_source_filter(val: Value, includes: &[String], excludes: &[String]) -> Value {
-    let Value::Object(map) = val else { return val };
-    let mut out = Map::new();
-    for (k, v) in map {
-        let inc = includes.is_empty() || includes.iter().any(|p| wildcard_match(p, &k));
-        let exc = excludes.iter().any(|p| wildcard_match(p, &k));
-        if inc && !exc {
-            out.insert(k, v);
-        }
+/// Recursively filters a JSON `_source` document according to ES dotted include/exclude patterns
+/// (supporting nested paths like `user.ssn` and wildcards like `pii.*`).
+pub fn filter_json_fields(val: Value, includes: &[String], excludes: &[String]) -> Value {
+    if includes.is_empty() && excludes.is_empty() {
+        return val;
     }
-    Value::Object(out)
+    filter_json_fields_at(val, "", includes, excludes).unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+fn path_is_excluded(path: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|p| {
+        p == path
+            || wildcard_match(p, path)
+            || (!p.contains('*') && !p.contains('?') && path.starts_with(&format!("{p}.")))
+    })
+}
+
+fn path_is_directly_included(path: &str, includes: &[String]) -> bool {
+    includes.is_empty()
+        || includes.iter().any(|p| {
+            p == "*"
+                || p == path
+                || wildcard_match(p, path)
+                || (!p.contains('*') && !p.contains('?') && path.starts_with(&format!("{p}.")))
+        })
+}
+
+fn path_could_have_included_descendant(path: &str, includes: &[String]) -> bool {
+    if includes.is_empty() {
+        return true;
+    }
+    let prefix = format!("{path}.");
+    includes.iter().any(|p| {
+        p == "*"
+            || p.starts_with(&prefix)
+            || wildcard_match(p, path)
+            || (p.contains('*')
+                && p.split('.')
+                    .next()
+                    .map(|seg| wildcard_match(seg, path.split('.').next().unwrap_or(path)))
+                    .unwrap_or(false))
+    })
+}
+
+fn filter_json_fields_at(
+    val: Value,
+    cur_path: &str,
+    includes: &[String],
+    excludes: &[String],
+) -> Option<Value> {
+    if !cur_path.is_empty() && path_is_excluded(cur_path, excludes) {
+        return None;
+    }
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                let next_path = if cur_path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{cur_path}.{k}")
+                };
+                if path_is_excluded(&next_path, excludes) {
+                    continue;
+                }
+                let direct_inc = path_is_directly_included(&next_path, includes);
+                if direct_inc {
+                    if !excludes.is_empty() && (v.is_object() || v.is_array()) {
+                        if let Some(filtered) = filter_json_fields_at(v, &next_path, &[], excludes)
+                        {
+                            out.insert(k, filtered);
+                        }
+                    } else {
+                        out.insert(k, v);
+                    }
+                } else if (v.is_object() || v.is_array())
+                    && path_could_have_included_descendant(&next_path, includes)
+                {
+                    if let Some(filtered) =
+                        filter_json_fields_at(v, &next_path, includes, excludes)
+                    {
+                        let keep = match &filtered {
+                            Value::Object(m) => !m.is_empty(),
+                            Value::Array(a) => !a.is_empty(),
+                            _ => true,
+                        };
+                        if keep {
+                            out.insert(k, filtered);
+                        }
+                    }
+                }
+            }
+            Some(Value::Object(out))
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if item.is_object() || item.is_array() {
+                    if let Some(filtered) =
+                        filter_json_fields_at(item, cur_path, includes, excludes)
+                    {
+                        out.push(filtered);
+                    }
+                } else {
+                    out.push(item);
+                }
+            }
+            Some(Value::Array(out))
+        }
+        other => Some(other),
+    }
+}
+
+/// Fail-closed DLS evaluator against a single JSON document (used by GET / HEAD / _source / _mget / _explain).
+/// Supports standard ES DLS query types; unsupported query forms fail closed (`false`).
+pub fn eval_dls_query_on_json(q: &QueryNode, doc: &Value, now_ms: i64) -> bool {
+    match q {
+        QueryNode::MatchAll { .. } => true,
+        QueryNode::MatchNone => false,
+        QueryNode::Term { field, value, .. } => {
+            let f = field.strip_suffix(".keyword").unwrap_or(field);
+            let Some(actual) = rs_schema::get_dotted(doc, f) else {
+                return false;
+            };
+            json_value_matches_term(actual, value)
+        }
+        QueryNode::Terms { field, values, .. } => {
+            let f = field.strip_suffix(".keyword").unwrap_or(field);
+            let Some(actual) = rs_schema::get_dotted(doc, f) else {
+                return false;
+            };
+            values.iter().any(|v| json_value_matches_term(actual, v))
+        }
+        QueryNode::Exists { field, .. } => {
+            let f = field.strip_suffix(".keyword").unwrap_or(field);
+            match rs_schema::get_dotted(doc, f) {
+                None | Some(Value::Null) => false,
+                Some(Value::Array(arr)) => arr.iter().any(|v| !v.is_null()),
+                Some(_) => true,
+            }
+        }
+        QueryNode::Prefix { field, value, .. } => {
+            let f = field.strip_suffix(".keyword").unwrap_or(field);
+            let Some(actual) = rs_schema::get_dotted(doc, f) else {
+                return false;
+            };
+            json_strings(actual)
+                .iter()
+                .any(|s| s.starts_with(value.as_str()))
+        }
+        QueryNode::Wildcard { field, value, .. } => {
+            let f = field.strip_suffix(".keyword").unwrap_or(field);
+            let Some(actual) = rs_schema::get_dotted(doc, f) else {
+                return false;
+            };
+            json_strings(actual).iter().any(|s| wildcard_match(value, s))
+        }
+        QueryNode::Regexp { field, value, .. } => {
+            let f = field.strip_suffix(".keyword").unwrap_or(field);
+            let Some(actual) = rs_schema::get_dotted(doc, f) else {
+                return false;
+            };
+            let Ok(re) = regex::Regex::new(&format!("^(?:{value})$")) else {
+                return false;
+            };
+            json_strings(actual).iter().any(|s| re.is_match(s))
+        }
+        QueryNode::Range {
+            field,
+            gte,
+            gt,
+            lte,
+            lt,
+            ..
+        } => {
+            let f = field.strip_suffix(".keyword").unwrap_or(field);
+            let Some(actual) = rs_schema::get_dotted(doc, f) else {
+                return false;
+            };
+            let nums = json_numbers_or_dates(actual);
+            if nums.is_empty() {
+                return false;
+            }
+            let lo_gte = gte.as_ref().and_then(|b| b.as_f64(now_ms, false));
+            let lo_gt = gt.as_ref().and_then(|b| b.as_f64(now_ms, true));
+            let hi_lte = lte.as_ref().and_then(|b| b.as_f64(now_ms, true));
+            let hi_lt = lt.as_ref().and_then(|b| b.as_f64(now_ms, false));
+            if (gte.is_some() && lo_gte.is_none())
+                || (gt.is_some() && lo_gt.is_none())
+                || (lte.is_some() && hi_lte.is_none())
+                || (lt.is_some() && hi_lt.is_none())
+            {
+                return false;
+            }
+            nums.into_iter().any(|n| {
+                lo_gte.map(|v| n >= v).unwrap_or(true)
+                    && lo_gt.map(|v| n > v).unwrap_or(true)
+                    && hi_lte.map(|v| n <= v).unwrap_or(true)
+                    && hi_lt.map(|v| n < v).unwrap_or(true)
+            })
+        }
+        QueryNode::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            minimum_should_match,
+            ..
+        } => {
+            if !must.iter().all(|c| eval_dls_query_on_json(c, doc, now_ms)) {
+                return false;
+            }
+            if !filter.iter().all(|c| eval_dls_query_on_json(c, doc, now_ms)) {
+                return false;
+            }
+            if must_not.iter().any(|c| eval_dls_query_on_json(c, doc, now_ms)) {
+                return false;
+            }
+            let min_should = minimum_should_match.unwrap_or_else(|| {
+                if must.is_empty() && filter.is_empty() && !should.is_empty() {
+                    1
+                } else {
+                    0
+                }
+            });
+            if min_should > 0 {
+                let matched = should
+                    .iter()
+                    .filter(|c| eval_dls_query_on_json(c, doc, now_ms))
+                    .count();
+                if matched < min_should {
+                    return false;
+                }
+            }
+            true
+        }
+        QueryNode::ConstantScore { filter, .. } => eval_dls_query_on_json(filter, doc, now_ms),
+        _ => false,
+    }
+}
+
+fn json_value_matches_term(actual: &Value, expected: &Value) -> bool {
+    match actual {
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| json_value_matches_term(item, expected)),
+        Value::String(s) => match expected {
+            Value::String(e) => s == e,
+            _ => false,
+        },
+        Value::Bool(b) => match expected {
+            Value::Bool(e) => b == e,
+            Value::String(e) => (e == "true" && *b) || (e == "false" && !*b),
+            _ => false,
+        },
+        Value::Number(n) => match expected {
+            Value::Number(en) => {
+                if let (Some(a), Some(b)) = (n.as_i64(), en.as_i64()) {
+                    a == b
+                } else if let (Some(a), Some(b)) = (n.as_f64(), en.as_f64()) {
+                    (a - b).abs() < 1e-9
+                } else {
+                    false
+                }
+            }
+            Value::String(e) => e
+                .parse::<f64>()
+                .ok()
+                .and_then(|ev| n.as_f64().map(|v| (v - ev).abs() < 1e-9))
+                .unwrap_or(false),
+            _ => false,
+        },
+        _ => actual == expected,
+    }
+}
+
+fn json_strings(actual: &Value) -> Vec<&str> {
+    match actual {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn json_numbers_or_dates(actual: &Value) -> Vec<f64> {
+    match actual {
+        Value::Number(n) => n.as_f64().into_iter().collect(),
+        Value::String(s) => rs_schema::parse_date_to_millis(s)
+            .map(|ms| ms as f64)
+            .or_else(|| s.parse::<f64>().ok())
+            .into_iter()
+            .collect(),
+        Value::Array(arr) => arr.iter().flat_map(json_numbers_or_dates).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn collect_query_highlight_terms(q: &QueryNode) -> Vec<String> {
@@ -3726,14 +4064,26 @@ fn build_highlights(
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn eval_single_score_fn(seg: &SegmentReader, doc_id: DocId, fspec: &ScoreFunction) -> f64 {
+fn eval_single_score_fn(
+    seg: &SegmentReader,
+    doc_id: DocId,
+    fspec: &ScoreFunction,
+    counters: &ExecCounters,
+) -> f64 {
     let mut val = fspec.weight.unwrap_or(1.0) as f64;
     if let Some(fvf) = &fspec.field_value_factor {
         val *= eval_field_value_factor(seg, doc_id, fvf);
     }
     if let Some(script) = &fspec.script_score {
         if let Ok(raw) = seg.doc_source_bytes(doc_id) {
-            if let Ok(doc_v) = serde_json::from_slice::<Value>(&raw) {
+            if let Ok(mut doc_v) = serde_json::from_slice::<Value>(&raw) {
+                if counters.has_fls() {
+                    doc_v = filter_json_fields(
+                        doc_v,
+                        &counters.fls_includes,
+                        &counters.fls_excludes,
+                    );
+                }
                 if let Ok(sv) = eval_numeric_expr(&script.source, &doc_v, &script.params) {
                     val *= sv;
                 }
@@ -3986,11 +4336,15 @@ fn collect_matched_nested_elements(
     }
 }
 
-fn fls_allows_field(field: &str, includes: &[String], excludes: &[String]) -> bool {
-    if !includes.is_empty() && !includes.iter().any(|p| wildcard_match(p, field)) {
+pub fn fls_allows_field(field: &str, includes: &[String], excludes: &[String]) -> bool {
+    let f = field.strip_suffix(".keyword").unwrap_or(field);
+    if path_is_excluded(field, excludes) || path_is_excluded(f, excludes) {
         return false;
     }
-    if excludes.iter().any(|p| wildcard_match(p, field)) {
+    if !includes.is_empty()
+        && !path_is_directly_included(field, includes)
+        && !path_is_directly_included(f, includes)
+    {
         return false;
     }
     true
@@ -3998,19 +4352,42 @@ fn fls_allows_field(field: &str, includes: &[String], excludes: &[String]) -> bo
 
 fn execute_suggest(work: &[SegmentWork], req: &SearchRequest) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
+    let has_fls = !req.fls_includes.is_empty() || !req.fls_excludes.is_empty();
+    let counters = ExecCounters::with_fls(&req.fls_includes, &req.fls_excludes);
     for (name, spec) in &req.suggest {
         match &spec.kind {
             SuggestKind::Completion { field, size } => {
+                if has_fls && !fls_allows_field(field, &req.fls_includes, &req.fls_excludes) {
+                    out.insert(
+                        name.clone(),
+                        json!([{
+                            "text": spec.text,
+                            "offset": 0,
+                            "length": spec.text.len(),
+                            "options": []
+                        }]),
+                    );
+                    continue;
+                }
                 let prefix = spec.text.to_lowercase();
                 let mut options: Vec<(f64, String, String, String, Value)> = Vec::new();
                 for w in work {
                     let suggest_col = w.seg.keyword_column(&format!("{field}.__suggest"));
                     let weight_col = w.seg.f64_column(&format!("{field}.__weight"));
+                    let dls_bm = req
+                        .dls_filter
+                        .as_ref()
+                        .map(|dq| eval_filter_bitmap(dq, &w.seg, &w.mapping, req.now_ms, &counters));
                     let del = w.seg.deleted_bitmap_clone();
                     if let Some(scol) = suggest_col {
                         for d in 0..w.seg.doc_count {
                             if del.contains(d) {
                                 continue;
+                            }
+                            if let Some(ref dls) = dls_bm {
+                                if !dls.contains(d) {
+                                    continue;
+                                }
                             }
                             let weight = weight_col
                                 .as_ref()
@@ -4020,12 +4397,19 @@ fn execute_suggest(work: &[SegmentWork], req: &SearchRequest) -> BTreeMap<String
                                 let cand = scol.dict_str(ord);
                                 if cand.to_lowercase().starts_with(&prefix) {
                                     let id = w.seg.doc_id_str(d).unwrap_or_default().to_string();
-                                    let src = w
+                                    let mut src = w
                                         .seg
                                         .doc_source_bytes(d)
                                         .ok()
                                         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                                         .unwrap_or(Value::Null);
+                                    if has_fls {
+                                        src = filter_json_fields(
+                                            src,
+                                            &req.fls_includes,
+                                            &req.fls_excludes,
+                                        );
+                                    }
                                     options.push((
                                         weight,
                                         cand.to_string(),
@@ -4038,7 +4422,7 @@ fn execute_suggest(work: &[SegmentWork], req: &SearchRequest) -> BTreeMap<String
                         }
                     }
                 }
-                options.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+                options.sort_by(|a, b| b.0.total_cmp(&a.0));
                 options.truncate(*size);
                 let opt_json: Vec<Value> = options
                     .into_iter()
@@ -4063,20 +4447,55 @@ fn execute_suggest(work: &[SegmentWork], req: &SearchRequest) -> BTreeMap<String
                 );
             }
             SuggestKind::Term { field, size } | SuggestKind::Phrase { field, size } => {
+                if has_fls && !fls_allows_field(field, &req.fls_includes, &req.fls_excludes) {
+                    out.insert(
+                        name.clone(),
+                        json!([{
+                            "text": spec.text,
+                            "offset": 0,
+                            "length": spec.text.len(),
+                            "options": []
+                        }]),
+                    );
+                    continue;
+                }
                 let target = spec.text.to_lowercase();
                 let mut candidates: BTreeMap<String, (f64, u32)> = BTreeMap::new();
                 for w in work {
+                    let dls_bm = req
+                        .dls_filter
+                        .as_ref()
+                        .map(|dq| eval_filter_bitmap(dq, &w.seg, &w.mapping, req.now_ms, &counters));
                     for (term, off) in w.seg.all_terms(field) {
                         if term == target {
                             continue;
                         }
                         let dist = levenshtein_bounded(&target, &term, 2);
                         if dist <= 2 {
-                            let df = w
-                                .seg
-                                .postings_at_offset(field, off)
-                                .map(|c| c.doc_freq)
-                                .unwrap_or(1);
+                            let df = if let Some(ref dls) = dls_bm {
+                                let mut c = 0u32;
+                                let mut docs_buf = Vec::with_capacity(128);
+                                if let Some(mut cursor) = w.seg.postings_at_offset(field, off) {
+                                    while cursor.next_block().is_some() {
+                                        docs_buf.clear();
+                                        cursor.decode_docs(&mut docs_buf);
+                                        for &d in &docs_buf {
+                                            if dls.contains(d) {
+                                                c += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                if c == 0 {
+                                    continue;
+                                }
+                                c
+                            } else {
+                                w.seg
+                                    .postings_at_offset(field, off)
+                                    .map(|c| c.doc_freq)
+                                    .unwrap_or(1)
+                            };
                             let score = 1.0 - (dist as f64 / target.chars().count().max(1) as f64);
                             candidates
                                 .entry(term)
@@ -4094,11 +4513,7 @@ fn execute_suggest(work: &[SegmentWork], req: &SearchRequest) -> BTreeMap<String
                     .into_iter()
                     .map(|(t, (s, f))| (t, s, f))
                     .collect();
-                sorted.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(Ordering::Equal)
-                        .then_with(|| b.2.cmp(&a.2))
-                });
+                sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
                 sorted.truncate(*size);
                 let opt_json: Vec<Value> = sorted
                     .into_iter()

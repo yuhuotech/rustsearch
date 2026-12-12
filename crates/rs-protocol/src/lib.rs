@@ -1376,4 +1376,244 @@ mod tests {
             403
         );
     }
+
+    #[tokio::test]
+    async fn test_dls_fls_cannot_be_bypassed_via_aggs_suggest_scripts_nested_or_head_explain() {
+        use base64::Engine;
+        let dir = tempdir().unwrap();
+        let cfg = NodeConfig {
+            data_dir: dir.path().to_path_buf(),
+            transport_port: 29404,
+            security_enabled: true,
+            bootstrap_password: Some("adminpass".into()),
+            ..Default::default()
+        };
+        let engine = Arc::new(StorageEngine::open(cfg).unwrap());
+        let coord = ClusterCoordinator::start(engine).await.unwrap();
+        let security =
+            Arc::new(SecurityManager::open(dir.path(), true, Some("adminpass")).unwrap());
+        let telemetry = Arc::new(Telemetry::new(100));
+        let state = AppState::new(coord, security, telemetry);
+        let app = es_router(state.clone()).with_state(state);
+
+        let admin_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("elastic:adminpass")
+        );
+        let send = |method: Method, uri: &str, auth: &str, body_opt: Option<Value>| {
+            let app_c = app.clone();
+            let auth_s = auth.to_string();
+            let uri_s = uri.to_string();
+            async move {
+                let b = match body_opt {
+                    Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+                    None => Body::empty(),
+                };
+                let resp = app_c
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri_s)
+                            .header("authorization", auth_s)
+                            .header("content-type", "application/json")
+                            .body(b)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let val: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+                (st, val)
+            }
+        };
+
+        // Create orders-1 with nested user.ssn and public-1 (unrestricted for tenant_user)
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/orders-1/_doc/o1?refresh=true",
+                &admin_auth,
+                Some(json!({
+                    "tenant": "acme",
+                    "secret": "acme-top-secret",
+                    "msg": "acme order",
+                    "user": { "name": "alice", "ssn": "111-22-3333" }
+                }))
+            )
+            .await
+            .0,
+            201
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/orders-1/_doc/o2?refresh=true",
+                &admin_auth,
+                Some(json!({
+                    "tenant": "beta",
+                    "secret": "beta-top-secret",
+                    "msg": "beta order",
+                    "user": { "name": "bob", "ssn": "999-88-7777" }
+                }))
+            )
+            .await
+            .0,
+            201
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/public-1/_doc/p1?refresh=true",
+                &admin_auth,
+                Some(json!({ "msg": "public notice" }))
+            )
+            .await
+            .0,
+            201
+        );
+
+        // Role has unrestricted access to public-*, and DLS (terms query) + FLS (secret + user.ssn) on orders-*
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/_security/role/tenant_role",
+                &admin_auth,
+                Some(json!({
+                    "cluster": ["monitor"],
+                    "indices": [
+                        {
+                            "names": ["public-*"],
+                            "privileges": ["read"]
+                        },
+                        {
+                            "names": ["orders-*"],
+                            "privileges": ["read"],
+                            "query": { "terms": { "tenant": ["acme"] } },
+                            "field_security": { "grant": ["*"], "except": ["secret", "user.ssn"] }
+                        }
+                    ]
+                }))
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/_security/user/tenant_user",
+                &admin_auth,
+                Some(json!({ "password": "pw", "roles": ["tenant_role"] }))
+            )
+            .await
+            .0,
+            200
+        );
+        let t_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("tenant_user:pw")
+        );
+
+        // 1. Global agg + top_hits must NOT bypass DLS or FLS
+        let (st, v) = send(
+            Method::POST,
+            "/orders-1/_search",
+            &t_auth,
+            Some(json!({
+                "size": 0,
+                "aggs": {
+                    "g": {
+                        "global": {},
+                        "aggs": {
+                            "th": { "top_hits": { "size": 10 } }
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(v["aggregations"]["g"]["doc_count"], 1);
+        let th_hits = v["aggregations"]["g"]["th"]["hits"]["hits"]
+            .as_array()
+            .unwrap();
+        assert_eq!(th_hits.len(), 1);
+        assert_eq!(th_hits[0]["_source"]["tenant"], "acme");
+        assert!(th_hits[0]["_source"].get("secret").is_none());
+        assert!(th_hits[0]["_source"]["user"].get("ssn").is_none());
+
+        // 2. Terms agg on FLS-excluded field `secret` must return empty buckets
+        let (st, v) = send(
+            Method::POST,
+            "/orders-1/_search",
+            &t_auth,
+            Some(json!({
+                "size": 0,
+                "aggs": { "leak": { "terms": { "field": "secret" } } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(v["aggregations"]["leak"]["buckets"].as_array().unwrap().is_empty());
+
+        // 3. script_fields + highlight + nested FLS (`user.ssn`) must NOT leak forbidden fields
+        let (st, v) = send(
+            Method::POST,
+            "/orders-1/_search",
+            &t_auth,
+            Some(json!({
+                "query": { "match_all": {} },
+                "script_fields": {
+                    "leaked_secret": { "script": { "source": "doc['secret'].value" } }
+                },
+                "highlight": {
+                    "fields": { "secret": { "no_match_size": 100 } }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let hit = &v["hits"]["hits"][0];
+        assert!(hit["_source"].get("secret").is_none());
+        assert_eq!(hit["_source"]["user"]["name"], "alice");
+        assert!(hit["_source"]["user"].get("ssn").is_none());
+        assert!(hit.get("fields").and_then(|f| f.get("leaked_secret")).is_none());
+        assert!(hit.get("highlight").and_then(|h| h.get("secret")).is_none());
+
+        // 4. GET / HEAD / _explain on DLS-hidden doc o2 (with `terms` DLS) must hide existence
+        assert_eq!(send(Method::GET, "/orders-1/_doc/o2", &t_auth, None).await.0, 404);
+        assert_eq!(send(Method::HEAD, "/orders-1/_doc/o2", &t_auth, None).await.0, 404);
+        let (st, exp) = send(
+            Method::POST,
+            "/orders-1/_explain/o2",
+            &t_auth,
+            Some(json!({ "query": { "match_all": {} } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(exp["matched"], false);
+
+        // 5. Global /_search across public-1 (unrestricted) + orders-1 (DLS+FLS) must still enforce orders-1 DLS+FLS
+        let (st, all_v) = send(
+            Method::POST,
+            "/_search",
+            &t_auth,
+            Some(json!({ "query": { "match_all": {} } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let all_hits = all_v["hits"]["hits"].as_array().unwrap();
+        assert_eq!(all_hits.len(), 2); // p1 + o1 (NOT o2!)
+        for h in all_hits {
+            if h["_index"] == "orders-1" {
+                assert_eq!(h["_id"], "o1");
+                assert!(h["_source"].get("secret").is_none());
+                assert!(h["_source"]["user"].get("ssn").is_none());
+            }
+        }
+    }
 }

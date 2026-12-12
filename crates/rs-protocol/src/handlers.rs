@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use rs_common::RsError;
 use rs_query::{
     MatchOperator, QueryNode, SearchRequest, SortOrder, SortSpec, collect_matching_doc_ids,
-    execute_search, execute_search_on_pit, explain_document,
+    execute_search_on_pit, explain_document,
 };
 use rs_schema::{AnalysisSettings, AnalyzerRegistry, IndexMapping, ScriptSpec, parse_duration_ms};
 use rs_security::{ActionPrivilege, AuthenticatedPrincipal};
@@ -616,7 +616,7 @@ pub async fn get_doc(
         Some(doc) => {
             let mut source: Value = serde_json::from_slice(&doc.source).unwrap_or(Value::Null);
             if let Some(Extension(ref p)) = principal {
-                let pol = state.security.resolve_dls_fls(p, &resolved_index);
+                let pol = resolve_dls_fls_for_concrete_index(&state, p, &resolved_index);
                 if !pol.unrestricted {
                     if let Some(ref dls_q) = pol.dls_query {
                         if !doc_matches_dls_value(&source, dls_q) {
@@ -664,7 +664,7 @@ pub async fn get_doc_source(
         Some(doc) => {
             let mut source: Value = serde_json::from_slice(&doc.source).unwrap_or(Value::Null);
             if let Some(Extension(ref p)) = principal {
-                let pol = state.security.resolve_dls_fls(p, &resolved_index);
+                let pol = resolve_dls_fls_for_concrete_index(&state, p, &resolved_index);
                 if !pol.unrestricted {
                     if let Some(ref dls_q) = pol.dls_query {
                         if !doc_matches_dls_value(&source, dls_q) {
@@ -682,6 +682,7 @@ pub async fn get_doc_source(
 
 pub async fn head_doc(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<DocReadParams>,
 ) -> StatusCode {
@@ -690,7 +691,18 @@ pub async fn head_doc(
         .distributed_get_doc(&index, &id, params.routing.as_deref())
         .await
     {
-        Ok((_, Some(_))) => StatusCode::OK,
+        Ok((resolved_index, Some(doc))) => {
+            if let Some(Extension(ref p)) = principal {
+                let pol = resolve_dls_fls_for_concrete_index(&state, p, &resolved_index);
+                if let Some(ref dls_q) = pol.dls_query {
+                    let source: Value = serde_json::from_slice(&doc.source).unwrap_or(Value::Null);
+                    if !doc_matches_dls_value(&source, dls_q) {
+                        return StatusCode::NOT_FOUND;
+                    }
+                }
+            }
+            StatusCode::OK
+        }
         _ => StatusCode::NOT_FOUND,
     }
 }
@@ -791,7 +803,7 @@ async fn mget_impl(
                 let mut src: Value = serde_json::from_slice(&doc.source).unwrap_or(Value::Null);
                 let mut blocked = false;
                 if let Some(ref p) = principal {
-                    let pol = state.security.resolve_dls_fls(p, &resolved);
+                    let pol = resolve_dls_fls_for_concrete_index(&state, p, &resolved);
                     if !pol.unrestricted {
                         if let Some(ref dls_q) = pol.dls_query {
                             if !doc_matches_dls_value(&src, dls_q) {
@@ -879,9 +891,6 @@ async fn search_impl(
     };
 
     let mut req = SearchRequest::from_es_json(&body_json)?;
-    if let Some(ref p) = principal {
-        apply_dls_fls_to_search(&state, p, &pattern, &mut req)?;
-    }
     if let Some(r) = params.routing {
         req.routing = Some(r);
     }
@@ -943,40 +952,17 @@ async fn search_impl(
         state
             .security
             .authorize_owner(principal.as_ref(), pit.owner.as_deref())?;
+        if let Some(ref p) = principal {
+            if let Some((first_idx, _, _)) = pit.index_snapshots.first() {
+                apply_dls_fls_to_search(&state, p, first_idx, &mut req)?;
+            }
+        }
         let breaker = state.coord.breaker.clone();
         tokio::task::spawn_blocking(move || execute_search_on_pit(&pit, &req, Some(&breaker)))
             .await
             .map_err(|e| RsError::Internal(format!("pit search join error: {e}")))??
     } else {
-        let eff_pattern = if state.security.enabled {
-            let allowed = state.resolve_authorized_read_pattern(principal.as_ref(), &pattern)?;
-            if allowed.is_empty() {
-                let mut empty = rs_query::SearchResponse::empty();
-                empty.took_ms = start.elapsed().as_millis() as u64;
-                if let Some(ttl_ms) = scroll_ttl {
-                    let batch_sz = requested_page_size.max(1);
-                    let scroll_id = state.coord.sessions.create_scroll_with_owner(
-                        0,
-                        0,
-                        batch_sz,
-                        Vec::new(),
-                        0,
-                        ttl_ms,
-                        principal.as_ref().map(|p| p.username.clone()),
-                    );
-                    empty.scroll_id = Some(scroll_id);
-                }
-                return Ok(es_ok(empty.to_es_json()));
-            }
-            allowed
-                .iter()
-                .map(|h| h.name.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        } else {
-            pattern.clone()
-        };
-        state.coord.distributed_search(&eff_pattern, req).await?
+        execute_authorized_search_with_dls_fls(&state, principal.as_ref(), &pattern, req).await?
     };
     let took_us = start.elapsed().as_micros() as u64;
 
@@ -1068,23 +1054,32 @@ async fn msearch_impl(
             .unwrap_or("_all")
             .to_string();
 
-        let authorized_indices = state.resolve_authorized_read_pattern(principal.as_ref(), &target)?;
+        if state.security.enabled {
+            let _ = state.resolve_authorized_read_pattern(principal.as_ref(), &target)?;
+        }
         match serde_json::from_str::<Value>(body_line)
             .map_err(RsError::from)
-            .and_then(|bv| {
-                let mut req = SearchRequest::from_es_json(&bv)?;
-                if let Some(ref p) = principal {
-                    apply_dls_fls_to_search(&state, p, &target, &mut req)?;
+            .and_then(|bv| SearchRequest::from_es_json(&bv))
+        {
+            Ok(req) => match execute_authorized_search_with_dls_fls(
+                &state,
+                principal.as_ref(),
+                &target,
+                req,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let mut val = resp.to_es_json();
+                    if let Some(m) = val.as_object_mut() {
+                        m.insert("status".into(), json!(200));
+                    }
+                    responses.push(val);
                 }
-                execute_search(&authorized_indices, &req)
-            }) {
-            Ok(resp) => {
-                let mut val = resp.to_es_json();
-                if let Some(m) = val.as_object_mut() {
-                    m.insert("status".into(), json!(200));
+                Err(err) => {
+                    responses.push(err.to_es_json());
                 }
-                responses.push(val);
-            }
+            },
             Err(err) => {
                 responses.push(err.to_es_json());
             }
@@ -1120,48 +1115,53 @@ async fn count_impl(
     pattern: String,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let mut req = if body.is_empty() {
+    let req = if body.is_empty() {
         SearchRequest::default()
     } else {
         let val: Value = serde_json::from_slice(&body)
             .map_err(|e| RsError::ParsingException(format!("invalid _count JSON: {e}")))?;
         SearchRequest::from_es_json(&val)?
     };
-    if let Some(ref p) = principal {
-        apply_dls_fls_to_search(&state, p, &pattern, &mut req)?;
-    }
-    let eff_query = if let Some(dls) = req.dls_filter {
-        QueryNode::Bool {
-            must: vec![req.query],
-            filter: vec![dls],
-            should: Vec::new(),
-            must_not: Vec::new(),
-            minimum_should_match: None,
-            boost: 1.0,
-        }
-    } else {
-        req.query
-    };
-    let eff_pattern = if state.security.enabled {
+    let (count, shards) = if state.security.enabled {
         let allowed = state.resolve_authorized_read_pattern(principal.as_ref(), &pattern)?;
         if allowed.is_empty() {
-            return Ok(es_ok(json!({
-                "count": 0,
-                "_shards": { "total": 0, "successful": 0, "skipped": 0, "failed": 0 }
-            })));
+            (0, 0)
+        } else if let Some(ref p) = principal {
+            let groups = group_indices_by_dls_fls(&state, p, &allowed)?;
+            let mut total_count = 0u64;
+            let mut total_shards = 0usize;
+            for (names, pol) in groups {
+                let eff_q = if let Some(ref dq) = pol.dls_query {
+                    let parsed = rs_query::dsl::parse_query(dq)?;
+                    QueryNode::Bool {
+                        must: vec![req.query.clone()],
+                        filter: vec![parsed],
+                        should: Vec::new(),
+                        must_not: Vec::new(),
+                        minimum_should_match: None,
+                        boost: 1.0,
+                    }
+                } else {
+                    req.query.clone()
+                };
+                let pat = names.join(",");
+                let (c, s) = state
+                    .coord
+                    .distributed_count(&pat, eff_q, req.now_ms)
+                    .await?;
+                total_count += c;
+                total_shards += s;
+            }
+            (total_count, total_shards)
+        } else {
+            return Err(RsError::SecurityException("missing authentication credentials".into()).into());
         }
-        allowed
-            .iter()
-            .map(|h| h.name.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
     } else {
-        pattern
+        state
+            .coord
+            .distributed_count(&pattern, req.query, req.now_ms)
+            .await?
     };
-    let (count, shards) = state
-        .coord
-        .distributed_count(&eff_pattern, eff_query, req.now_ms)
-        .await?;
     Ok(es_ok(json!({
         "count": count,
         "_shards": {
@@ -1194,6 +1194,7 @@ pub async fn delete_by_query(
             .map_err(|e| RsError::ParsingException(format!("invalid _delete_by_query JSON: {e}")))?;
         SearchRequest::from_es_json(&val)?
     };
+    let principal_owned = principal.map(|e| e.0);
     let refresh = parse_refresh_param(params.refresh.as_deref());
     if params.wait_for_completion == Some(false) {
         let tid = state.coord.tasks.start_task_with_owner(
@@ -1207,8 +1208,13 @@ pub async fn delete_by_query(
         let pat_bg = pattern.clone();
         tokio::spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                let indices = st.engine.resolve_indices(&pat_bg)?;
-                let matched = collect_matching_doc_ids(&indices, &req.query, req.now_ms);
+                let matched = collect_authorized_matching_ids(
+                    &st,
+                    principal_owned.as_ref(),
+                    &pat_bg,
+                    &req.query,
+                    req.now_ms,
+                )?;
                 let total = matched.len();
                 let actions: Vec<BulkAction> = matched
                     .into_iter()
@@ -1248,8 +1254,13 @@ pub async fn delete_by_query(
         });
         return Ok(es_ok(json!({ "task": tid })));
     }
-    let indices = state.engine.resolve_indices(&pattern)?;
-    let matched = collect_matching_doc_ids(&indices, &req.query, req.now_ms);
+    let matched = collect_authorized_matching_ids(
+        &state,
+        principal_owned.as_ref(),
+        &pattern,
+        &req.query,
+        req.now_ms,
+    )?;
     let total = matched.len();
     let actions: Vec<BulkAction> = matched
         .into_iter()
@@ -1387,85 +1398,210 @@ pub fn parse_index_settings_json(s: &Value, state: &AppState) -> IndexSettings {
     st
 }
 
+pub fn resolve_dls_fls_for_concrete_index(
+    state: &AppState,
+    principal: &AuthenticatedPrincipal,
+    concrete_index: &str,
+) -> rs_security::DlsFlsPolicy {
+    if let Some(ds) = state.engine.data_stream_for_backing_index(concrete_index) {
+        state
+            .security
+            .resolve_dls_fls_with_aliases(principal, concrete_index, &[ds.as_str()])
+    } else {
+        state.security.resolve_dls_fls(principal, concrete_index)
+    }
+}
+
 pub fn apply_dls_fls_to_search(
     state: &AppState,
     principal: &AuthenticatedPrincipal,
     pattern: &str,
     req: &mut SearchRequest,
 ) -> Result<(), RsError> {
-    let pol = state.security.resolve_dls_fls(principal, pattern);
+    let pol = resolve_dls_fls_for_concrete_index(state, principal, pattern);
+    apply_policy_to_search_req(&pol, req)
+}
+
+fn apply_policy_to_search_req(
+    pol: &rs_security::DlsFlsPolicy,
+    req: &mut SearchRequest,
+) -> Result<(), RsError> {
     if !pol.unrestricted {
         if let Some(ref dls_q) = pol.dls_query {
             req.dls_filter = Some(rs_query::dsl::parse_query(dls_q)?);
         }
-        req.fls_includes = pol.fls_includes;
-        req.fls_excludes = pol.fls_excludes;
+        req.fls_includes = pol.fls_includes.clone();
+        req.fls_excludes = pol.fls_excludes.clone();
     }
     Ok(())
 }
 
-fn doc_matches_dls_value(doc: &Value, dls_q: &Value) -> bool {
-    let Some(obj) = dls_q.as_object() else {
-        return true;
+pub fn group_indices_by_dls_fls(
+    state: &AppState,
+    principal: &AuthenticatedPrincipal,
+    indices: &[std::sync::Arc<rs_storage::IndexHandle>],
+) -> Result<Vec<(Vec<String>, rs_security::DlsFlsPolicy)>, RsError> {
+    let mut groups: Vec<(String, Vec<String>, rs_security::DlsFlsPolicy)> = Vec::new();
+    for h in indices {
+        let pol = resolve_dls_fls_for_concrete_index(state, principal, &h.name);
+        let key = format!(
+            "{:?}|{:?}|{:?}",
+            pol.dls_query, pol.fls_includes, pol.fls_excludes
+        );
+        if let Some((_, names, _)) = groups.iter_mut().find(|(k, _, _)| k == &key) {
+            names.push(h.name.clone());
+        } else {
+            groups.push((key, vec![h.name.clone()], pol));
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(_, names, pol)| (names, pol))
+        .collect())
+}
+
+pub async fn execute_authorized_search_with_dls_fls(
+    state: &AppState,
+    principal: Option<&AuthenticatedPrincipal>,
+    pattern: &str,
+    mut req: SearchRequest,
+) -> Result<rs_query::SearchResponse, RsError> {
+    if !state.security.enabled {
+        return state.coord.distributed_search(pattern, req).await;
+    }
+    let Some(p) = principal else {
+        return Err(RsError::SecurityException(
+            "missing authentication credentials".into(),
+        ));
     };
-    if let Some(term_obj) = obj.get("term").and_then(|v| v.as_object()) {
-        for (field, val) in term_obj {
-            let expected = val.get("value").unwrap_or(val);
-            let f = field.strip_suffix(".keyword").unwrap_or(field);
-            let Some(actual) = rs_schema::get_dotted(doc, f) else {
-                return false;
-            };
-            if actual != expected {
-                return false;
-            }
-        }
-        return true;
+    let allowed = state.resolve_authorized_read_pattern(Some(p), pattern)?;
+    if allowed.is_empty() {
+        return Ok(rs_query::SearchResponse::empty());
     }
-    if let Some(bool_obj) = obj.get("bool").and_then(|v| v.as_object()) {
-        if let Some(must) = bool_obj.get("must").and_then(|v| v.as_array()) {
-            if !must.iter().all(|c| doc_matches_dls_value(doc, c)) {
-                return false;
-            }
-        }
-        if let Some(filter) = bool_obj.get("filter").and_then(|v| v.as_array()) {
-            if !filter.iter().all(|c| doc_matches_dls_value(doc, c)) {
-                return false;
-            }
-        }
-        if let Some(must_not) = bool_obj.get("must_not").and_then(|v| v.as_array()) {
-            if must_not.iter().any(|c| doc_matches_dls_value(doc, c)) {
-                return false;
-            }
-        }
-        if let Some(should) = bool_obj.get("should").and_then(|v| v.as_array()) {
-            if !should.is_empty() && !should.iter().any(|c| doc_matches_dls_value(doc, c)) {
-                return false;
-            }
-        }
-        return true;
+    if state.security.is_superuser(p) {
+        let eff = allowed
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        return state.coord.distributed_search(&eff, req).await;
     }
-    true
+
+    let groups = group_indices_by_dls_fls(state, p, &allowed)?;
+    if groups.len() == 1 {
+        let (names, pol) = groups.into_iter().next().unwrap();
+        apply_policy_to_search_req(&pol, &mut req)?;
+        return state.coord.distributed_search(&names.join(","), req).await;
+    }
+
+    // Multiple distinct DLS/FLS policies across matched indices: execute per policy group
+    // so unrestricted access on one index can never dilute DLS/FLS on another.
+    let mut merged = rs_query::SearchResponse::empty();
+    let orig_from = req.from;
+    let orig_size = req.size;
+    let fetch_cap = orig_from.saturating_add(orig_size).max(1);
+    let has_sort = !req.sort.is_empty();
+    for (names, pol) in groups {
+        let mut sub_req = req.clone();
+        sub_req.from = 0;
+        sub_req.size = if orig_size == 0 { 0 } else { fetch_cap };
+        apply_policy_to_search_req(&pol, &mut sub_req)?;
+        let sub_resp = state
+            .coord
+            .distributed_search(&names.join(","), sub_req)
+            .await?;
+        merged.took_ms = merged.took_ms.max(sub_resp.took_ms);
+        merged.timed_out |= sub_resp.timed_out;
+        merged.total_shards += sub_resp.total_shards;
+        merged.successful_shards += sub_resp.successful_shards;
+        merged.total_hits += sub_resp.total_hits;
+        if let Some(ms) = sub_resp.max_score {
+            merged.max_score = Some(merged.max_score.map_or(ms, |cur| cur.max(ms)));
+        }
+        merged.hits.extend(sub_resp.hits);
+        for (k, v) in sub_resp.aggs {
+            merged.aggs.entry(k).or_insert(v);
+        }
+        for (k, v) in sub_resp.suggest {
+            merged.suggest.entry(k).or_insert(v);
+        }
+    }
+    if !has_sort {
+        merged.hits.sort_by(|a, b| {
+            b.score
+                .unwrap_or(0.0)
+                .total_cmp(&a.score.unwrap_or(0.0))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    if orig_size == 0 {
+        merged.hits.clear();
+    } else if orig_from >= merged.hits.len() {
+        merged.hits.clear();
+    } else {
+        merged.hits = merged
+            .hits
+            .into_iter()
+            .skip(orig_from)
+            .take(orig_size)
+            .collect();
+    }
+    Ok(merged)
+}
+
+pub fn collect_authorized_matching_ids(
+    state: &AppState,
+    principal: Option<&AuthenticatedPrincipal>,
+    pattern: &str,
+    query: &QueryNode,
+    now_ms: i64,
+) -> Result<Vec<(String, String)>, RsError> {
+    let indices = state.engine.resolve_indices(pattern)?;
+    if !state.security.enabled {
+        return Ok(collect_matching_doc_ids(&indices, query, now_ms));
+    }
+    let Some(p) = principal else {
+        return Err(RsError::SecurityException(
+            "missing authentication credentials".into(),
+        ));
+    };
+    if state.security.is_superuser(p) {
+        return Ok(collect_matching_doc_ids(&indices, query, now_ms));
+    }
+    let mut out = Vec::new();
+    for h in indices {
+        let pol = resolve_dls_fls_for_concrete_index(state, p, &h.name);
+        let eff_q = if let Some(ref dls_q) = pol.dls_query {
+            let parsed = rs_query::dsl::parse_query(dls_q)?;
+            QueryNode::Bool {
+                must: vec![query.clone()],
+                filter: vec![parsed],
+                should: Vec::new(),
+                must_not: Vec::new(),
+                minimum_should_match: None,
+                boost: 1.0,
+            }
+        } else {
+            query.clone()
+        };
+        out.extend(collect_matching_doc_ids(&[h], &eff_q, now_ms));
+    }
+    Ok(out)
+}
+
+fn doc_matches_dls_value(doc: &Value, dls_q: &Value) -> bool {
+    let Ok(parsed) = rs_query::dsl::parse_query(dls_q) else {
+        return false;
+    };
+    rs_query::eval_dls_query_on_json(&parsed, doc, chrono::Utc::now().timestamp_millis())
 }
 
 fn apply_fls_to_json(val: &mut Value, includes: &[String], excludes: &[String]) {
     if includes.is_empty() && excludes.is_empty() {
         return;
     }
-    if let Some(obj) = val.as_object_mut() {
-        let keys: Vec<String> = obj.keys().cloned().collect();
-        for k in keys {
-            let excluded = excludes
-                .iter()
-                .any(|p| p == &k || rs_storage::wildcard_match(p, &k));
-            let included = includes.is_empty()
-                || includes
-                    .iter()
-                    .any(|p| p == "*" || p == &k || rs_storage::wildcard_match(p, &k));
-            if excluded || !included {
-                obj.remove(&k);
-            }
-        }
-    }
+    let taken = std::mem::replace(val, Value::Null);
+    *val = rs_query::filter_json_fields(taken, includes, excludes);
 }
 
 // ---------- Index Lifecycle, Stats, Segments, Field Caps, Explain, Validate & Analyze ----------
@@ -1755,6 +1891,7 @@ pub async fn resolve_index(
 
 pub async fn explain_doc(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path((index, id)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -1766,7 +1903,22 @@ pub async fn explain_doc(
     };
     let req = SearchRequest::from_es_json(&val)?;
     let handle = state.engine.get_index(&index)?;
-    let out = explain_document(&handle, &id, &req.query, req.now_ms);
+    let mut eff_query = req.query;
+    if let Some(Extension(ref p)) = principal {
+        let pol = resolve_dls_fls_for_concrete_index(&state, p, &handle.name);
+        if let Some(ref dls_q) = pol.dls_query {
+            let parsed = rs_query::dsl::parse_query(dls_q)?;
+            eff_query = QueryNode::Bool {
+                must: vec![eff_query],
+                filter: vec![parsed],
+                should: Vec::new(),
+                must_not: Vec::new(),
+                minimum_should_match: None,
+                boost: 1.0,
+            };
+        }
+    }
+    let out = explain_document(&handle, &id, &eff_query, req.now_ms);
     Ok(es_ok(out))
 }
 
@@ -1929,13 +2081,14 @@ pub async fn legacy_get_doc(
 
 pub async fn legacy_head_doc(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path((index, doc_type, id)): Path<(String, String, String)>,
     Query(params): Query<DocReadParams>,
 ) -> StatusCode {
     if doc_type.starts_with('_') {
         return StatusCode::NOT_FOUND;
     }
-    head_doc(State(state), Path((index, id)), Query(params)).await
+    head_doc(State(state), principal, Path((index, id)), Query(params)).await
 }
 
 pub async fn legacy_delete_doc(

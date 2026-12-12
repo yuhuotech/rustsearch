@@ -1,4 +1,7 @@
-use crate::handlers::{apply_dls_fls_to_search, parse_index_settings_json};
+use crate::handlers::{
+    collect_authorized_matching_ids, execute_authorized_search_with_dls_fls,
+    parse_index_settings_json,
+};
 use crate::state::{ApiError, AppState, es_json, es_ok, parse_refresh_param};
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
@@ -6,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use rs_cluster::{IlmPhaseSpec, SnapshotRepoSpec};
 use rs_common::RsError;
-use rs_query::{SearchRequest, collect_matching_doc_ids, execute_search};
+use rs_query::SearchRequest;
 use rs_schema::{IndexMapping, IngestPipeline, PipelineOutcome, ScriptSpec, parse_duration_ms};
 use rs_security::{ActionPrivilege, AuthenticatedPrincipal, IndexPrivilegeRule, RoleMappingSpec, RoleSpec};
 use rs_storage::{
@@ -600,6 +603,7 @@ pub async fn update_by_query(
         Some(s) => Some(state.engine.resolve_script(ScriptSpec::from_es_json(s)?)?),
         None => None,
     };
+    let principal_owned = principal.map(|p| p.0);
     let refresh = parse_refresh_param(params.refresh.as_deref());
     if params.wait_for_completion == Some(false) {
         let tid = state.coord.tasks.start_task_with_owner(
@@ -613,8 +617,13 @@ pub async fn update_by_query(
         let pat_bg = pattern.clone();
         tokio::spawn(async move {
             let res: Result<Value, RsError> = async {
-                let indices = st.engine.resolve_indices(&pat_bg)?;
-                let matched = collect_matching_doc_ids(&indices, &req.query, req.now_ms);
+                let matched = collect_authorized_matching_ids(
+                    &st,
+                    principal_owned.as_ref(),
+                    &pat_bg,
+                    &req.query,
+                    req.now_ms,
+                )?;
                 let total = matched.len();
                 let mut updated = 0usize;
                 for (idx, id) in matched {
@@ -646,8 +655,13 @@ pub async fn update_by_query(
         });
         return Ok(es_ok(json!({ "task": tid })));
     }
-    let indices = state.engine.resolve_indices(&pattern)?;
-    let matched = collect_matching_doc_ids(&indices, &req.query, req.now_ms);
+    let matched = collect_authorized_matching_ids(
+        &state,
+        principal_owned.as_ref(),
+        &pattern,
+        &req.query,
+        req.now_ms,
+    )?;
     let total = matched.len();
     let mut updated = 0usize;
 
@@ -705,6 +719,7 @@ pub async fn reindex(
         ActionPrivilege::Write,
     )?;
     let owner = principal.as_ref().map(|p| p.0.username.clone());
+    let principal_owned = principal.map(|p| p.0);
     let dest_pipeline = val
         .get("dest")
         .and_then(|d| d.get("pipeline"))
@@ -738,8 +753,13 @@ pub async fn reindex(
         let refresh = parse_refresh_param(params.refresh.as_deref()) || true;
         tokio::spawn(async move {
             let res: Result<Value, RsError> = async {
-                let src_indices = st.engine.resolve_indices(&src_s)?;
-                let resp = execute_search(&src_indices, &search_req)?;
+                let resp = execute_authorized_search_with_dls_fls(
+                    &st,
+                    principal_owned.as_ref(),
+                    &src_s,
+                    search_req,
+                )
+                .await?;
                 let mut actions = Vec::with_capacity(resp.hits.len());
                 for hit in resp.hits {
                     let Some(mut src_val) = hit.source else {
@@ -790,8 +810,13 @@ pub async fn reindex(
         return Ok(es_ok(json!({ "task": tid })));
     }
 
-    let src_indices = state.engine.resolve_indices(src_index)?;
-    let resp = execute_search(&src_indices, &search_req)?;
+    let resp = execute_authorized_search_with_dls_fls(
+        &state,
+        principal_owned.as_ref(),
+        src_index,
+        search_req,
+    )
+    .await?;
     let mut actions = Vec::with_capacity(resp.hits.len());
     for hit in resp.hits {
         let Some(mut src_val) = hit.source else {
@@ -1638,10 +1663,7 @@ async fn async_search_impl(
         serde_json::from_slice(&body)
             .map_err(|e| RsError::ParsingException(format!("invalid _async_search JSON: {e}")))?
     };
-    let mut req = SearchRequest::from_es_json(&body_json)?;
-    if let Some(ref p) = principal {
-        apply_dls_fls_to_search(&state, p, &pattern, &mut req)?;
-    }
+    let req = SearchRequest::from_es_json(&body_json)?;
     let keep_ms = params
         .keep_alive
         .as_deref()
@@ -1654,28 +1676,15 @@ async fn async_search_impl(
         .unwrap_or(1_000)
         .max(0) as u64;
 
-    let eff_pattern = if state.security.enabled {
-        let allowed = state.resolve_authorized_read_pattern(principal.as_ref(), &pattern)?;
-        allowed
-            .iter()
-            .map(|h| h.name.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
-    } else {
-        pattern.clone()
-    };
+    if state.security.enabled {
+        let _ = state.resolve_authorized_read_pattern(principal.as_ref(), &pattern)?;
+    }
     let owner = principal.as_ref().map(|p| p.username.clone());
     let id = state.coord.tasks.start_async_search_with_owner(keep_ms, owner);
     let st = state.clone();
     let id_bg = id.clone();
     let jh = tokio::spawn(async move {
-        if eff_pattern.is_empty() && st.security.enabled {
-            st.coord
-                .tasks
-                .complete_async_search(&id_bg, rs_query::SearchResponse::empty().to_es_json());
-            return;
-        }
-        match st.coord.distributed_search(&eff_pattern, req).await {
+        match execute_authorized_search_with_dls_fls(&st, principal.as_ref(), &pattern, req).await {
             Ok(resp) => st.coord.tasks.complete_async_search(&id_bg, resp.to_es_json()),
             Err(e) => st.coord.tasks.fail_async_search(&id_bg, e.to_string()),
         }
