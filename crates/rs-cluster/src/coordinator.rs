@@ -670,6 +670,22 @@ impl ClusterCoordinator {
         self.exec_single_shard_write(&handle.name, sid, req).await
     }
 
+    fn map_rpc_write_error(index_name: &str, id: String, msg: String) -> RsError {
+        if msg.contains("version conflict") {
+            return RsError::VersionConflict { id, reason: msg };
+        }
+        if msg.contains("not found in index")
+            || msg.contains("document missing")
+            || msg.contains("document_missing")
+        {
+            return RsError::DocumentMissing {
+                index: index_name.to_string(),
+                id,
+            };
+        }
+        RsError::Internal(msg)
+    }
+
     async fn exec_single_shard_write(
         &self,
         index_name: &str,
@@ -684,22 +700,7 @@ impl ClusterCoordinator {
             .ok_or_else(|| RsError::Internal("empty write rpc response".into()))?;
         if !first.ok {
             let msg = first.error.unwrap_or_else(|| "remote write failed".into());
-            if msg.contains("version conflict") {
-                return Err(RsError::VersionConflict {
-                    id: first.id,
-                    reason: msg,
-                });
-            }
-            if msg.contains("not found in index")
-                || msg.contains("document missing")
-                || msg.contains("document_missing")
-            {
-                return Err(RsError::DocumentMissing {
-                    index: index_name.to_string(),
-                    id: first.id,
-                });
-            }
-            return Err(RsError::Internal(msg));
+            return Err(Self::map_rpc_write_error(index_name, first.id, msg));
         }
         Ok((
             index_name.to_string(),
@@ -874,7 +875,9 @@ impl ClusterCoordinator {
                                     _ => "updated",
                                 },
                             }),
-                            Some(out) => Err(RsError::Internal(
+                            Some(out) => Err(Self::map_rpc_write_error(
+                                &idx,
+                                out.id,
                                 out.error.unwrap_or_else(|| "write failed".into()),
                             )),
                             None => Err(RsError::Internal(
