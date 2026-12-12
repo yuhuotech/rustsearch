@@ -31,6 +31,12 @@ impl WalOp {
         }
     }
 
+    pub fn primary_term(&self) -> PrimaryTerm {
+        match self {
+            WalOp::Put { primary_term, .. } | WalOp::Delete { primary_term, .. } => *primary_term,
+        }
+    }
+
     fn encode(&self, buf: &mut Vec<u8>) {
         match self {
             WalOp::Put {

@@ -520,6 +520,7 @@ pub struct SegmentReader {
     vectors: HashMap<String, Arc<HnswIndex>>,
     store: StoreOffsets,
     deleted_docs: RwLock<RoaringBitmap>,
+    deletes_persist_lock: parking_lot::Mutex<()>,
 }
 
 impl SegmentReader {
@@ -691,6 +692,7 @@ impl SegmentReader {
             vectors,
             store,
             deleted_docs: RwLock::new(deleted_docs),
+            deletes_persist_lock: parking_lot::Mutex::new(()),
         })
     }
 
@@ -717,8 +719,10 @@ impl SegmentReader {
     }
 
     pub fn persist_deletes(&self) -> Result<()> {
-        let bm = self.deleted_docs.read();
-        if bm.is_empty() && !self.deletes_path.exists() {
+        let _persist_guard = self.deletes_persist_lock.lock();
+        // Clone bitmap under brief read lock so disk I/O & fsync never block concurrent writers.
+        let snapshot = self.deleted_docs.read().clone();
+        if snapshot.is_empty() && !self.deletes_path.exists() {
             return Ok(());
         }
         let tmp = self.deletes_path.with_extension("del.tmp");
@@ -728,7 +732,7 @@ impl SegmentReader {
                 .write(true)
                 .truncate(true)
                 .open(&tmp)?;
-            bm.serialize_into(&mut f)?;
+            snapshot.serialize_into(&mut f)?;
             f.flush()?;
             f.sync_all()?;
         }
