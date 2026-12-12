@@ -1,10 +1,8 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
-  <img alt="RustSearch" src="assets/banner-light.svg" width="680" />
-</picture>
+<img src="assets/logo.png" alt="RustSearch Logo" width="152" />
+
+<h1>RustSearch</h1>
 
 <p>
   <strong>用 Rust 自研混合存储内核重写的高性能、Elasticsearch 8.x 协议兼容分布式搜索与分析引擎</strong><br />
@@ -348,7 +346,7 @@ RS_TEST_URL=http://127.0.0.1:9200 python3 tests/es_compat/test_es8_compat.py
 
 ```text
 rustsearch/
-├── assets/                  # 项目矢量 Logo（logo.svg、明暗主题 Banner）
+├── assets/                  # 项目透明底高清 Logo（logo.png）
 ├── console-ui/              # React 19 + TypeScript + Vite 内嵌管理控制台源码
 ├── docs/
 │   └── TECHNICAL_DESIGN.md  # 整体技术架构与存储内核设计文档
@@ -373,10 +371,10 @@ rustsearch/
 
 ## 品牌标识
 
-项目矢量 Logo 位于 [`assets/logo.svg`](assets/logo.svg)，同时提供适配浅色与深色主题的横版 Banner（[`assets/banner-light.svg`](assets/banner-light.svg) / [`assets/banner-dark.svg`](assets/banner-dark.svg)），可直接用于文档、演示文稿或集成页面。
+项目高清透明底 Logo 位于 [`assets/logo.png`](assets/logo.png)（512×512 PNG，自适应浅色与深色背景），可直接用于文档、演示文稿或集成页面。
 
 <p align="center">
-  <img src="assets/logo.svg" alt="RustSearch Logo" width="128" />
+  <img src="assets/logo.png" alt="RustSearch Logo" width="128" />
 </p>
 
 ---
