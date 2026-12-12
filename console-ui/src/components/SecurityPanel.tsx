@@ -13,6 +13,7 @@ export const SecurityPanel: React.FC<Props> = ({ security, onRefresh }) => {
   const [password, setPassword] = useState('');
   const [role, setRole] = useState('reader');
   const [keyName, setKeyName] = useState('app-service-key');
+  const [apiKeyRole, setApiKeyRole] = useState('reader');
   const [issuedKey, setIssuedKey] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -38,7 +39,7 @@ export const SecurityPanel: React.FC<Props> = ({ security, onRefresh }) => {
     const res = await executeRawEsRequest(
       'POST',
       '/_security/api_key',
-      JSON.stringify({ name: keyName.trim(), roles: [role] }),
+      JSON.stringify({ name: keyName.trim(), roles: [apiKeyRole] }),
     );
     if (res.ok && res.bodyJson?.encoded) {
       setIssuedKey(`ApiKey ${res.bodyJson.encoded}`);
@@ -115,13 +116,20 @@ export const SecurityPanel: React.FC<Props> = ({ security, onRefresh }) => {
                       </span>
                     ))}
                   </td>
-                  <td><span className="badge badge-green">{u.enabled ? 'ACTIVE' : 'DISABLED'}</span></td>
+                  <td>
+                    <span className={`badge ${u.enabled ? 'badge-green' : 'badge-red'}`}>
+                      {u.enabled ? 'ACTIVE' : 'DISABLED'}
+                    </span>
+                  </td>
                   <td>
                     {u.username !== 'elastic' && (
                       <button
                         className="btn btn-sm btn-danger"
                         onClick={async () => {
-                          await executeRawEsRequest('DELETE', `/_security/user/${u.username}`);
+                          await executeRawEsRequest(
+                            'DELETE',
+                            `/_security/user/${encodeURIComponent(u.username)}`,
+                          );
                           onRefresh();
                         }}
                       >
@@ -148,6 +156,17 @@ export const SecurityPanel: React.FC<Props> = ({ security, onRefresh }) => {
               onChange={(e) => setKeyName(e.target.value)}
               placeholder="API Key 名称"
             />
+            <select
+              className="select"
+              value={apiKeyRole}
+              onChange={(e) => setApiKeyRole(e.target.value)}
+            >
+              {(security?.roles || []).map((r) => (
+                <option key={r.name} value={r.name}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
             <button className="btn btn-primary btn-sm" onClick={issueApiKey}>
               签发 API Key
             </button>

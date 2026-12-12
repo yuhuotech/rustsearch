@@ -147,14 +147,24 @@ export const Indices: React.FC<Props> = ({ indices, onRefresh }) => {
                         </button>
                         <button
                           className="btn btn-sm"
-                          onClick={() => triggerAction('POST', `/${idx.name}/_refresh`, `Refresh ${idx.name}`)}
+                          onClick={() =>
+                            triggerAction(
+                              'POST',
+                              `/${encodeURIComponent(idx.name)}/_refresh`,
+                              `Refresh ${idx.name}`,
+                            )
+                          }
                         >
                           Refresh
                         </button>
                         <button
                           className="btn btn-sm"
                           onClick={() =>
-                            triggerAction('POST', `/${idx.name}/_forcemerge?max_num_segments=1`, `ForceMerge ${idx.name}`)
+                            triggerAction(
+                              'POST',
+                              `/${encodeURIComponent(idx.name)}/_forcemerge?max_num_segments=1`,
+                              `ForceMerge ${idx.name}`,
+                            )
                           }
                         >
                           Merge
@@ -163,7 +173,11 @@ export const Indices: React.FC<Props> = ({ indices, onRefresh }) => {
                           className="btn btn-sm btn-danger"
                           onClick={() => {
                             if (window.confirm(`确认删除索引 ${idx.name}？该操作不可恢复。`)) {
-                              triggerAction('DELETE', `/${idx.name}`, `删除 ${idx.name}`);
+                              triggerAction(
+                                'DELETE',
+                                `/${encodeURIComponent(idx.name)}`,
+                                `删除 ${idx.name}`,
+                              );
                             }
                           }}
                         >

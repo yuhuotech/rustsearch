@@ -59,7 +59,8 @@ export const SlowQueries: React.FC<Props> = ({ records, onOpenInDevTools }) => {
                         typeof r.query_json === 'object' && r.query_json !== null
                           ? { ...(r.query_json as Record<string, unknown>), profile: true }
                           : { profile: true };
-                      const path = r.index === '_all' ? '/_search' : `/${r.index}/_search`;
+                      const path =
+                        r.index === '_all' ? '/_search' : `/${encodeURIComponent(r.index)}/_search`;
                       onOpenInDevTools(`POST ${path}\n${JSON.stringify(body, null, 2)}`);
                     }}
                   >

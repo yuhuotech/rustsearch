@@ -121,17 +121,31 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
             <div className="row mt-12">
               <button
                 className="btn btn-primary"
-                onClick={() => exec('PUT', `/_ingest/pipeline/${pipeId}`, pipeBody, `保存 Pipeline ${pipeId}`)}
+                onClick={() =>
+                  exec(
+                    'PUT',
+                    `/_ingest/pipeline/${encodeURIComponent(pipeId)}`,
+                    pipeBody,
+                    `保存 Pipeline ${pipeId}`,
+                  )
+                }
               >
                 <Plus size={14} /> 保存 Pipeline
               </button>
               <button
                 className="btn"
                 onClick={async () => {
+                  let parsedDoc: unknown;
+                  try {
+                    parsedDoc = JSON.parse(simDoc);
+                  } catch (e: any) {
+                    setMsg(`测试输入文档 JSON 格式错误: ${e.message}`);
+                    return;
+                  }
                   const r = await exec(
                     'POST',
-                    `/_ingest/pipeline/${pipeId}/_simulate`,
-                    JSON.stringify({ docs: [{ _source: JSON.parse(simDoc) }] }),
+                    `/_ingest/pipeline/${encodeURIComponent(pipeId)}/_simulate`,
+                    JSON.stringify({ docs: [{ _source: parsedDoc }] }),
                     'Simulate',
                   );
                   setSimOut(JSON.stringify(r.bodyJson || r.bodyText, null, 2));
@@ -163,7 +177,9 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
                     <strong className="mono">{id}</strong>
                     <button
                       className="btn btn-sm btn-danger"
-                      onClick={() => exec('DELETE', `/_ingest/pipeline/${id}`, undefined, `删除 ${id}`)}
+                      onClick={() =>
+                        exec('DELETE', `/_ingest/pipeline/${encodeURIComponent(id)}`, undefined, `删除 ${id}`)
+                      }
                     >
                       <Trash2 size={12} />
                     </button>
@@ -234,7 +250,14 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
                     <td>
                       <button
                         className="btn btn-sm btn-danger"
-                        onClick={() => exec('DELETE', `/_index_template/${t.name}`, undefined, `删除模板 ${t.name}`)}
+                        onClick={() =>
+                          exec(
+                            'DELETE',
+                            `/_index_template/${encodeURIComponent(t.name)}`,
+                            undefined,
+                            `删除模板 ${t.name}`,
+                          )
+                        }
                       >
                         <Trash2 size={12} />
                       </button>
@@ -265,7 +288,9 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
             />
             <button
               className="btn btn-primary mt-12"
-              onClick={() => exec('PUT', `/_ilm/policy/${ilmName}`, ilmBody, `保存 ILM 策略 ${ilmName}`)}
+              onClick={() =>
+                exec('PUT', `/_ilm/policy/${encodeURIComponent(ilmName)}`, ilmBody, `保存 ILM 策略 ${ilmName}`)
+              }
             >
               <Plus size={14} /> 保存 ILM 策略
             </button>
@@ -283,7 +308,9 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
                     ))}
                     <button
                       className="btn btn-sm btn-danger"
-                      onClick={() => exec('DELETE', `/_ilm/policy/${name}`, undefined, `删除 ${name}`)}
+                      onClick={() =>
+                        exec('DELETE', `/_ilm/policy/${encodeURIComponent(name)}`, undefined, `删除 ${name}`)
+                      }
                     >
                       <Trash2 size={12} />
                     </button>
@@ -341,7 +368,7 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
                 onClick={() =>
                   exec(
                     'PUT',
-                    `/_snapshot/${repoName}`,
+                    `/_snapshot/${encodeURIComponent(repoName)}`,
                     JSON.stringify({
                       type: repoLoc.startsWith('s3://') ? 's3' : 'fs',
                       settings: { location: repoLoc },
@@ -365,7 +392,14 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
               />
               <button
                 className="btn btn-primary"
-                onClick={() => exec('PUT', `/_snapshot/${repoName}/${snapName}`, '{}', `创建快照 ${snapName}`)}
+                onClick={() =>
+                  exec(
+                    'PUT',
+                    `/_snapshot/${encodeURIComponent(repoName)}/${encodeURIComponent(snapName)}`,
+                    '{}',
+                    `创建快照 ${snapName}`,
+                  )
+                }
               >
                 <Archive size={14} /> 创建快照
               </button>
@@ -402,7 +436,7 @@ export const Governance: React.FC<Props> = ({ data, onRefresh }) => {
                           onClick={() =>
                             exec(
                               'POST',
-                              `/_snapshot/${s.repo}/${s.snapshot}/_restore`,
+                              `/_snapshot/${encodeURIComponent(s.repo)}/${encodeURIComponent(s.snapshot)}/_restore`,
                               JSON.stringify({ rename_pattern: '(.+)', rename_replacement: 'restored-$1' }),
                               `恢复快照 ${s.snapshot}`,
                             )

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 import { Activity, Cpu, Database, HardDrive, Layers, Sparkles, Zap } from 'lucide-react';
 import { executeRawEsRequest, formatBytes, formatNumber, formatUptime } from '../api';
 import type { MetricPoint, OverviewResponse } from '../types';
@@ -22,6 +22,8 @@ function MiniLineChart({
   points: MetricPoint[];
   accessor: (p: MetricPoint) => number;
 }) {
+  const rawId = useId();
+  const gradId = `grad-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const vals = points.map(accessor);
   const latest = vals.length > 0 ? vals[vals.length - 1] : 0;
   const max = Math.max(...vals, 1);
@@ -55,12 +57,12 @@ function MiniLineChart({
       ) : (
         <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: h, display: 'block' }}>
           <defs>
-            <linearGradient id={`grad-${title}`} x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor={color} stopOpacity="0.32" />
               <stop offset="100%" stopColor={color} stopOpacity="0.01" />
             </linearGradient>
           </defs>
-          <path d={areaPath} fill={`url(#grad-${title})`} />
+          <path d={areaPath} fill={`url(#${gradId})`} />
           <polyline fill="none" stroke={color} strokeWidth="2" points={coords.join(' ')} />
         </svg>
       )}
@@ -166,7 +168,17 @@ export const Overview: React.FC<Props> = ({ overview, onRefresh, onJumpDiscover 
             <Activity size={14} />
           </div>
           <div className="row">
-            <span className="kpi-val" style={{ color: 'var(--green)' }}>
+            <span
+              className="kpi-val"
+              style={{
+                color:
+                  overview.status === 'red'
+                    ? 'var(--red)'
+                    : overview.status === 'yellow'
+                      ? '#f59e0b'
+                      : 'var(--green)',
+              }}
+            >
               {overview.status.toUpperCase()}
             </span>
             <span className="badge badge-green">ES {overview.es_compat_version} 兼容</span>

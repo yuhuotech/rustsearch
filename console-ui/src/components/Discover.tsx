@@ -114,7 +114,7 @@ export const Discover: React.FC<Props> = ({ indices, initialIndex }) => {
 
   useEffect(() => {
     runSearch();
-  }, [selectedIndex, timeRange]);
+  }, [selectedIndex, timeRange, dateField]);
 
   const inspectFieldTerms = async (field: string) => {
     if (activeFieldStats?.field === field) {
@@ -144,10 +144,12 @@ export const Discover: React.FC<Props> = ({ indices, initialIndex }) => {
     const blob = new Blob([JSON.stringify(hits.map((h) => h._source), null, 2)], {
       type: 'application/json',
     });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `rustsearch-${selectedIndex}-export.json`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const maxBucket = Math.max(...histBuckets.map((b) => b.doc_count), 1);

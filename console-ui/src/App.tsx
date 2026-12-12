@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -59,6 +59,15 @@ const NAV_ITEMS: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
   { id: 'slowqueries', label: '慢查询诊断', icon: <AlertTriangle size={16} /> },
 ];
 
+function encodeUtf8Base64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
 export const App: React.FC = () => {
   const [tab, setTab] = useState<Tab>('overview');
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -71,25 +80,40 @@ export const App: React.FC = () => {
   const [devCommand, setDevCommand] = useState<string | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authDraft, setAuthDraft] = useState(getAuthHeader());
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const authPromptedRef = useRef(false);
 
   const loadAll = useCallback(async () => {
-    try {
-      const [ov, idx, cl, gov, sec, sq] = await Promise.all([
-        fetchOverview(),
-        fetchIndices(),
-        fetchClusterTopology(),
-        fetchGovernance(),
-        fetchSecurity(),
-        fetchSlowQueries(),
-      ]);
-      setOverview(ov);
-      setIndices(idx);
-      setCluster(cl);
-      setGovernance(gov);
-      setSecurity(sec);
-      setSlowQueries(sq);
-    } catch {
-      // ignore transient errors or show auth modal if security enabled
+    const results = await Promise.allSettled([
+      fetchOverview(),
+      fetchIndices(),
+      fetchClusterTopology(),
+      fetchGovernance(),
+      fetchSecurity(),
+      fetchSlowQueries(),
+    ]);
+    const [ov, idx, cl, gov, sec, sq] = results;
+    if (ov.status === 'fulfilled') setOverview(ov.value);
+    if (idx.status === 'fulfilled') setIndices(idx.value);
+    if (cl.status === 'fulfilled') setCluster(cl.value);
+    if (gov.status === 'fulfilled') setGovernance(gov.value);
+    if (sec.status === 'fulfilled') setSecurity(sec.value);
+    if (sq.status === 'fulfilled') setSlowQueries(sq.value);
+
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === 'rejected',
+    );
+    const has401 = rejected.some((r) => String(r.reason?.message || r.reason).includes('HTTP 401'));
+    if (has401) {
+      setLoadError('当前节点已开启安全鉴权（HTTP 401），请点击右上角「配置鉴权」输入凭证。');
+      if (!authPromptedRef.current) {
+        authPromptedRef.current = true;
+        setShowAuthModal(true);
+      }
+    } else if (ov.status === 'rejected') {
+      setLoadError(`连接控制台接口失败：${ov.reason?.message || String(ov.reason)}`);
+    } else {
+      setLoadError(null);
     }
   }, []);
 
@@ -165,6 +189,24 @@ export const App: React.FC = () => {
         </header>
 
         <main className="content">
+          {loadError && (
+            <div
+              className="card"
+              style={{
+                marginBottom: 14,
+                borderColor: 'var(--red)',
+                color: 'var(--red)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+              }}
+            >
+              <span>{loadError}</span>
+              <button className="btn btn-sm" onClick={() => setShowAuthModal(true)}>
+                配置鉴权
+              </button>
+            </div>
+          )}
           {tab === 'overview' && (
             <Overview
               overview={overview}
@@ -203,6 +245,8 @@ export const App: React.FC = () => {
             </p>
             <input
               className="input mono"
+              type="password"
+              autoComplete="off"
               style={{ width: '100%' }}
               value={authDraft}
               onChange={(e) => setAuthDraft(e.target.value)}
@@ -224,7 +268,7 @@ export const App: React.FC = () => {
                 onClick={() => {
                   const trimmed = authDraft.trim();
                   if (trimmed && !trimmed.startsWith('Basic ') && !trimmed.startsWith('ApiKey ') && trimmed.includes(':')) {
-                    const enc = `Basic ${btoa(trimmed)}`;
+                    const enc = `Basic ${encodeUtf8Base64(trimmed)}`;
                     setAuthHeader(enc);
                     setAuthDraft(enc);
                   } else {
