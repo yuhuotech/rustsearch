@@ -658,7 +658,7 @@ impl AggState {
                     .map(|s| s.order == SortOrder::Desc)
                     .unwrap_or(true);
                 ra.sort_by(|x, y| {
-                    let o = x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal);
+                    let o = x.0.total_cmp(&y.0);
                     if desc { o.reverse() } else { o }
                 });
                 ra.truncate(*size);
@@ -689,7 +689,7 @@ impl AggState {
                     .map(|s| s.order == SortOrder::Desc)
                     .unwrap_or(true);
                 ha.sort_by(|x, y| {
-                    let ord = x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal);
+                    let ord = x.0.total_cmp(&y.0);
                     if desc { ord.reverse() } else { ord }
                 });
                 ha.truncate(*size);
@@ -737,7 +737,7 @@ impl AggState {
                                 .unwrap_or(f64::NEG_INFINITY);
                             let vb = extract_bucket_metric(&Value::Object(b.clone()), ord_field)
                                 .unwrap_or(f64::NEG_INFINITY);
-                            va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+                            va.total_cmp(&vb)
                         };
                         match ord_dir {
                             SortOrder::Asc => cmp,
@@ -860,7 +860,8 @@ impl AggState {
                     .unwrap_or(&candidates[candidates.len() - 1]);
                 let mut rebinned: BTreeMap<i64, (u64, BTreeMap<String, AggState>)> = BTreeMap::new();
                 for (&ts, (cnt, sub)) in raw_buckets {
-                    let k = ts.div_euclid(iv_ms) * iv_ms;
+                    let iv = iv_ms.max(1);
+                    let k = ts.div_euclid(iv).saturating_mul(iv);
                     match rebinned.get_mut(&k) {
                         Some((c, s)) => {
                             *c += cnt;
@@ -1216,7 +1217,7 @@ impl AggState {
                         }
                     })
                     .collect();
-                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0));
                 let out: Vec<Value> = scored
                     .into_iter()
                     .take(*size)
@@ -1276,10 +1277,10 @@ impl AggState {
                     json!({ "value": Value::Null })
                 } else {
                     let mut v = values.clone();
-                    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    v.sort_by(|a, b| a.total_cmp(b));
                     let med = median_sorted(&v);
                     let mut devs: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
-                    devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    devs.sort_by(|a, b| a.total_cmp(b));
                     json!({ "value": median_sorted(&devs) })
                 }
             }
@@ -1588,7 +1589,7 @@ fn apply_bucket_pipelines(
                     for s in sort {
                         let ka = extract_bucket_metric(&va, &s.field).unwrap_or(0.0);
                         let kb = extract_bucket_metric(&vb, &s.field).unwrap_or(0.0);
-                        let ord = ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal);
+                        let ord = ka.total_cmp(&kb);
                         let ord = if s.order == SortOrder::Desc {
                             ord.reverse()
                         } else {
@@ -2087,8 +2088,9 @@ where
                 if !has_non_pipe_subs {
                     for batch in docs.chunks(BATCH_SIZE) {
                         for &doc_id in batch {
+                            let iv = (*interval_ms).max(1);
                             col.for_each_value(doc_id, |ts| {
-                                let b = ts.div_euclid(*interval_ms) * *interval_ms;
+                                let b = ts.div_euclid(iv).saturating_mul(iv);
                                 buckets
                                     .entry(b)
                                     .or_insert_with(|| (0, empty_agg_map(sub_aggs)))
@@ -2098,9 +2100,10 @@ where
                     }
                 } else {
                     let mut grouped: BTreeMap<i64, Vec<DocId>> = BTreeMap::new();
+                    let iv = (*interval_ms).max(1);
                     for &doc_id in docs {
                         col.for_each_value(doc_id, |ts| {
-                            let b = ts.div_euclid(*interval_ms) * *interval_ms;
+                            let b = ts.div_euclid(iv).saturating_mul(iv);
                             grouped.entry(b).or_default().push(doc_id);
                         });
                     }
@@ -2144,7 +2147,7 @@ where
                             max_ts = ts;
                         }
                         // Pre-bucket at 1-minute resolution for compact merging
-                        let fine = ts.div_euclid(60_000) * 60_000;
+                        let fine = ts.div_euclid(60_000).saturating_mul(60_000);
                         grouped.entry(fine).or_default().push(d);
                     });
                 }
@@ -2352,8 +2355,9 @@ where
                 let mut ok = true;
                 for s in sources {
                     if let Some(iv) = s.date_interval_ms {
+                        let iv_safe = iv.max(1);
                         if let Some(ts) = seg.i64_column(&s.field).and_then(|c| c.get_first(d)) {
-                            key.push((ts.div_euclid(iv) * iv).to_string());
+                            key.push(ts.div_euclid(iv_safe).saturating_mul(iv_safe).to_string());
                         } else {
                             ok = false;
                             break;
@@ -2890,7 +2894,7 @@ where
                 })
                 .collect();
             scored.sort_by(|a, b| {
-                let o = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+                let o = a.0.total_cmp(&b.0);
                 if desc { o.reverse() } else { o }
             });
             scored.truncate(*size);
@@ -2957,7 +2961,7 @@ where
                 })
                 .collect();
             scored.sort_by(|a, b| {
-                let o = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+                let o = a.0.total_cmp(&b.0);
                 if desc { o.reverse() } else { o }
             });
             scored.truncate(*size);

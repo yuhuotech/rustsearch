@@ -26,6 +26,9 @@ impl HllSketch {
 
     #[inline]
     pub fn add_bytes(&mut self, data: &[u8]) {
+        if self.registers.len() != HLL_M {
+            self.registers.resize(HLL_M, 0);
+        }
         let hash = xxh3_64(data);
         let idx = (hash >> (64 - HLL_P)) as usize;
         let rem = (hash << HLL_P) | (1u64 << (HLL_P - 1));
@@ -41,6 +44,12 @@ impl HllSketch {
     }
 
     pub fn merge_from(&mut self, other: &HllSketch) {
+        if other.registers.len() != HLL_M {
+            return;
+        }
+        if self.registers.len() != HLL_M {
+            self.registers.resize(HLL_M, 0);
+        }
         for (a, &b) in self.registers.iter_mut().zip(other.registers.iter()) {
             if b > *a {
                 *a = b;
@@ -49,6 +58,9 @@ impl HllSketch {
     }
 
     pub fn estimate(&self) -> u64 {
+        if self.registers.len() != HLL_M {
+            return 0;
+        }
         let m = HLL_M as f64;
         let alpha = 0.7213 / (1.0 + 1.079 / m);
         let mut sum = 0.0f64;
@@ -59,6 +71,9 @@ impl HllSketch {
                 zeros += 1;
             }
         }
+        if sum <= 0.0 || !sum.is_finite() {
+            return 0;
+        }
         let raw = alpha * m * m / sum;
         let est = if raw <= 2.5 * m && zeros > 0 {
             // LinearCounting small-range correction (exact for small cardinalities)
@@ -66,7 +81,11 @@ impl HllSketch {
         } else {
             raw
         };
-        est.round() as u64
+        if !est.is_finite() || est < 0.0 {
+            0
+        } else {
+            est.round() as u64
+        }
     }
 }
 
@@ -74,13 +93,19 @@ const MAX_CENTROIDS: usize = 256;
 
 /// Mergeable T-Digest style quantile estimator for `percentiles` and `percentile_ranks`.
 /// Compresses arbitrarily many values into <= 256 weighted centroids while preserving tail accuracy.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantileDigest {
     /// Sorted weighted centroids `(mean, weight)`.
     centroids: Vec<(f64, f64)>,
     total_weight: f64,
     min: f64,
     max: f64,
+}
+
+impl Default for QuantileDigest {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl QuantileDigest {
@@ -130,12 +155,10 @@ impl QuantileDigest {
 
     pub fn compress(&mut self) {
         if self.centroids.len() <= MAX_CENTROIDS {
-            self.centroids
-                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            self.centroids.sort_by(|a, b| a.0.total_cmp(&b.0));
             return;
         }
-        self.centroids
-            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.centroids.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         let mut merged: Vec<(f64, f64)> = Vec::with_capacity(MAX_CENTROIDS + 4);
         let mut cur_mean = self.centroids[0].0;
@@ -249,5 +272,26 @@ mod tests {
         let p99 = d1.percentile(99.0).unwrap();
         assert!((p50 - 5000.0).abs() < 150.0, "p50={p50}");
         assert!((p99 - 9900.0).abs() < 80.0, "p99={p99}");
+    }
+
+    #[test]
+    fn test_quantile_digest_default_min_max_and_empty_hll() {
+        // QuantileDigest::default() must start with INFINITY/NEG_INFINITY (not 0.0)
+        let mut d = QuantileDigest::default();
+        d.add(100.0);
+        d.add(200.0);
+        assert_eq!(d.percentile(0.0).unwrap(), 100.0, "QuantileDigest::default polluted min with 0.0");
+
+        let mut d_neg = QuantileDigest::default();
+        d_neg.add(-200.0);
+        d_neg.add(-100.0);
+        assert_eq!(d_neg.percentile(100.0).unwrap(), -100.0, "QuantileDigest::default polluted max with 0.0");
+
+        // Deserialized empty/corrupted HllSketch must not panic or divide by zero
+        let bad_hll: HllSketch = serde_json::from_str(r#"{"registers":[]}"#).unwrap();
+        assert_eq!(bad_hll.estimate(), 0);
+        let mut h = HllSketch::new();
+        h.merge_from(&bad_hll);
+        assert_eq!(h.estimate(), 0);
     }
 }

@@ -321,24 +321,51 @@ fn apply_char_filter_def(def: &Value, text: &str) -> String {
 }
 
 fn strip_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    // Only strip properly closed `<...>` tags so plain math like `a < b` is preserved.
+    let mut stripped = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(lt) = rest.find('<') {
+        stripped.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        if let Some(gt) = after_lt.find('>') {
+            stripped.push(' ');
+            rest = &after_lt[gt + 1..];
+        } else {
+            stripped.push('<');
+            rest = after_lt;
+            break;
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&nbsp;", " ")
+    stripped.push_str(rest);
+
+    // Single-pass HTML entity decode so `&amp;lt;` decodes once to `&lt;` (never `<`).
+    let mut out = String::with_capacity(stripped.len());
+    let mut s = stripped.as_str();
+    while let Some(amp) = s.find('&') {
+        out.push_str(&s[..amp]);
+        let tail = &s[amp..];
+        if let Some(r) = tail.strip_prefix("&amp;") {
+            out.push('&');
+            s = r;
+        } else if let Some(r) = tail.strip_prefix("&lt;") {
+            out.push('<');
+            s = r;
+        } else if let Some(r) = tail.strip_prefix("&gt;") {
+            out.push('>');
+            s = r;
+        } else if let Some(r) = tail.strip_prefix("&quot;") {
+            out.push('"');
+            s = r;
+        } else if let Some(r) = tail.strip_prefix("&nbsp;") {
+            out.push(' ');
+            s = r;
+        } else {
+            out.push('&');
+            s = &tail[1..];
+        }
+    }
+    out.push_str(s);
+    out
 }
 
 fn apply_tokenizer_value(
@@ -364,13 +391,17 @@ fn apply_tokenizer_def(def: &Value, text: &str) -> Vec<Token> {
         .unwrap_or("standard");
     match kind {
         "ngram" => {
-            let min = def.get("min_gram").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let max = def.get("max_gram").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            let min = def.get("min_gram").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+            let max = (def.get("max_gram").and_then(|v| v.as_u64()).unwrap_or(2) as usize)
+                .max(min)
+                .min(min.saturating_add(20));
             analyze_raw_ngram(text, min, max, false)
         }
         "edge_ngram" => {
-            let min = def.get("min_gram").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let max = def.get("max_gram").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let min = def.get("min_gram").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+            let max = (def.get("max_gram").and_then(|v| v.as_u64()).unwrap_or(10) as usize)
+                .max(min)
+                .min(min.saturating_add(20));
             analyze_ngram(text, min, max, true)
         }
         "pattern" => {
@@ -526,8 +557,10 @@ fn apply_token_filter_def(def: &Value, tokens: Vec<Token>) -> Vec<Token> {
                 .collect()
         }
         "ngram" | "edge_ngram" => {
-            let min = def.get("min_gram").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let max = def.get("max_gram").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+            let min = def.get("min_gram").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+            let max = (def.get("max_gram").and_then(|v| v.as_u64()).unwrap_or(4) as usize)
+                .max(min)
+                .min(min.saturating_add(20));
             let edge_only = kind == "edge_ngram";
             let mut out = Vec::new();
             for tok in tokens {
@@ -578,8 +611,17 @@ fn apply_token_filter_def(def: &Value, tokens: Vec<Token>) -> Vec<Token> {
                 .collect()
         }
         "shingle" => {
-            let min = def.get("min_shingle_size").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
-            let max = def.get("max_shingle_size").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            let min = def
+                .get("min_shingle_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2)
+                .max(2) as usize;
+            let max = (def
+                .get("max_shingle_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as usize)
+                .max(min)
+                .min(min.saturating_add(10));
             let output_unigrams = def
                 .get("output_unigrams")
                 .and_then(|v| v.as_bool())
@@ -1096,5 +1138,25 @@ mod tests {
 
         let norm = AnalyzerRegistry::normalize("kw_norm", "  Café  ", Some(&settings));
         assert_eq!(norm, "cafe");
+    }
+
+    #[test]
+    fn test_analyzer_shingle_zero_html_strip_and_ngram_bounds() {
+        // 1. shingle with min_shingle_size: 0 must not underflow panic
+        let settings = AnalysisSettings::from_es_json(&json!({
+            "filter": {
+                "bad_shingle": { "type": "shingle", "min_shingle_size": 0, "max_shingle_size": 2 }
+            },
+            "analyzer": {
+                "shingle_a": { "type": "custom", "tokenizer": "standard", "filter": ["bad_shingle"] }
+            }
+        }))
+        .unwrap();
+        let toks = AnalyzerRegistry::analyze_with_settings("shingle_a", "hello world", Some(&settings));
+        assert!(!toks.is_empty());
+
+        // 2. strip_html must not swallow text after unclosed '<' and must not double-unescape `&amp;lt;`
+        assert_eq!(strip_html("a < b and c").trim(), "a < b and c");
+        assert_eq!(strip_html("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
     }
 }

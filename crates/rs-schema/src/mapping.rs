@@ -308,11 +308,33 @@ impl DynamicTemplateRule {
     }
 
     pub fn instantiate(&self, field_name: &str, inferred_type: &str) -> Option<FieldMapping> {
-        let mut s = serde_json::to_string(&self.mapping).ok()?;
-        s = s.replace("{name}", field_name);
-        s = s.replace("{dynamic_type}", inferred_type);
-        let val: Value = serde_json::from_str(&s).ok()?;
-        serde_json::from_value(val).ok()
+        let substituted = substitute_template_value(&self.mapping, field_name, inferred_type);
+        serde_json::from_value(substituted).ok()
+    }
+}
+
+fn substitute_template_value(val: &Value, field_name: &str, inferred_type: &str) -> Value {
+    match val {
+        Value::String(s) => Value::String(
+            s.replace("{name}", field_name)
+                .replace("{dynamic_type}", inferred_type),
+        ),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| substitute_template_value(v, field_name, inferred_type))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let nk = k
+                    .replace("{name}", field_name)
+                    .replace("{dynamic_type}", inferred_type);
+                out.insert(nk, substitute_template_value(v, field_name, inferred_type));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
     }
 }
 
@@ -1445,5 +1467,28 @@ mod tests {
 
         // coerce: false rejects string into long
         assert!(mapping.extract_document(&json!({"strict_num": "42"})).is_err());
+    }
+
+    #[test]
+    fn test_dynamic_template_instantiate_prevents_json_injection() {
+        let rule = DynamicTemplateRule {
+            match_mapping_type: Some("string".into()),
+            match_name: Some("*".into()),
+            unmatch: None,
+            path_match: None,
+            path_unmatch: None,
+            match_pattern: None,
+            mapping: json!({
+                "type": "keyword",
+                "copy_to": ["target_{name}"]
+            }),
+        };
+        // Field name containing quotes must NOT break JSON parsing or inject extra keys
+        let injected_name = r#"x","type":"text","foo":""#;
+        let fm = rule
+            .instantiate(injected_name, "string")
+            .expect("instantiate must handle quotes safely without JSON injection");
+        assert_eq!(fm.field_type, Some(FieldType::Keyword));
+        assert_eq!(fm.copy_to, vec![format!("target_{injected_name}")]);
     }
 }

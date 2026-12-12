@@ -67,7 +67,7 @@ fn render_cat_table(all_headers: &[&str], mut rows: Vec<Vec<String>>, params: &C
                     let av = a.get(idx).map(|s| s.as_str()).unwrap_or("");
                     let bv = b.get(idx).map(|s| s.as_str()).unwrap_or("");
                     let ord = match (av.parse::<f64>(), bv.parse::<f64>()) {
-                        (Ok(an), Ok(bn)) => an.partial_cmp(&bn).unwrap_or(Ordering::Equal),
+                        (Ok(an), Ok(bn)) => an.total_cmp(&bn),
                         _ => av.cmp(bv),
                     };
                     if ord != Ordering::Equal {

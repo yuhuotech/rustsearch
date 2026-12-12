@@ -798,7 +798,11 @@ impl SearchRequest {
             };
             for item in items {
                 let m = as_obj(item, "rescore")?;
-                let window_size = m.get("window_size").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                let window_size = m
+                    .get("window_size")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50)
+                    .min(100_000) as usize;
                 let qobj = as_obj(
                     m.get("query")
                         .ok_or_else(|| RsError::ParsingException("rescore missing 'query'".into()))?,
@@ -929,11 +933,28 @@ impl SearchRequest {
                     .unwrap_or(60) as usize,
             });
         }
+        const MAX_RESULT_WINDOW: u64 = 100_000;
         if let Some(from) = obj.get("from").and_then(|v| v.as_u64()) {
+            if from > MAX_RESULT_WINDOW {
+                return Err(RsError::IllegalArgument(format!(
+                    "result window 'from' [{from}] exceeds maximum allowed [{MAX_RESULT_WINDOW}]"
+                )));
+            }
             req.from = from as usize;
         }
         if let Some(size) = obj.get("size").and_then(|v| v.as_u64()) {
+            if size > MAX_RESULT_WINDOW {
+                return Err(RsError::IllegalArgument(format!(
+                    "result window 'size' [{size}] exceeds maximum allowed [{MAX_RESULT_WINDOW}]"
+                )));
+            }
             req.size = size as usize;
+        }
+        if (req.from as u64).saturating_add(req.size as u64) > MAX_RESULT_WINDOW {
+            return Err(RsError::IllegalArgument(format!(
+                "result window from + size [{}] exceeds maximum allowed [{MAX_RESULT_WINDOW}]",
+                (req.from as u64).saturating_add(req.size as u64)
+            )));
         }
         if let Some(sort_v) = obj.get("sort") {
             req.sort = parse_sort(sort_v)?;
@@ -989,11 +1010,23 @@ fn parse_knn(val: &Value) -> Result<KnnRequest> {
             as f32;
         query_vector.push(f);
     }
-    let k = map.get("k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-    let num_candidates = map
+    let k_u64 = map.get("k").and_then(|v| v.as_u64()).unwrap_or(10);
+    if k_u64 > 10_000 {
+        return Err(RsError::IllegalArgument(format!(
+            "knn 'k' [{k_u64}] exceeds maximum allowed [10000]"
+        )));
+    }
+    let k = k_u64 as usize;
+    let num_candidates_u64 = map
         .get("num_candidates")
         .and_then(|v| v.as_u64())
-        .unwrap_or((k * 4).max(50) as u64) as usize;
+        .unwrap_or_else(|| k_u64.saturating_mul(4).max(50));
+    if num_candidates_u64 > 100_000 {
+        return Err(RsError::IllegalArgument(format!(
+            "knn 'num_candidates' [{num_candidates_u64}] exceeds maximum allowed [100000]"
+        )));
+    }
+    let num_candidates = num_candidates_u64 as usize;
     let filter = match map.get("filter") {
         Some(f) if !f.is_null() => Some(Box::new(parse_query(f)?)),
         _ => None,
@@ -2208,10 +2241,15 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
                         "invalid date_histogram interval [{raw_interval}]"
                     ))
                 })?;
+                if interval_ms <= 0 {
+                    return Err(RsError::IllegalArgument(format!(
+                        "date_histogram interval [{raw_interval}] must be positive"
+                    )));
+                }
                 let min_doc_count = p.get("min_doc_count").and_then(|v| v.as_u64()).unwrap_or(0);
                 AggSpec::DateHistogram {
                     field,
-                    interval_ms: interval_ms.max(1),
+                    interval_ms,
                     min_doc_count,
                     sub_aggs,
                 }
@@ -2237,8 +2275,8 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
                     .get("interval")
                     .and_then(|v| v.as_f64())
                     .ok_or_else(|| RsError::ParsingException("histogram missing 'interval'".into()))?;
-                if interval <= 0.0 {
-                    return Err(RsError::IllegalArgument("histogram interval must be > 0".into()));
+                if !interval.is_finite() || interval <= 0.0 {
+                    return Err(RsError::IllegalArgument("histogram interval must be finite and > 0".into()));
                 }
                 let min_doc_count = p.get("min_doc_count").and_then(|v| v.as_u64()).unwrap_or(0);
                 AggSpec::Histogram {
@@ -2338,10 +2376,20 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
                                     .or_else(|| dh.get("calendar_interval"))
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("1h");
+                                let iv_ms = parse_duration_ms(raw_iv).ok_or_else(|| {
+                                    RsError::ParsingException(format!(
+                                        "invalid composite date_histogram interval [{raw_iv}]"
+                                    ))
+                                })?;
+                                if iv_ms <= 0 {
+                                    return Err(RsError::IllegalArgument(format!(
+                                        "composite date_histogram interval [{raw_iv}] must be positive"
+                                    )));
+                                }
                                 sources.push(CompositeSource {
                                     name: sname.clone(),
                                     field: req_str(dh, "field", "composite.date_histogram")?,
-                                    date_interval_ms: Some(parse_duration_ms(raw_iv).unwrap_or(3_600_000)),
+                                    date_interval_ms: Some(iv_ms),
                                 });
                             }
                         }

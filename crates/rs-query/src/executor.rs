@@ -250,7 +250,7 @@ impl SortKey {
 }
 
 fn cmp_f64(a: f64, b: f64, order: SortOrder) -> Ordering {
-    let ord = a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+    let ord = a.total_cmp(&b);
     match order {
         SortOrder::Asc => ord,
         SortOrder::Desc => ord.reverse(),
@@ -617,11 +617,11 @@ fn execute_segment_work(
     let exec_start = Instant::now();
     let total_segments = work.len();
     let needed_top = if req.collapse.is_some() {
-        (req.from.saturating_add(req.size) * 6).max(200)
+        req.from.saturating_add(req.size).saturating_mul(6).max(200).min(100_000)
     } else if req.search_after.is_some() {
-        (req.size * 4).max(200)
+        req.size.saturating_mul(4).max(200).min(100_000)
     } else {
-        req.from.saturating_add(req.size)
+        req.from.saturating_add(req.size).min(100_000)
     };
     let highlight_terms = if let Some(hl) = &req.highlight {
         let q_for_hl = hl.highlight_query.as_deref().unwrap_or(&req.query);
@@ -1162,7 +1162,7 @@ fn execute_on_segment_inner(
             Some(sc) => matched_docs.iter().copied().zip(sc.into_iter()).collect(),
             None => matched_docs.iter().copied().map(|d| (d, 1.0)).collect(),
         };
-        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
         for rs in &req.rescore {
             let win = rs.window_size.min(pairs.len());
             let rescore_map: HashMap<DocId, f32> = eval_scored(
@@ -1180,7 +1180,7 @@ fn execute_on_segment_inner(
                     *sc = *sc * rs.query_weight + add * rs.rescore_query_weight;
                 }
             }
-            pairs[..win].sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+            pairs[..win].sort_by(|a, b| b.1.total_cmp(&a.1));
         }
         matched_docs = pairs.iter().map(|(d, _)| *d).collect();
         scores_opt = Some(pairs.into_iter().map(|(_, s)| s).collect());
@@ -1201,9 +1201,7 @@ fn execute_on_segment_inner(
             }
             if pairs.len() > needed_top {
                 pairs.select_nth_unstable_by(needed_top, |a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(Ordering::Equal)
-                        .then_with(|| a.0.cmp(&b.0))
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
                 });
                 pairs.truncate(needed_top);
             }
@@ -1260,7 +1258,7 @@ fn execute_on_segment_inner(
 fn fuse_rrf_multi(lists: Vec<Vec<(DocId, f32)>>, rank_constant: f32) -> Vec<(DocId, f32)> {
     let mut fused: HashMap<DocId, f32> = HashMap::new();
     for mut list in lists {
-        list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        list.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (rank, (doc_id, _)) in list.into_iter().enumerate() {
             *fused.entry(doc_id).or_insert(0.0) += 1.0 / (rank_constant + (rank as f32 + 1.0));
         }
@@ -2994,7 +2992,7 @@ struct MinScoreDoc {
 }
 impl PartialEq for MinScoreDoc {
     fn eq(&self, other: &Self) -> bool {
-        self.doc_id == other.doc_id && self.score == other.score
+        self.doc_id == other.doc_id && self.score.to_bits() == other.score.to_bits()
     }
 }
 impl Eq for MinScoreDoc {}
@@ -3008,8 +3006,7 @@ impl Ord for MinScoreDoc {
         // Min-heap by score (smallest score on top so we can compare threshold in O(1))
         other
             .score
-            .partial_cmp(&self.score)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&self.score)
             .then_with(|| other.doc_id.cmp(&self.doc_id))
     }
 }
@@ -3034,7 +3031,7 @@ fn score_posting_bm25_bmw(
     let mut tf_buf = Vec::with_capacity(128);
 
     if let Some(k) = top_k_limit.filter(|&k| k > 0) {
-        let mut heap: BinaryHeap<MinScoreDoc> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<MinScoreDoc> = BinaryHeap::with_capacity(k.min(100_000) + 1);
         let mut threshold = 0.0f32;
         let mut skipped = 0usize;
 
@@ -3672,8 +3669,7 @@ fn compare_candidates(a: &CandidateHit, b: &CandidateHit, sorts: &[SortSpec]) ->
     if sorts.is_empty() {
         return b
             .score
-            .partial_cmp(&a.score)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&a.score)
             .then_with(|| a.doc_id.cmp(&b.doc_id));
     }
     let ord = compare_sort_key_slices(&a.sort_keys, &b.sort_keys, sorts);
@@ -3688,8 +3684,7 @@ fn compare_search_hits(a: &SearchHit, b: &SearchHit, sorts: &[SortSpec]) -> Orde
         return b
             .score
             .unwrap_or(0.0)
-            .partial_cmp(&a.score.unwrap_or(0.0))
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&a.score.unwrap_or(0.0))
             .then_with(|| a.id.cmp(&b.id));
     }
     let ka: Vec<SortKey> = a.sort_values.iter().map(SortKey::from_json).collect();
@@ -5348,5 +5343,32 @@ mod tests {
         assert!(sm.active_pit_count() <= 512, "PIT count unbounded");
         let scroll_id = sm.create_scroll(1, 1, 10, vec![json!({"_id":"1"})], 0, u64::MAX);
         assert!(sm.next_scroll(&scroll_id, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn test_dsl_rejects_zero_interval_and_huge_result_window() {
+        // 1. composite date_histogram with fixed_interval: "0s" must be rejected (would div-by-zero panic)
+        let res = SearchRequest::from_es_json(&json!({
+            "aggs": {
+                "c": {
+                    "composite": {
+                        "sources": [
+                            { "d": { "date_histogram": { "field": "ts", "fixed_interval": "0s" } } }
+                        ]
+                    }
+                }
+            }
+        }));
+        assert!(res.is_err(), "composite date_histogram accepted 0s interval");
+
+        // 2. date_histogram with fixed_interval: "0s" must be rejected
+        let res2 = SearchRequest::from_es_json(&json!({
+            "aggs": { "dh": { "date_histogram": { "field": "ts", "fixed_interval": "0s" } } }
+        }));
+        assert!(res2.is_err(), "date_histogram accepted 0s interval");
+
+        // 3. Unbounded size / from must be rejected instead of OOMing BinaryHeap::with_capacity
+        let res3 = SearchRequest::from_es_json(&json!({ "size": 10_000_000_000u64 }));
+        assert!(res3.is_err(), "unbounded search size was accepted");
     }
 }
