@@ -5,6 +5,11 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 const MAX_EXEC_STEPS: usize = 50_000;
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_EVAL_DEPTH: usize = 64;
+const MAX_STRING_BYTES: usize = 1024 * 1024;
+const MAX_COLLECTION_LEN: usize = 65_536;
+const MAX_ALLOC_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptOp {
@@ -92,11 +97,21 @@ pub fn execute_doc_script_with_op(doc: &mut Value, script: &ScriptSpec) -> Resul
         locals: HashMap::new(),
         op: ScriptOp::Index,
         steps: 0,
+        depth: 0,
+        alloc_bytes: 0,
+        emitted: Vec::new(),
     };
-    let ret = match vm.exec_block(&stmts)? {
+    let mut ret = match vm.exec_block(&stmts)? {
         Flow::Normal(v) | Flow::Return(v) => v,
         Flow::Break | Flow::Continue => Value::Null,
     };
+    if ret.is_null() && !vm.emitted.is_empty() {
+        ret = if vm.emitted.len() == 1 {
+            vm.emitted.pop().unwrap()
+        } else {
+            Value::Array(vm.emitted)
+        };
+    }
     Ok(ScriptOutcome {
         op: vm.op,
         return_value: ret,
@@ -145,11 +160,22 @@ pub fn eval_value_expr(expr: &str, doc: &Value, params: &Map<String, Value>) -> 
         locals: HashMap::new(),
         op: ScriptOp::Index,
         steps: 0,
+        depth: 0,
+        alloc_bytes: 0,
+        emitted: Vec::new(),
     };
-    match vm.exec_block(&stmts)? {
-        Flow::Normal(v) | Flow::Return(v) => Ok(v),
-        Flow::Break | Flow::Continue => Ok(Value::Null),
+    let mut ret = match vm.exec_block(&stmts)? {
+        Flow::Normal(v) | Flow::Return(v) => v,
+        Flow::Break | Flow::Continue => Value::Null,
+    };
+    if ret.is_null() && !vm.emitted.is_empty() {
+        ret = if vm.emitted.len() == 1 {
+            vm.emitted.pop().unwrap()
+        } else {
+            Value::Array(vm.emitted)
+        };
     }
+    Ok(ret)
 }
 
 // ============================================================================
@@ -161,10 +187,10 @@ enum Tok {
     Num(f64),
     Str(String),
     Ident(String),
+    TypeKw(String),
     True,
     False,
     Null,
-    Def,
     If,
     Else,
     For,
@@ -242,13 +268,14 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             while i < bytes.len() && bytes[i] != quote {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 1;
-                    match bytes[i] {
-                        b'n' => s.push('\n'),
-                        b't' => s.push('\t'),
-                        b'r' => s.push('\r'),
-                        other => s.push(other as char),
+                    let ch = src[i..].chars().next().unwrap();
+                    match ch {
+                        'n' => s.push('\n'),
+                        't' => s.push('\t'),
+                        'r' => s.push('\r'),
+                        other => s.push(other),
                     }
-                    i += 1;
+                    i += ch.len_utf8();
                 } else {
                     let ch = src[i..].chars().next().unwrap();
                     s.push(ch);
@@ -268,9 +295,11 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             let mut pat = String::new();
             while i < bytes.len() && bytes[i] != b'/' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    pat.push(bytes[i] as char);
-                    pat.push(bytes[i + 1] as char);
-                    i += 2;
+                    pat.push('\\');
+                    i += 1;
+                    let ch = src[i..].chars().next().unwrap();
+                    pat.push(ch);
+                    i += ch.len_utf8();
                 } else {
                     let ch = src[i..].chars().next().unwrap();
                     pat.push(ch);
@@ -297,8 +326,8 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             out.push(Tok::Num(num));
             continue;
         }
-        // Two-char operators
-        if i + 1 < bytes.len() {
+        // Two-char ASCII operators (guard ASCII so multibyte UTF-8 chars never slice mid-char)
+        if b.is_ascii() && i + 1 < bytes.len() && bytes[i + 1].is_ascii() {
             let two = &src[i..i + 2];
             let tok = match two {
                 "==" => Some(Tok::EqEq),
@@ -369,7 +398,7 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 "false" => Tok::False,
                 "null" => Tok::Null,
                 "def" | "var" | "int" | "long" | "double" | "float" | "boolean" | "String"
-                | "List" | "Map" => Tok::Def,
+                | "List" | "Map" => Tok::TypeKw(ident.to_string()),
                 "if" => Tok::If,
                 "else" => Tok::Else,
                 "for" => Tok::For,
@@ -382,9 +411,9 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             out.push(tok);
             continue;
         }
+        let bad_ch = src[i..].chars().next().unwrap_or('?');
         return Err(RsError::ParsingException(format!(
-            "unexpected character '{}' in script",
-            b as char
+            "unexpected character '{bad_ch}' in script"
         )));
     }
     Ok(out)
@@ -476,11 +505,30 @@ enum AssignOp {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(toks: Vec<Tok>) -> Self {
-        Self { toks, pos: 0 }
+        Self {
+            toks,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn enter(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(RsError::ParsingException(
+                "script exceeds maximum nesting depth".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -550,32 +598,37 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
-        match self.peek() {
-            Some(Tok::Def) => {
-                self.next();
-                // Handle `String.valueOf(...)` where `String` was lexed as `Def`
-                if self.peek() == Some(&Tok::Dot) {
-                    let mut expr = Expr::Ident("String".to_string());
-                    expr = self.finish_postfix(expr)?;
-                    let full = self.finish_from_primary(expr)?;
+        self.enter()?;
+        let res = self.parse_stmt_inner();
+        self.leave();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt> {
+        match self.peek().cloned() {
+            Some(Tok::TypeKw(kw)) => {
+                // Only treat as a variable declaration when followed by a variable name.
+                if matches!(self.peek_at(1), Some(Tok::Ident(_))) {
+                    self.next();
+                    let name = match self.next() {
+                        Some(Tok::Ident(s)) => s,
+                        _ => unreachable!(),
+                    };
+                    let init = if self.eat(&Tok::Eq) {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
                     self.eat(&Tok::Semi);
-                    return Ok(Stmt::Expr(full));
+                    return Ok(Stmt::VarDecl(name, init));
                 }
-                let name = match self.next() {
-                    Some(Tok::Ident(s)) => s,
-                    other => {
-                        return Err(RsError::ParsingException(format!(
-                            "expected variable name after declaration, got {other:?}"
-                        )));
-                    }
-                };
-                let init = if self.eat(&Tok::Eq) {
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
+                // Otherwise treat `kw` (e.g. `String.valueOf(...)`) as an expression.
+                self.next();
+                let mut expr = Expr::Ident(kw);
+                expr = self.finish_postfix(expr)?;
+                let full = self.finish_from_primary(expr)?;
                 self.eat(&Tok::Semi);
-                Ok(Stmt::VarDecl(name, init))
+                Ok(Stmt::Expr(full))
             }
             Some(Tok::If) => {
                 self.next();
@@ -607,12 +660,14 @@ impl Parser {
                 self.expect(&Tok::LParen)?;
                 // Detect enhanced for-each: `for (def x : list)` or `for (x : list)`
                 let is_for_each = match (self.peek(), self.peek_at(1), self.peek_at(2)) {
-                    (Some(Tok::Def), Some(Tok::Ident(_)), Some(Tok::Colon)) => true,
+                    (Some(Tok::TypeKw(_)), Some(Tok::Ident(_)), Some(Tok::Colon)) => true,
                     (Some(Tok::Ident(_)), Some(Tok::Colon), _) => true,
                     _ => false,
                 };
                 if is_for_each {
-                    self.eat(&Tok::Def);
+                    if matches!(self.peek(), Some(Tok::TypeKw(_))) {
+                        self.next();
+                    }
                     let var = match self.next() {
                         Some(Tok::Ident(s)) => s,
                         _ => return Err(RsError::ParsingException("for-each missing var".into())),
@@ -685,7 +740,10 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_assign()
+        self.enter()?;
+        let res = self.parse_assign();
+        self.leave();
+        res
     }
 
     fn finish_from_primary(&mut self, lhs: Expr) -> Result<Expr> {
@@ -850,7 +908,8 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
-        match self.peek() {
+        self.enter()?;
+        let res = match self.peek() {
             Some(Tok::Minus) => {
                 self.next();
                 Ok(Expr::Unary {
@@ -870,7 +929,9 @@ impl Parser {
                 self.parse_unary()
             }
             _ => self.parse_postfix(),
-        }
+        };
+        self.leave();
+        res
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {
@@ -882,8 +943,7 @@ impl Parser {
         loop {
             if self.eat(&Tok::Dot) {
                 let field = match self.next() {
-                    Some(Tok::Ident(s)) => s,
-                    Some(Tok::Def) => "String".to_string(),
+                    Some(Tok::Ident(s)) | Some(Tok::TypeKw(s)) => s,
                     other => {
                         return Err(RsError::ParsingException(format!(
                             "expected property name after '.', got {other:?}"
@@ -940,8 +1000,7 @@ impl Parser {
             Some(Tok::True) => Ok(Expr::Lit(Value::Bool(true))),
             Some(Tok::False) => Ok(Expr::Lit(Value::Bool(false))),
             Some(Tok::Null) => Ok(Expr::Lit(Value::Null)),
-            Some(Tok::Ident(s)) => Ok(Expr::Ident(s)),
-            Some(Tok::Def) => Ok(Expr::Ident("String".to_string())),
+            Some(Tok::Ident(s)) | Some(Tok::TypeKw(s)) => Ok(Expr::Ident(s)),
             Some(Tok::LParen) => {
                 let e = self.parse_expr()?;
                 self.expect(&Tok::RParen)?;
@@ -1000,12 +1059,20 @@ enum Flow {
     Continue,
 }
 
+enum PathStep {
+    Key(String),
+    Index(usize),
+}
+
 struct Vm<'a> {
     doc: &'a mut Value,
     params: &'a Map<String, Value>,
     locals: HashMap<String, Value>,
     op: ScriptOp,
     steps: usize,
+    depth: usize,
+    alloc_bytes: usize,
+    emitted: Vec<Value>,
 }
 
 impl<'a> Vm<'a> {
@@ -1019,16 +1086,54 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    fn exec_block(&mut self, stmts: &[Stmt]) -> Result<Flow> {
-        let mut last = Value::Null;
-        for s in stmts {
-            self.tick()?;
-            match self.exec_stmt(s)? {
-                Flow::Normal(v) => last = v,
-                other => return Ok(other),
-            }
+    fn enter_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_EVAL_DEPTH {
+            return Err(RsError::IllegalArgument(
+                "script exceeded maximum evaluation depth".into(),
+            ));
         }
-        Ok(Flow::Normal(last))
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn charge_alloc(&mut self, bytes: usize) -> Result<()> {
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+        if self.alloc_bytes > MAX_ALLOC_BYTES {
+            return Err(RsError::IllegalArgument(
+                "script exceeded maximum memory allocation limit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_string_len(&mut self, s_len: usize) -> Result<()> {
+        if s_len > MAX_STRING_BYTES {
+            return Err(RsError::IllegalArgument(
+                "script string exceeds maximum allowed length".into(),
+            ));
+        }
+        self.charge_alloc(s_len)
+    }
+
+    fn exec_block(&mut self, stmts: &[Stmt]) -> Result<Flow> {
+        self.enter_depth()?;
+        let res = (|| {
+            let mut last = Value::Null;
+            for s in stmts {
+                self.tick()?;
+                match self.exec_stmt(s)? {
+                    Flow::Normal(v) => last = v,
+                    other => return Ok(other),
+                }
+            }
+            Ok(Flow::Normal(last))
+        })();
+        self.leave_depth();
+        res
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<Flow> {
@@ -1132,6 +1237,13 @@ impl<'a> Vm<'a> {
 
     fn eval(&mut self, expr: &Expr) -> Result<Value> {
         self.tick()?;
+        self.enter_depth()?;
+        let res = self.eval_inner(expr);
+        self.leave_depth();
+        res
+    }
+
+    fn eval_inner(&mut self, expr: &Expr) -> Result<Value> {
         match expr {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::Ident(name) => {
@@ -1208,7 +1320,10 @@ impl<'a> Vm<'a> {
                 Ok(match op {
                     BinOp::Add => {
                         if l.is_string() || r.is_string() {
-                            Value::String(format!("{}{}", val_to_str(&l), val_to_str(&r)))
+                            let ls = val_to_str(&l);
+                            let rs = val_to_str(&r);
+                            self.check_string_len(ls.len().saturating_add(rs.len()))?;
+                            Value::String(format!("{ls}{rs}"))
                         } else {
                             num_to_json(val_as_f64(&l).unwrap_or(0.0) + val_as_f64(&r).unwrap_or(0.0))
                         }
@@ -1221,7 +1336,7 @@ impl<'a> Vm<'a> {
                     ),
                     BinOp::Div => {
                         let rv = val_as_f64(&r).unwrap_or(0.0);
-                        num_to_json(if rv.abs() < 1e-12 {
+                        num_to_json(if rv == 0.0 {
                             0.0
                         } else {
                             val_as_f64(&l).unwrap_or(0.0) / rv
@@ -1229,7 +1344,7 @@ impl<'a> Vm<'a> {
                     }
                     BinOp::Mod => {
                         let rv = val_as_f64(&r).unwrap_or(0.0);
-                        num_to_json(if rv.abs() < 1e-12 {
+                        num_to_json(if rv == 0.0 {
                             0.0
                         } else {
                             val_as_f64(&l).unwrap_or(0.0) % rv
@@ -1237,10 +1352,22 @@ impl<'a> Vm<'a> {
                     }
                     BinOp::Eq => Value::Bool(values_equal(&l, &r)),
                     BinOp::Ne => Value::Bool(!values_equal(&l, &r)),
-                    BinOp::Lt => Value::Bool(compare_values(&l, &r) < 0),
-                    BinOp::Le => Value::Bool(compare_values(&l, &r) <= 0),
-                    BinOp::Gt => Value::Bool(compare_values(&l, &r) > 0),
-                    BinOp::Ge => Value::Bool(compare_values(&l, &r) >= 0),
+                    BinOp::Lt => Value::Bool(matches!(
+                        compare_values_opt(&l, &r),
+                        Some(std::cmp::Ordering::Less)
+                    )),
+                    BinOp::Le => Value::Bool(matches!(
+                        compare_values_opt(&l, &r),
+                        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                    )),
+                    BinOp::Gt => Value::Bool(matches!(
+                        compare_values_opt(&l, &r),
+                        Some(std::cmp::Ordering::Greater)
+                    )),
+                    BinOp::Ge => Value::Bool(matches!(
+                        compare_values_opt(&l, &r),
+                        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                    )),
                     BinOp::Regex => {
                         let text = val_to_str(&l);
                         let pat = val_to_str(&r);
@@ -1275,18 +1402,6 @@ impl<'a> Vm<'a> {
                 Ok(cur)
             }
             Expr::Member { object, field } => {
-                // Handle `doc['x'].value` or `doc['x'].empty`
-                if field == "value" {
-                    return self.eval(object);
-                }
-                if field == "empty" {
-                    let v = self.eval(object)?;
-                    return Ok(Value::Bool(val_is_empty(&v)));
-                }
-                if field == "length" {
-                    let v = self.eval(object)?;
-                    return Ok(json!(val_len(&v)));
-                }
                 if let Expr::Ident(root) = object.as_ref() {
                     if root == "params" {
                         return Ok(self.params.get(field).cloned().unwrap_or(Value::Null));
@@ -1304,7 +1419,23 @@ impl<'a> Vm<'a> {
                     }
                 }
                 let obj_val = self.eval(object)?;
-                Ok(obj_val.get(field).cloned().unwrap_or(Value::Null))
+                // Prefer real JSON object property over Painless doc-accessor shorthands
+                // so `ctx._source.metric.value` returns 42 instead of `{ "value": 42 }`.
+                if let Some(map) = obj_val.as_object() {
+                    if let Some(real) = map.get(field) {
+                        return Ok(real.clone());
+                    }
+                }
+                if field == "value" {
+                    return Ok(obj_val);
+                }
+                if field == "empty" {
+                    return Ok(Value::Bool(val_is_empty(&obj_val)));
+                }
+                if field == "length" {
+                    return Ok(json!(val_len(&obj_val)));
+                }
+                Ok(Value::Null)
             }
             Expr::Index { object, index } => {
                 let idx_val = self.eval(index)?;
@@ -1353,6 +1484,21 @@ impl<'a> Vm<'a> {
     }
 
     fn eval_call(&mut self, callee: &Expr, args: Vec<Value>) -> Result<Value> {
+        if let Expr::Ident(fn_name) = callee {
+            if fn_name == "emit" {
+                let val = args.into_iter().next().unwrap_or(Value::Null);
+                if self.emitted.len() >= MAX_COLLECTION_LEN {
+                    return Err(RsError::IllegalArgument(
+                        "script emit() count exceeds limit".into(),
+                    ));
+                }
+                self.emitted.push(val.clone());
+                return Ok(val);
+            }
+            return Err(RsError::ParsingException(format!(
+                "unsupported function [{fn_name}] in Painless script"
+            )));
+        }
         let Expr::Member { object, field } = callee else {
             return Err(RsError::ParsingException(
                 "only method calls are supported in Painless scripts".into(),
@@ -1448,14 +1594,18 @@ impl<'a> Vm<'a> {
             "replace" => {
                 let from = args.first().map(val_to_str).unwrap_or_default();
                 let to = args.get(1).map(val_to_str).unwrap_or_default();
-                Ok(Value::String(val_to_str(&recv).replace(&from, &to)))
+                let replaced = val_to_str(&recv).replace(&from, &to);
+                self.check_string_len(replaced.len())?;
+                Ok(Value::String(replaced))
             }
             "replaceAll" => {
                 let pat = args.first().map(val_to_str).unwrap_or_default();
                 let to = args.get(1).map(val_to_str).unwrap_or_default();
                 let s = val_to_str(&recv);
                 if let Ok(re) = Regex::new(&pat) {
-                    Ok(Value::String(re.replace_all(&s, to.as_str()).to_string()))
+                    let replaced = re.replace_all(&s, to.as_str()).to_string();
+                    self.check_string_len(replaced.len())?;
+                    Ok(Value::String(replaced))
                 } else {
                     Ok(Value::String(s))
                 }
@@ -1501,17 +1651,21 @@ impl<'a> Vm<'a> {
         args: &[Value],
     ) -> Result<Option<Value>> {
         // Resolve mutable pointer into `self.doc` or `self.locals`
-        if let Some(doc_path) = self.extract_doc_path(target)? {
-            let slot = if doc_path.is_empty() {
+        if let Some(steps) = self.extract_doc_path(target)? {
+            let approx = args.iter().map(estimate_json_bytes).sum::<usize>();
+            self.charge_alloc(approx)?;
+            let slot = if steps.is_empty() {
                 &mut *self.doc
             } else {
-                get_or_create_dotted_mut(self.doc, &doc_path)
+                get_or_create_path_mut(self.doc, &steps)?
             };
-            return Ok(Some(apply_mut_method(slot, method, args)));
+            return Ok(Some(apply_mut_method(slot, method, args)?));
         }
         if let Expr::Ident(var) = target {
+            let approx = args.iter().map(estimate_json_bytes).sum::<usize>();
+            self.charge_alloc(approx)?;
             if let Some(slot) = self.locals.get_mut(var) {
-                return Ok(Some(apply_mut_method(slot, method, args)));
+                return Ok(Some(apply_mut_method(slot, method, args)?));
             }
         }
         Ok(None)
@@ -1531,17 +1685,28 @@ impl<'a> Vm<'a> {
             }
         }
 
-        if let Some(doc_path) = self.extract_doc_path(target)? {
-            let slot = get_or_create_dotted_mut(self.doc, &doc_path);
-            let next = compute_assign(slot, op, rhs);
+        if let Some(steps) = self.extract_doc_path(target)? {
+            let next = {
+                let slot = get_or_create_path_mut(self.doc, &steps)?;
+                compute_assign(slot, op, rhs)?
+            };
+            if let Value::String(ref s) = next {
+                self.check_string_len(s.len())?;
+            }
+            let slot = get_or_create_path_mut(self.doc, &steps)?;
             *slot = next.clone();
             return Ok(next);
         }
 
         if let Expr::Ident(name) = target {
-            let entry = self.locals.entry(name.clone()).or_insert(Value::Null);
-            let next = compute_assign(entry, op, rhs);
-            *entry = next.clone();
+            let next = {
+                let entry = self.locals.entry(name.clone()).or_insert(Value::Null);
+                compute_assign(entry, op, rhs)?
+            };
+            if let Value::String(ref s) = next {
+                self.check_string_len(s.len())?;
+            }
+            self.locals.insert(name.clone(), next.clone());
             return Ok(next);
         }
 
@@ -1550,28 +1715,38 @@ impl<'a> Vm<'a> {
         ))
     }
 
-    /// Extracts dotted path relative to `_source` if `expr` references `ctx._source.*` or `ctx.*`.
-    fn extract_doc_path(&mut self, expr: &Expr) -> Result<Option<String>> {
-        let mut parts = Vec::new();
+    /// Extracts path steps relative to `_source` if `expr` references `ctx._source.*` or `ctx.*`.
+    fn extract_doc_path(&mut self, expr: &Expr) -> Result<Option<Vec<PathStep>>> {
+        let mut steps = Vec::new();
         let mut cur = expr;
         loop {
             match cur {
                 Expr::Member { object, field } => {
-                    parts.push(field.clone());
+                    steps.push(PathStep::Key(field.clone()));
                     cur = object;
                 }
                 Expr::Index { object, index } => {
-                    let k = val_to_str(&self.eval(index)?);
-                    parts.push(k);
+                    let idx_val = self.eval(index)?;
+                    if let Some(i) = idx_val.as_u64() {
+                        steps.push(PathStep::Index(i as usize));
+                    } else if let Some(f) = idx_val.as_f64() {
+                        if f >= 0.0 && f.fract() == 0.0 && f < (MAX_COLLECTION_LEN as f64) {
+                            steps.push(PathStep::Index(f as usize));
+                        } else {
+                            steps.push(PathStep::Key(val_to_str(&idx_val)));
+                        }
+                    } else {
+                        steps.push(PathStep::Key(val_to_str(&idx_val)));
+                    }
                     cur = object;
                 }
                 Expr::Ident(root) => {
                     if root == "ctx" {
-                        parts.reverse();
-                        if parts.first().map(|s| s.as_str()) == Some("_source") {
-                            parts.remove(0);
+                        steps.reverse();
+                        if matches!(steps.first(), Some(PathStep::Key(k)) if k == "_source") {
+                            steps.remove(0);
                         }
-                        return Ok(Some(parts.join(".")));
+                        return Ok(Some(steps));
                     }
                     return Ok(None);
                 }
@@ -1581,36 +1756,102 @@ impl<'a> Vm<'a> {
     }
 }
 
-fn apply_mut_method(slot: &mut Value, method: &str, args: &[Value]) -> Value {
+fn estimate_json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 16,
+        Value::Array(arr) => 24 + arr.iter().take(256).map(estimate_json_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            24 + map
+                .iter()
+                .take(256)
+                .map(|(k, v)| k.len() + estimate_json_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn get_or_create_path_mut<'a>(val: &'a mut Value, steps: &[PathStep]) -> Result<&'a mut Value> {
+    let mut cur = val;
+    for step in steps {
+        match step {
+            PathStep::Key(k) => {
+                if !cur.is_object() {
+                    *cur = Value::Object(Map::new());
+                }
+                let obj = cur.as_object_mut().unwrap();
+                if !obj.contains_key(k) && obj.len() >= MAX_COLLECTION_LEN {
+                    return Err(RsError::IllegalArgument(
+                        "script object exceeds maximum key limit".into(),
+                    ));
+                }
+                cur = obj.entry(k.clone()).or_insert(Value::Null);
+            }
+            PathStep::Index(idx) => {
+                if let Value::Array(arr) = cur {
+                    if *idx >= MAX_COLLECTION_LEN {
+                        return Err(RsError::IllegalArgument(format!(
+                            "script array index [{idx}] exceeds maximum collection size"
+                        )));
+                    }
+                    if *idx >= arr.len() {
+                        arr.resize(*idx + 1, Value::Null);
+                    }
+                    cur = &mut arr[*idx];
+                } else {
+                    if !cur.is_object() {
+                        *cur = Value::Object(Map::new());
+                    }
+                    cur = cur
+                        .as_object_mut()
+                        .unwrap()
+                        .entry(idx.to_string())
+                        .or_insert(Value::Null);
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn apply_mut_method(slot: &mut Value, method: &str, args: &[Value]) -> Result<Value> {
     match method {
         "add" => {
             let val = args.first().cloned().unwrap_or(Value::Null);
             match slot {
-                Value::Array(arr) => arr.push(val),
+                Value::Array(arr) => {
+                    if arr.len() >= MAX_COLLECTION_LEN {
+                        return Err(RsError::IllegalArgument(
+                            "script array exceeds maximum length".into(),
+                        ));
+                    }
+                    arr.push(val);
+                }
                 Value::Null => *slot = Value::Array(vec![val]),
                 other => {
                     let prev = other.clone();
                     *other = Value::Array(vec![prev, val]);
                 }
             }
-            Value::Bool(true)
+            Ok(Value::Bool(true))
         }
         "remove" => {
             let key = args.first().cloned().unwrap_or(Value::Null);
-            match slot {
+            Ok(match slot {
                 Value::Object(map) => map.remove(&val_to_str(&key)).unwrap_or(Value::Null),
                 Value::Array(arr) => {
                     if let Some(i) = key.as_u64() {
                         if (i as usize) < arr.len() {
-                            return arr.remove(i as usize);
+                            return Ok(arr.remove(i as usize));
                         }
                     } else if let Some(pos) = arr.iter().position(|x| values_equal(x, &key)) {
-                        return arr.remove(pos);
+                        return Ok(arr.remove(pos));
                     }
                     Value::Null
                 }
                 _ => Value::Null,
-            }
+            })
         }
         "put" => {
             let k = args.first().map(val_to_str).unwrap_or_default();
@@ -1618,21 +1859,31 @@ fn apply_mut_method(slot: &mut Value, method: &str, args: &[Value]) -> Value {
             if !slot.is_object() {
                 *slot = Value::Object(Map::new());
             }
-            slot.as_object_mut()
-                .unwrap()
-                .insert(k, v)
-                .unwrap_or(Value::Null)
+            let map = slot.as_object_mut().unwrap();
+            if !map.contains_key(&k) && map.len() >= MAX_COLLECTION_LEN {
+                return Err(RsError::IllegalArgument(
+                    "script map exceeds maximum key limit".into(),
+                ));
+            }
+            Ok(map.insert(k, v).unwrap_or(Value::Null))
         }
-        _ => Value::Null,
+        _ => Ok(Value::Null),
     }
 }
 
-fn compute_assign(cur: &Value, op: AssignOp, rhs: Value) -> Value {
-    match op {
+fn compute_assign(cur: &Value, op: AssignOp, rhs: Value) -> Result<Value> {
+    Ok(match op {
         AssignOp::Set => rhs,
         AssignOp::Add => {
             if cur.is_string() || rhs.is_string() {
-                Value::String(format!("{}{}", val_to_str(cur), val_to_str(&rhs)))
+                let ls = val_to_str(cur);
+                let rs = val_to_str(&rhs);
+                if ls.len().saturating_add(rs.len()) > MAX_STRING_BYTES {
+                    return Err(RsError::IllegalArgument(
+                        "script string exceeds maximum allowed length".into(),
+                    ));
+                }
+                Value::String(format!("{ls}{rs}"))
             } else {
                 num_to_json(val_as_f64(cur).unwrap_or(0.0) + val_as_f64(&rhs).unwrap_or(0.0))
             }
@@ -1641,7 +1892,7 @@ fn compute_assign(cur: &Value, op: AssignOp, rhs: Value) -> Value {
         AssignOp::Mul => num_to_json(val_as_f64(cur).unwrap_or(0.0) * val_as_f64(&rhs).unwrap_or(0.0)),
         AssignOp::Div => {
             let rv = val_as_f64(&rhs).unwrap_or(0.0);
-            num_to_json(if rv.abs() < 1e-12 {
+            num_to_json(if rv == 0.0 {
                 0.0
             } else {
                 val_as_f64(cur).unwrap_or(0.0) / rv
@@ -1649,13 +1900,13 @@ fn compute_assign(cur: &Value, op: AssignOp, rhs: Value) -> Value {
         }
         AssignOp::Mod => {
             let rv = val_as_f64(&rhs).unwrap_or(0.0);
-            num_to_json(if rv.abs() < 1e-12 {
+            num_to_json(if rv == 0.0 {
                 0.0
             } else {
                 val_as_f64(cur).unwrap_or(0.0) % rv
             })
         }
-    }
+    })
 }
 
 fn eval_math_method(name: &str, args: &[Value]) -> Result<Value> {
@@ -1755,24 +2006,16 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     false
 }
 
-fn compare_values(a: &Value, b: &Value) -> i32 {
+fn compare_values_opt(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    if a.is_null() || b.is_null() {
+        return None;
+    }
     if let (Some(na), Some(nb)) = (val_as_f64(a), val_as_f64(b)) {
         if a.is_number() || b.is_number() {
-            return na
-                .partial_cmp(&nb)
-                .map(|o| match o {
-                    std::cmp::Ordering::Less => -1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
-                })
-                .unwrap_or(0);
+            return na.partial_cmp(&nb);
         }
     }
-    match val_to_str(a).cmp(&val_to_str(b)) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    Some(val_to_str(a).cmp(&val_to_str(b)))
 }
 
 pub fn get_dotted<'a>(val: &'a Value, path: &str) -> Option<&'a Value> {
@@ -1855,5 +2098,62 @@ mod tests {
         .unwrap();
         let out2 = execute_doc_script_with_op(&mut doc, &del_script).unwrap();
         assert_eq!(out2.op, ScriptOp::Delete);
+    }
+
+    #[test]
+    fn test_painless_utf8_depth_memory_and_semantics() {
+        // 1. UTF-8 multibyte chars in strings, escapes, and identifiers must not panic
+        let mut doc = json!({"metric": {"value": 42}, "items": ["a", "b", "c"], "count": null});
+        let s_utf8 = ScriptSpec::from_es_json(&json!({
+            "source": "def 名称 = '中文'; ctx._source.label = 名称 + '测试' + '\\中';"
+        }))
+        .unwrap();
+        execute_doc_script(&mut doc, &s_utf8).unwrap();
+        assert_eq!(doc["label"], "中文测试中");
+
+        // 2. Deep nesting must return Err instead of stack-overflowing
+        let deep = format!("{}{}{}", "(".repeat(200), "1", ")".repeat(200));
+        assert!(eval_value_expr(&deep, &doc, &Map::new()).is_err());
+
+        // 3. String doubling loop must hit memory cap rather than OOMing
+        let bomb = ScriptSpec::from_es_json(&json!({
+            "source": "def s = 'aaaaaaaa'; for (def i = 0; i < 26; i++) { s = s + s; } return s;"
+        }))
+        .unwrap();
+        assert!(eval_script_value(&bomb, &doc).is_err());
+
+        // 4. Real `.value` object property must not be hijacked
+        let v = eval_value_expr("ctx._source.metric.value", &doc, &Map::new()).unwrap();
+        assert_eq!(v, json!(42), "ctx._source.metric.value returned whole object instead of 42");
+
+        // 5. `null < 100` must be false (not lexicographical "" < "100")
+        assert!(
+            !eval_bool_expr("ctx._source.count < 100", &doc, &Map::new()).unwrap(),
+            "null < 100 evaluated to true"
+        );
+
+        // 6. Type keyword used as property name must keep original field name
+        let s_kw = ScriptSpec::from_es_json(&json!({
+            "source": "ctx._source.boolean = true; ctx._source.int = 7;"
+        }))
+        .unwrap();
+        execute_doc_script(&mut doc, &s_kw).unwrap();
+        assert_eq!(doc["boolean"], json!(true));
+        assert_eq!(doc["int"], json!(7));
+
+        // 7. Array index assignment must mutate in place without turning array into object
+        let s_arr = ScriptSpec::from_es_json(&json!({
+            "source": "ctx._source.items[1] = 'Z';"
+        }))
+        .unwrap();
+        execute_doc_script(&mut doc, &s_arr).unwrap();
+        assert_eq!(doc["items"], json!(["a", "Z", "c"]));
+
+        // 8. Runtime field `emit(val)` must be supported
+        let s_emit = ScriptSpec::from_es_json(&json!({
+            "source": "emit(doc['metric.value'].value * 2);"
+        }))
+        .unwrap();
+        assert_eq!(eval_script_value(&s_emit, &doc).unwrap(), json!(84));
     }
 }

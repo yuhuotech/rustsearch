@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+const MAX_PIPELINE_DEPTH: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineOutcome {
     Keep,
@@ -34,15 +36,34 @@ impl IngestPipeline {
     where
         F: Fn(&str) -> Option<IngestPipeline>,
     {
+        self.apply_with_resolver_depth(doc, resolve, 0)
+    }
+
+    fn apply_with_resolver_depth<F>(
+        &self,
+        doc: &mut Value,
+        resolve: &F,
+        depth: usize,
+    ) -> Result<PipelineOutcome>
+    where
+        F: Fn(&str) -> Option<IngestPipeline>,
+    {
+        if depth > MAX_PIPELINE_DEPTH {
+            return Err(RsError::IllegalArgument(format!(
+                "ingest pipeline exceeded maximum nesting depth ({MAX_PIPELINE_DEPTH})"
+            )));
+        }
         for proc_val in &self.processors {
-            match run_processor_entry(proc_val, doc, resolve) {
+            match run_processor_entry(proc_val, doc, resolve, depth) {
                 Ok(PipelineOutcome::Keep) => {}
                 Ok(PipelineOutcome::Dropped) => return Ok(PipelineOutcome::Dropped),
                 Err(err) => {
                     if !self.on_failure.is_empty() {
                         set_failure_metadata(doc, &err);
                         for fp in &self.on_failure {
-                            if run_processor_entry(fp, doc, resolve)? == PipelineOutcome::Dropped {
+                            if run_processor_entry(fp, doc, resolve, depth + 1)?
+                                == PipelineOutcome::Dropped
+                            {
                                 return Ok(PipelineOutcome::Dropped);
                             }
                         }
@@ -65,10 +86,16 @@ fn run_processor_entry<F>(
     proc_val: &Value,
     doc: &mut Value,
     resolve: &F,
+    depth: usize,
 ) -> Result<PipelineOutcome>
 where
     F: Fn(&str) -> Option<IngestPipeline>,
 {
+    if depth > MAX_PIPELINE_DEPTH {
+        return Err(RsError::IllegalArgument(format!(
+            "ingest pipeline exceeded maximum nesting depth ({MAX_PIPELINE_DEPTH})"
+        )));
+    }
     let Some(obj) = proc_val.as_object() else {
         return Ok(PipelineOutcome::Keep);
     };
@@ -93,13 +120,15 @@ where
         .unwrap_or(false);
     let proc_on_failure = map.get("on_failure").and_then(|v| v.as_array());
 
-    match apply_processor(kind, map, doc, resolve) {
+    match apply_processor(kind, map, doc, resolve, depth) {
         Ok(outcome) => Ok(outcome),
         Err(err) => {
             if let Some(handlers) = proc_on_failure {
                 set_failure_metadata(doc, &err);
                 for h in handlers {
-                    if run_processor_entry(h, doc, resolve)? == PipelineOutcome::Dropped {
+                    if run_processor_entry(h, doc, resolve, depth + 1)?
+                        == PipelineOutcome::Dropped
+                    {
                         return Ok(PipelineOutcome::Dropped);
                     }
                 }
@@ -118,6 +147,7 @@ fn apply_processor<F>(
     map: &Map<String, Value>,
     doc: &mut Value,
     resolve: &F,
+    depth: usize,
 ) -> Result<PipelineOutcome>
 where
     F: Fn(&str) -> Option<IngestPipeline>,
@@ -213,9 +243,10 @@ where
                 .and_then(|v| v.as_str())
                 .map(|x| x.to_string())
             {
-                let re = Regex::new(&sep)
-                    .unwrap_or_else(|_| Regex::new(&regex::escape(&sep)).unwrap());
-                let parts: Vec<Value> = re.split(&s).map(|p| Value::String(p.to_string())).collect();
+                let parts: Vec<Value> = match Regex::new(&sep) {
+                    Ok(re) => re.split(&s).map(|p| Value::String(p.to_string())).collect(),
+                    Err(_) => s.split(&sep).map(|p| Value::String(p.to_string())).collect(),
+                };
                 *get_or_create_dotted_mut(doc, &target) = Value::Array(parts);
             } else if !ignore_missing {
                 return Err(RsError::IllegalArgument(format!("split: missing [{field}]")));
@@ -345,8 +376,12 @@ where
                             for name in re.capture_names().flatten() {
                                 if let Some(m) = caps.name(name) {
                                     let val_str = m.as_str();
-                                    let val = if let Ok(i) = val_str.parse::<i64>() {
-                                        Value::from(i)
+                                    let val = if is_canonical_integer(val_str) {
+                                        if let Ok(i) = val_str.parse::<i64>() {
+                                            Value::from(i)
+                                        } else {
+                                            Value::String(val_str.to_string())
+                                        }
                                     } else {
                                         Value::String(val_str.to_string())
                                     };
@@ -491,7 +526,7 @@ where
             let raw_name = req_str(map, "name", kind)?;
             let rendered = render_mustache_str(&raw_name, doc);
             if let Some(sub) = resolve(&rendered) {
-                return sub.apply_with_resolver(doc, resolve);
+                return sub.apply_with_resolver_depth(doc, resolve, depth + 1);
             }
             return Err(RsError::IllegalArgument(format!(
                 "nested pipeline [{rendered}] not found"
@@ -506,7 +541,7 @@ where
                 let mut out_arr = Vec::with_capacity(arr.len());
                 for item in arr {
                     let mut temp = json!({"_ingest": {"_value": item}});
-                    let _ = run_processor_entry(inner_proc, &mut temp, resolve)?;
+                    let _ = run_processor_entry(inner_proc, &mut temp, resolve, depth + 1)?;
                     out_arr.push(
                         get_dotted(&temp, "_ingest._value")
                             .cloned()
@@ -808,6 +843,15 @@ fn req_str(map: &Map<String, Value>, key: &str, ctx: &str) -> Result<String> {
         .ok_or_else(|| RsError::ParsingException(format!("processor [{ctx}] missing '{key}'")))
 }
 
+/// Returns true only for canonical base-10 integers without leading zeros (so "00123" stays a String).
+fn is_canonical_integer(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    digits.len() == 1 || !digits.starts_with('0')
+}
+
 fn expand_grok_pattern(pat: &str) -> String {
     let token_re = Regex::new(r"%\{([A-Z0-9_]+)(?::([a-zA-Z0-9_]+))?\}").unwrap();
     token_re
@@ -892,5 +936,38 @@ mod tests {
 
         let mut drop_doc = json!({"msg": "auth | code=404&user=bob"});
         assert_eq!(pipe.apply(&mut drop_doc).unwrap(), PipelineOutcome::Dropped);
+    }
+
+    #[test]
+    fn test_pipeline_recursion_limit_and_grok_leading_zeros() {
+        // 1. Self-recursive pipeline must fail cleanly instead of stack-overflowing
+        let loop_pipe: IngestPipeline = serde_json::from_value(json!({
+            "processors": [{ "pipeline": { "name": "self_loop" } }]
+        }))
+        .unwrap();
+        let mut doc = json!({"a": 1});
+        let res = loop_pipe.apply_with_resolver(&mut doc, &|name| {
+            if name == "self_loop" {
+                Some(loop_pipe.clone())
+            } else {
+                None
+            }
+        });
+        assert!(res.is_err(), "recursive pipeline should return error");
+
+        // 2. Grok must NOT destroy leading zeros (e.g. zip codes / IDs like "00123")
+        let grok_pipe: IngestPipeline = serde_json::from_value(json!({
+            "processors": [{
+                "grok": {
+                    "field": "raw",
+                    "patterns": ["%{WORD:zip} %{NUMBER:status}"]
+                }
+            }]
+        }))
+        .unwrap();
+        let mut d2 = json!({"raw": "00123 200"});
+        grok_pipe.apply(&mut d2).unwrap();
+        assert_eq!(d2["zip"], json!("00123"), "grok destroyed leading zeros");
+        assert_eq!(d2["status"], json!(200));
     }
 }
