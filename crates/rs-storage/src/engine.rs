@@ -329,6 +329,11 @@ impl StorageEngine {
         })
     }
 
+    /// Atomically persists the engine catalog (indices, mappings, settings, aliases, templates, pipelines) to disk.
+    pub fn flush_catalog(&self) -> Result<()> {
+        self.persist_catalog()
+    }
+
     fn persist_catalog(&self) -> Result<()> {
         let _guard = self.persist_lock.lock();
         let mut indices = BTreeMap::new();

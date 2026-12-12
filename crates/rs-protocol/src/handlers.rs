@@ -531,27 +531,24 @@ pub async fn update_doc(
     let val: Value = serde_json::from_slice(&body)
         .map_err(|e| RsError::ParsingException(format!("invalid update JSON: {e}")))?;
     let refresh = parse_refresh_param(params.refresh.as_deref());
-    let engine = state.engine.clone();
-    let routing = params.routing.clone();
 
     let (resolved_index, _sid, outcome) = if let Some(script_val) = val.get("script") {
         let raw_script = ScriptSpec::from_es_json(script_val)?;
         let script = state.engine.resolve_script(raw_script)?;
         let upsert = val.get("upsert").cloned();
-        tokio::task::spawn_blocking(move || {
-            engine.script_update_doc(
+        state
+            .coord
+            .distributed_script_update_doc(
                 &index,
                 id,
                 script,
                 upsert,
-                routing.as_deref(),
+                params.routing.as_deref(),
                 params.if_seq_no,
                 params.if_primary_term,
                 refresh,
             )
-        })
-        .await
-        .map_err(|e| RsError::Internal(format!("script update task error: {e}")))??
+            .await?
     } else {
         let doc_patch = val
             .get("doc")
@@ -561,20 +558,19 @@ pub async fn update_doc(
             .get("doc_as_upsert")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        tokio::task::spawn_blocking(move || {
-            engine.update_doc(
+        state
+            .coord
+            .distributed_update_doc(
                 &index,
                 id,
                 doc_patch,
                 doc_as_upsert,
-                routing.as_deref(),
+                params.routing.as_deref(),
                 params.if_seq_no,
                 params.if_primary_term,
                 refresh,
             )
-        })
-        .await
-        .map_err(|e| RsError::Internal(format!("update task error: {e}")))??
+            .await?
     };
 
     state.telemetry.record_indexed(1, false);
@@ -713,14 +709,17 @@ pub async fn delete_doc(
     Query(params): Query<DocWriteParams>,
 ) -> Result<Response, ApiError> {
     let refresh = parse_refresh_param(params.refresh.as_deref());
-    let (resolved_index, _sid, outcome) = state.engine.delete_doc(
-        &index,
-        id,
-        params.routing.as_deref(),
-        params.if_seq_no,
-        params.if_primary_term,
-        refresh,
-    )?;
+    let (resolved_index, _sid, outcome) = state
+        .coord
+        .distributed_delete_doc(
+            &index,
+            id,
+            params.routing.as_deref(),
+            params.if_seq_no,
+            params.if_primary_term,
+            refresh,
+        )
+        .await?;
     let status = if outcome.result == "deleted" {
         StatusCode::OK
     } else {
@@ -1207,14 +1206,23 @@ pub async fn delete_by_query(
         let tid_bg = tid.clone();
         let pat_bg = pattern.clone();
         tokio::spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                let matched = collect_authorized_matching_ids(
-                    &st,
-                    principal_owned.as_ref(),
-                    &pat_bg,
-                    &req.query,
-                    req.now_ms,
-                )?;
+            let st_match = st.clone();
+            let pat_match = pat_bg.clone();
+            let res: Result<Value, RsError> = async {
+                let matched = tokio::task::spawn_blocking(move || {
+                    collect_authorized_matching_ids(
+                        &st_match,
+                        principal_owned.as_ref(),
+                        &pat_match,
+                        &req.query,
+                        req.now_ms,
+                    )
+                })
+                .await
+                .map_err(|e| RsError::Internal(e.to_string()))??;
+                if st.coord.tasks.is_cancelled(&tid_bg) {
+                    return Err(RsError::Internal("task cancelled".into()));
+                }
                 let total = matched.len();
                 let actions: Vec<BulkAction> = matched
                     .into_iter()
@@ -1229,12 +1237,12 @@ pub async fn delete_by_query(
                         },
                     })
                     .collect();
-                let results = st.engine.bulk(actions, refresh)?;
+                let results = st.coord.distributed_bulk(actions, refresh).await?;
                 let deleted = results
                     .iter()
                     .filter(|r| matches!(&r.outcome, Ok(o) if o.result == "deleted"))
                     .count();
-                Ok::<Value, RsError>(json!({
+                Ok(json!({
                     "took": start.elapsed().as_millis() as u64,
                     "timed_out": false,
                     "total": total,
@@ -1244,12 +1252,11 @@ pub async fn delete_by_query(
                     "noops": 0,
                     "failures": []
                 }))
-            })
+            }
             .await;
             match res {
-                Ok(Ok(v)) => state.coord.tasks.complete_task(&tid_bg, v),
-                Ok(Err(e)) => state.coord.tasks.fail_task(&tid_bg, e.to_string()),
-                Err(e) => state.coord.tasks.fail_task(&tid_bg, e.to_string()),
+                Ok(v) => st.coord.tasks.complete_task(&tid_bg, v),
+                Err(e) => st.coord.tasks.fail_task(&tid_bg, e.to_string()),
             }
         });
         return Ok(es_ok(json!({ "task": tid })));
@@ -1275,7 +1282,7 @@ pub async fn delete_by_query(
             },
         })
         .collect();
-    let results = state.engine.bulk(actions, refresh)?;
+    let results = state.coord.distributed_bulk(actions, refresh).await?;
     let deleted = results
         .iter()
         .filter(|r| matches!(&r.outcome, Ok(o) if o.result == "deleted"))

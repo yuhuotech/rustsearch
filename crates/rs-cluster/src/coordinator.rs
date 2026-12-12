@@ -49,6 +49,7 @@ pub struct ClusterCoordinator {
     pub breaker: Arc<CircuitBreaker>,
     pub sessions: Arc<SearchSessionManager>,
     pub unreachable_nodes: RwLock<BTreeSet<NodeId>>,
+    peer_fail_counts: RwLock<BTreeMap<NodeId, u32>>,
 }
 
 impl ClusterCoordinator {
@@ -121,6 +122,7 @@ impl ClusterCoordinator {
             breaker,
             sessions,
             unreachable_nodes: RwLock::new(BTreeSet::new()),
+            peer_fail_counts: RwLock::new(BTreeMap::new()),
         });
 
         // 1. Bind internal node-to-node transport listener on `transport_port` (default 9300),
@@ -157,9 +159,9 @@ impl ClusterCoordinator {
             });
         }
 
-        // 2. Bootstrap single-node Raft or join seed cluster.
+        // 2. Bootstrap single-node Raft or join seed cluster (skip seed join if already initialized on restart).
+        let is_initialized = coord.raft.is_initialized().await.unwrap_or(false);
         if cfg.seed_nodes.is_empty() {
-            let is_initialized = coord.raft.is_initialized().await.unwrap_or(false);
             if !is_initialized {
                 let mut members = BTreeMap::new();
                 members.insert(cfg.node_id, self_desc.clone());
@@ -169,7 +171,7 @@ impl ClusterCoordinator {
                     .propose_command(ClusterCommand::RegisterNode(self_desc))
                     .await;
             }
-        } else {
+        } else if !is_initialized {
             coord.join_seed_cluster(&cfg.seed_nodes).await?;
         }
 
@@ -518,9 +520,209 @@ impl ClusterCoordinator {
         ))
     }
 
-    /// Cluster-aware Bulk execution: single-node takes local Rayon fast path; multi-node partitions by Primary node!
-    pub async fn distributed_bulk(
+    pub async fn distributed_delete_doc(
         &self,
+        index: &str,
+        id: String,
+        routing: Option<&str>,
+        if_seq_no: Option<SeqNo>,
+        if_primary_term: Option<PrimaryTerm>,
+        refresh: bool,
+    ) -> Result<(String, ShardId, WriteOutcome)> {
+        if self.is_single_node() {
+            let eng = self.engine.clone();
+            let idx = index.to_string();
+            let rt = routing.map(|s| s.to_string());
+            return tokio::task::spawn_blocking(move || {
+                eng.delete_doc(&idx, id, rt.as_deref(), if_seq_no, if_primary_term, refresh)
+            })
+            .await
+            .map_err(|e| RsError::Internal(format!("delete join: {e}")))?;
+        }
+        let handle = self.engine.get_index(index)?;
+        handle.ensure_open()?;
+        let sid = shard_for_routing(routing.unwrap_or(&id), handle.shards.len() as u32);
+        let req = ShardWriteRpcReq {
+            index: handle.name.clone(),
+            shard_id: sid,
+            is_replica_sync: false,
+            refresh,
+            ops: vec![RpcWriteOp::Delete {
+                id,
+                if_seq_no,
+                if_primary_term,
+            }],
+        };
+        self.exec_single_shard_write(&handle.name, sid, req).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn distributed_update_doc(
+        &self,
+        index: &str,
+        id: String,
+        doc_patch: Value,
+        doc_as_upsert: bool,
+        routing: Option<&str>,
+        if_seq_no: Option<SeqNo>,
+        if_primary_term: Option<PrimaryTerm>,
+        refresh: bool,
+    ) -> Result<(String, ShardId, WriteOutcome)> {
+        if doc_as_upsert && !self.engine.index_exists(index) {
+            if self.is_single_node() {
+                let _ = self.engine.get_or_create_index(index)?;
+            } else {
+                self.create_index(index, None, None, None).await?;
+            }
+        }
+        if self.is_single_node() {
+            let eng = self.engine.clone();
+            let idx = index.to_string();
+            let rt = routing.map(|s| s.to_string());
+            return tokio::task::spawn_blocking(move || {
+                eng.update_doc(
+                    &idx,
+                    id,
+                    doc_patch,
+                    doc_as_upsert,
+                    rt.as_deref(),
+                    if_seq_no,
+                    if_primary_term,
+                    refresh,
+                )
+            })
+            .await
+            .map_err(|e| RsError::Internal(format!("update join: {e}")))?;
+        }
+        let handle = self.engine.get_index(index)?;
+        handle.ensure_open()?;
+        let sid = shard_for_routing(routing.unwrap_or(&id), handle.shards.len() as u32);
+        let req = ShardWriteRpcReq {
+            index: handle.name.clone(),
+            shard_id: sid,
+            is_replica_sync: false,
+            refresh,
+            ops: vec![RpcWriteOp::Update {
+                id,
+                doc_patch,
+                doc_as_upsert,
+                if_seq_no,
+                if_primary_term,
+            }],
+        };
+        self.exec_single_shard_write(&handle.name, sid, req).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn distributed_script_update_doc(
+        &self,
+        index: &str,
+        id: String,
+        script: rs_schema::ScriptSpec,
+        upsert: Option<Value>,
+        routing: Option<&str>,
+        if_seq_no: Option<SeqNo>,
+        if_primary_term: Option<PrimaryTerm>,
+        refresh: bool,
+    ) -> Result<(String, ShardId, WriteOutcome)> {
+        if upsert.is_some() && !self.engine.index_exists(index) {
+            if self.is_single_node() {
+                let _ = self.engine.get_or_create_index(index)?;
+            } else {
+                self.create_index(index, None, None, None).await?;
+            }
+        }
+        if self.is_single_node() {
+            let eng = self.engine.clone();
+            let idx = index.to_string();
+            let rt = routing.map(|s| s.to_string());
+            return tokio::task::spawn_blocking(move || {
+                eng.script_update_doc(
+                    &idx,
+                    id,
+                    script,
+                    upsert,
+                    rt.as_deref(),
+                    if_seq_no,
+                    if_primary_term,
+                    refresh,
+                )
+            })
+            .await
+            .map_err(|e| RsError::Internal(format!("script update join: {e}")))?;
+        }
+        let handle = self.engine.get_index(index)?;
+        handle.ensure_open()?;
+        let sid = shard_for_routing(routing.unwrap_or(&id), handle.shards.len() as u32);
+        let req = ShardWriteRpcReq {
+            index: handle.name.clone(),
+            shard_id: sid,
+            is_replica_sync: false,
+            refresh,
+            ops: vec![RpcWriteOp::ScriptUpdate {
+                id,
+                script,
+                upsert,
+                if_seq_no,
+                if_primary_term,
+            }],
+        };
+        self.exec_single_shard_write(&handle.name, sid, req).await
+    }
+
+    async fn exec_single_shard_write(
+        &self,
+        index_name: &str,
+        sid: ShardId,
+        req: ShardWriteRpcReq,
+    ) -> Result<(String, ShardId, WriteOutcome)> {
+        let resp = self.route_shard_write(index_name, sid, req).await?;
+        let first = resp
+            .outcomes
+            .into_iter()
+            .next()
+            .ok_or_else(|| RsError::Internal("empty write rpc response".into()))?;
+        if !first.ok {
+            let msg = first.error.unwrap_or_else(|| "remote write failed".into());
+            if msg.contains("version conflict") {
+                return Err(RsError::VersionConflict {
+                    id: first.id,
+                    reason: msg,
+                });
+            }
+            if msg.contains("not found in index")
+                || msg.contains("document missing")
+                || msg.contains("document_missing")
+            {
+                return Err(RsError::DocumentMissing {
+                    index: index_name.to_string(),
+                    id: first.id,
+                });
+            }
+            return Err(RsError::Internal(msg));
+        }
+        Ok((
+            index_name.to_string(),
+            sid,
+            WriteOutcome {
+                id: first.id,
+                version: first.version,
+                seq_no: first.seq_no,
+                primary_term: first.primary_term,
+                result: match first.result.as_str() {
+                    "created" => "created",
+                    "deleted" => "deleted",
+                    "not_found" => "not_found",
+                    "noop" => "noop",
+                    _ => "updated",
+                },
+            },
+        ))
+    }
+
+    /// Cluster-aware Bulk execution: single-node takes local Rayon fast path; multi-node fans out concurrently by Primary!
+    pub async fn distributed_bulk(
+        self: &Arc<Self>,
         actions: Vec<BulkAction>,
         refresh: bool,
     ) -> Result<Vec<BulkItemResult>> {
@@ -532,12 +734,20 @@ impl ClusterCoordinator {
         }
 
         let total = actions.len();
-        // Ensure all referenced indices exist cluster-wide first.
-        let mut distinct_indices = BTreeSet::new();
+        // Only auto-create indices for Put or upsert Update/ScriptUpdate actions.
+        let mut distinct_autocreate = BTreeSet::new();
         for a in &actions {
-            distinct_indices.insert(a.index.clone());
+            let allows_autocreate = match &a.request {
+                ShardWriteRequest::Put { .. } => true,
+                ShardWriteRequest::Update { doc_as_upsert, .. } => *doc_as_upsert,
+                ShardWriteRequest::ScriptUpdate { upsert, .. } => upsert.is_some(),
+                ShardWriteRequest::Delete { .. } => false,
+            };
+            if allows_autocreate {
+                distinct_autocreate.insert(a.index.clone());
+            }
         }
-        for idx in distinct_indices {
+        for idx in distinct_autocreate {
             if !self.engine.index_exists(&idx) {
                 let _ = self.create_index(&idx, None, None, None).await;
             }
@@ -545,8 +755,25 @@ impl ClusterCoordinator {
 
         // Group actions by `(resolved_index, shard_id)` preserving original positions.
         let mut grouped: BTreeMap<(String, ShardId), Vec<(usize, RpcWriteOp)>> = BTreeMap::new();
+        let mut early_errors: Vec<(usize, BulkItemResult)> = Vec::new();
         for (pos, act) in actions.into_iter().enumerate() {
-            let h = self.engine.get_index(&act.index)?;
+            let h = match self.engine.get_index(&act.index).and_then(|h| {
+                h.ensure_open()?;
+                Ok(h)
+            }) {
+                Ok(h) => h,
+                Err(e) => {
+                    early_errors.push((
+                        pos,
+                        BulkItemResult {
+                            index: act.index,
+                            shard_id: 0,
+                            outcome: Err(e),
+                        },
+                    ));
+                    continue;
+                }
+            };
             let sid = shard_for_routing(act.routing.as_deref().unwrap_or(&act.id), h.shards.len() as u32);
             let rpc_op = match act.request {
                 ShardWriteRequest::Put {
@@ -604,7 +831,8 @@ impl ClusterCoordinator {
                 .push((pos, rpc_op));
         }
 
-        let mut futs = Vec::new();
+        // Fan out all shard RPCs concurrently instead of awaiting serially.
+        let mut join_set = tokio::task::JoinSet::new();
         for ((idx, sid), items) in grouped {
             let (positions, ops): (Vec<usize>, Vec<RpcWriteOp>) = items.into_iter().unzip();
             let req = ShardWriteRpcReq {
@@ -614,20 +842,26 @@ impl ClusterCoordinator {
                 refresh,
                 ops,
             };
-            futs.push(async move {
-                let res = self.route_shard_write(&idx, sid, req).await;
+            let coord = self.clone();
+            join_set.spawn(async move {
+                let res = coord.route_shard_write(&idx, sid, req).await;
                 (idx, sid, positions, res)
             });
         }
 
         let mut flat: Vec<Option<BulkItemResult>> = (0..total).map(|_| None).collect();
-        for fut in futs {
-            let (idx, sid, positions, res) = fut.await;
+        for (pos, err_item) in early_errors {
+            flat[pos] = Some(err_item);
+        }
+        while let Some(joined) = join_set.join_next().await {
+            let (idx, sid, positions, res) =
+                joined.map_err(|e| RsError::Internal(format!("distributed bulk join: {e}")))?;
             match res {
                 Ok(resp) => {
-                    for (pos, out) in positions.into_iter().zip(resp.outcomes.into_iter()) {
-                        let outcome = if out.ok {
-                            Ok(WriteOutcome {
+                    let mut out_iter = resp.outcomes.into_iter();
+                    for pos in positions {
+                        let outcome = match out_iter.next() {
+                            Some(out) if out.ok => Ok(WriteOutcome {
                                 id: out.id,
                                 version: out.version,
                                 seq_no: out.seq_no,
@@ -636,13 +870,16 @@ impl ClusterCoordinator {
                                     "created" => "created",
                                     "deleted" => "deleted",
                                     "not_found" => "not_found",
+                                    "noop" => "noop",
                                     _ => "updated",
                                 },
-                            })
-                        } else {
-                            Err(RsError::Internal(
+                            }),
+                            Some(out) => Err(RsError::Internal(
                                 out.error.unwrap_or_else(|| "write failed".into()),
-                            ))
+                            )),
+                            None => Err(RsError::Internal(
+                                "remote shard write returned fewer outcomes than requested".into(),
+                            )),
                         };
                         flat[pos] = Some(BulkItemResult {
                             index: idx.clone(),
@@ -664,7 +901,16 @@ impl ClusterCoordinator {
             }
         }
 
-        Ok(flat.into_iter().map(|o| o.unwrap()).collect())
+        Ok(flat
+            .into_iter()
+            .map(|o| {
+                o.unwrap_or_else(|| BulkItemResult {
+                    index: String::new(),
+                    shard_id: 0,
+                    outcome: Err(RsError::Internal("missing bulk item result".into())),
+                })
+            })
+            .collect())
     }
 
     async fn route_shard_write(
@@ -695,7 +941,28 @@ impl ClusterCoordinator {
         &self,
         req: ShardWriteRpcReq,
     ) -> Result<ShardWriteRpcResp> {
+        // Prevent split-brain writes on stale non-primary nodes when handling primary RPCs.
+        if !req.is_replica_sync && !self.is_single_node() {
+            let sm = self.store.state_snapshot();
+            if let Some(assign) = sm
+                .shard_routing
+                .get(&req.index)
+                .and_then(|m| m.get(&req.shard_id))
+            {
+                if assign.primary_node != self.node_id {
+                    return Err(RsError::VersionConflict {
+                        id: String::new(),
+                        reason: format!(
+                            "node {} is not primary for [{}][{}] (current primary: {})",
+                            self.node_id, req.index, req.shard_id, assign.primary_node
+                        ),
+                    });
+                }
+            }
+        }
+
         let handle = self.engine.get_index(&req.index)?;
+        handle.ensure_open()?;
         let shard = handle
             .shards
             .get(req.shard_id as usize)
@@ -763,7 +1030,7 @@ impl ClusterCoordinator {
             .collect();
 
         let refresh = req.refresh;
-        let (outcomes, _changed) = tokio::task::spawn_blocking(move || {
+        let (outcomes, mapping_changed) = tokio::task::spawn_blocking(move || {
             let res = shard.apply_batch(shard_reqs)?;
             if refresh {
                 shard.refresh()?;
@@ -773,7 +1040,11 @@ impl ClusterCoordinator {
         .await
         .map_err(|e| RsError::Internal(format!("shard write join: {e}")))??;
 
-        // Primary-Replica replication: synchronously forward batch to all assigned replica nodes!
+        if mapping_changed {
+            let _ = self.engine.flush_catalog();
+        }
+
+        // Primary-Replica replication: forward ONLY operations that succeeded on Primary!
         if !req.is_replica_sync {
             let sm = self.store.state_snapshot();
             if let Some(assign) = sm
@@ -781,28 +1052,41 @@ impl ClusterCoordinator {
                 .get(&req.index)
                 .and_then(|m| m.get(&req.shard_id))
             {
-                let mut replica_req = req.clone();
-                replica_req.is_replica_sync = true;
-                for &rep_nid in &assign.replica_nodes {
-                    if rep_nid == self.node_id {
-                        continue;
-                    }
-                    if let Some(node_desc) = sm.nodes.get(&rep_nid) {
-                        if let Err(e) = self
-                            .send_bincode_rpc::<_, ShardWriteRpcResp>(
-                                &node_desc.transport_addr,
-                                "/rpc/shard_write",
-                                &replica_req,
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                replica_node = rep_nid,
-                                index = %req.index,
-                                shard = req.shard_id,
-                                error = %e,
-                                "replica sync warning"
-                            );
+                let succeeded_ops: Vec<RpcWriteOp> = req
+                    .ops
+                    .iter()
+                    .zip(outcomes.iter())
+                    .filter_map(|(op, out)| if out.is_ok() { Some(op.clone()) } else { None })
+                    .collect();
+                if !succeeded_ops.is_empty() {
+                    let replica_req = ShardWriteRpcReq {
+                        index: req.index.clone(),
+                        shard_id: req.shard_id,
+                        is_replica_sync: true,
+                        refresh: req.refresh,
+                        ops: succeeded_ops,
+                    };
+                    for &rep_nid in &assign.replica_nodes {
+                        if rep_nid == self.node_id {
+                            continue;
+                        }
+                        if let Some(node_desc) = sm.nodes.get(&rep_nid) {
+                            if let Err(e) = self
+                                .send_bincode_rpc::<_, ShardWriteRpcResp>(
+                                    &node_desc.transport_addr,
+                                    "/rpc/shard_write",
+                                    &replica_req,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    replica_node = rep_nid,
+                                    index = %req.index,
+                                    shard = req.shard_id,
+                                    error = %e,
+                                    "replica sync warning"
+                                );
+                            }
                         }
                     }
                 }
@@ -1020,7 +1304,7 @@ impl ClusterCoordinator {
             for sid in 0..idx.shards.len() as u32 {
                 let target = rmap
                     .and_then(|m| m.get(&sid))
-                    .map(|a| a.primary_node)
+                    .map(|a| self.pick_live_shard_owner(a))
                     .unwrap_or(self.node_id);
                 per_node
                     .entry(target)
@@ -1254,13 +1538,20 @@ impl ClusterCoordinator {
                 .await
                 .map(|r| r.status().is_success())
                 .unwrap_or(false);
+            const FAIL_THRESHOLD: u32 = 3;
+            let mut fail_counts = self.peer_fail_counts.write();
             let mut dead_set = self.unreachable_nodes.write();
             if alive {
+                fail_counts.remove(nid);
                 if dead_set.remove(nid) {
                     recovered_nodes.push(*nid);
                 }
-            } else if dead_set.insert(*nid) {
-                newly_dead.push(*nid);
+            } else {
+                let cnt = fail_counts.entry(*nid).or_insert(0);
+                *cnt = cnt.saturating_add(1);
+                if *cnt >= FAIL_THRESHOLD && dead_set.insert(*nid) {
+                    newly_dead.push(*nid);
+                }
             }
         }
 
@@ -1269,22 +1560,24 @@ impl ClusterCoordinator {
         if self.current_leader_id() == Some(self.node_id) {
             let dead_snapshot = self.unreachable_nodes.read().clone();
             if !dead_snapshot.is_empty() {
-                let live_nodes: Vec<NodeId> = sm
-                    .nodes
-                    .keys()
-                    .copied()
-                    .filter(|nid| !dead_snapshot.contains(nid))
-                    .collect();
                 for (index, shards) in &sm.shard_routing {
                     for (&sid, assign) in shards {
                         if dead_snapshot.contains(&assign.primary_node) {
-                            // Prefer promoting a live replica; otherwise promote any live node.
+                            // ONLY promote an assigned healthy replica; NEVER promote an empty
+                            // non-replica node (which would wipe 0-replica indices!).
                             let promoted = assign
                                 .replica_nodes
                                 .iter()
                                 .copied()
-                                .find(|r| !dead_snapshot.contains(r))
-                                .or_else(|| live_nodes.first().copied());
+                                .find(|r| !dead_snapshot.contains(r));
+                            if promoted.is_none() {
+                                tracing::warn!(
+                                    index = %index,
+                                    shard = sid,
+                                    primary = assign.primary_node,
+                                    "primary unreachable and no live replica available; skipping unsafe empty-node promotion"
+                                );
+                            }
                             if let Some(new_primary) = promoted {
                                 let mut new_replicas: Vec<NodeId> = assign
                                     .replica_nodes
@@ -1297,7 +1590,8 @@ impl ClusterCoordinator {
                                 }
                                 let next_term = sm
                                     .shard_primary_terms
-                                    .get(&(index.clone(), sid))
+                                    .get(index)
+                                    .and_then(|m| m.get(&sid))
                                     .copied()
                                     .unwrap_or(1)
                                     + 1;
@@ -1403,7 +1697,8 @@ impl ClusterCoordinator {
                 }
                 let next_term = sm
                     .shard_primary_terms
-                    .get(&(index.to_string(), shard_id))
+                    .get(index)
+                    .and_then(|m| m.get(&shard_id))
                     .copied()
                     .unwrap_or(1)
                     + 1;
@@ -1444,7 +1739,8 @@ impl ClusterCoordinator {
                 }
                 let term = sm
                     .shard_primary_terms
-                    .get(&(index.to_string(), shard_id))
+                    .get(index)
+                    .and_then(|m| m.get(&shard_id))
                     .copied()
                     .unwrap_or(1);
                 self.propose_command(ClusterCommand::UpdateShardRouting {
@@ -1782,6 +2078,7 @@ fn build_transport_server_tls(
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| RsError::Internal(format!("parse transport private key failed: {e}")))?;
 
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut server_cfg = if let Some(ca_p) = ca_path {
         let mut roots = rustls::RootCertStore::empty();
@@ -2130,5 +2427,63 @@ mod tests {
             c1.store.state_snapshot().shard_routing["dist-orders"][&0].primary_node,
             to_nid
         );
+
+        // 8. Distributed single-doc update & delete via non-primary node + split-brain guard + 0-replica failover safety
+        let (_, _, upd) = c3
+            .distributed_update_doc(
+                "dist-orders",
+                "ord-1".into(),
+                json!({ "amount": 9999 }),
+                false,
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd.result, "updated");
+        let (_, got_upd) = c2.distributed_get_doc("dist-orders", "ord-1", None).await.unwrap();
+        let upd_v: Value = serde_json::from_slice(&got_upd.unwrap().source).unwrap();
+        assert_eq!(upd_v["amount"], 9999);
+
+        let (_, _, del) = c3
+            .distributed_delete_doc("dist-orders", "ord-1".into(), None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(del.result, "deleted");
+        let (_, got_del) = c2.distributed_get_doc("dist-orders", "ord-1", None).await.unwrap();
+        assert!(got_del.is_none());
+
+        // Direct non-primary write RPC must be rejected to prevent split-brain
+        let cur_p0 = c1.store.state_snapshot().shard_routing["dist-orders"][&0].primary_node;
+        let non_primary = if cur_p0 == 1 { &c2 } else { &c1 };
+        let sb_err = non_primary
+            .handle_local_shard_write_rpc(ShardWriteRpcReq {
+                index: "dist-orders".into(),
+                shard_id: 0,
+                is_replica_sync: false,
+                refresh: false,
+                ops: vec![],
+            })
+            .await;
+        assert!(sb_err.is_err(), "non-primary accepted direct non-replica shard write");
+
+        // 0-replica index must NOT promote an empty non-replica node if primary becomes unreachable
+        let mut zero_rep_settings = IndexSettings::default();
+        zero_rep_settings.number_of_shards = 1;
+        zero_rep_settings.number_of_replicas = 0;
+        c1.create_index("zero-rep", Some(zero_rep_settings), None, None)
+            .await
+            .unwrap();
+        let orig_p = c1.store.state_snapshot().shard_routing["zero-rep"][&0].primary_node;
+        c1.unreachable_nodes.write().insert(orig_p);
+        let _ = c1.check_and_failover_once().await;
+        assert_eq!(
+            c1.store.state_snapshot().shard_routing["zero-rep"][&0].primary_node,
+            orig_p,
+            "0-replica index must never promote an empty non-replica node"
+        );
+        c1.unreachable_nodes.write().remove(&orig_p);
     }
 }

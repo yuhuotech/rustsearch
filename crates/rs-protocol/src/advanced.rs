@@ -627,9 +627,22 @@ pub async fn update_by_query(
                 let total = matched.len();
                 let mut updated = 0usize;
                 for (idx, id) in matched {
+                    if st.coord.tasks.is_cancelled(&tid_bg) {
+                        return Err(RsError::Internal("task cancelled".into()));
+                    }
                     if let Some(ref sc) = script {
-                        st.engine
-                            .script_update_doc(&idx, id, sc.clone(), None, None, None, None, false)?;
+                        st.coord
+                            .distributed_script_update_doc(
+                                &idx,
+                                id,
+                                sc.clone(),
+                                None,
+                                None,
+                                None,
+                                None,
+                                false,
+                            )
+                            .await?;
                         updated += 1;
                     }
                 }
@@ -668,8 +681,18 @@ pub async fn update_by_query(
     for (idx, id) in matched {
         if let Some(ref sc) = script {
             state
-                .engine
-                .script_update_doc(&idx, id, sc.clone(), None, None, None, None, false)?;
+                .coord
+                .distributed_script_update_doc(
+                    &idx,
+                    id,
+                    sc.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                )
+                .await?;
             updated += 1;
         }
     }
@@ -762,6 +785,9 @@ pub async fn reindex(
                 .await?;
                 let mut actions = Vec::with_capacity(resp.hits.len());
                 for hit in resp.hits {
+                    if st.coord.tasks.is_cancelled(&tid_bg) {
+                        return Err(RsError::Internal("task cancelled".into()));
+                    }
                     let Some(mut src_val) = hit.source else {
                         continue;
                     };

@@ -2,7 +2,11 @@ use chrono::Utc;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+const MAX_COMPLETED_TASKS: usize = 1000;
+const MAX_ASYNC_SEARCHES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
@@ -93,6 +97,7 @@ pub struct TaskManager {
     node_name: String,
     seq: AtomicU64,
     tasks: DashMap<String, TaskRecord>,
+    cancel_flags: DashMap<String, Arc<AtomicBool>>,
     async_searches: DashMap<String, AsyncSearchRecord>,
 }
 
@@ -102,6 +107,7 @@ impl TaskManager {
             node_name,
             seq: AtomicU64::new(1),
             tasks: DashMap::new(),
+            cancel_flags: DashMap::new(),
             async_searches: DashMap::new(),
         }
     }
@@ -117,6 +123,7 @@ impl TaskManager {
         cancellable: bool,
         owner: Option<String>,
     ) -> String {
+        self.prune_completed_tasks();
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}:{}", self.node_name, n);
         let rec = TaskRecord {
@@ -134,23 +141,45 @@ impl TaskManager {
             owner,
         };
         self.tasks.insert(id.clone(), rec);
+        self.cancel_flags
+            .insert(id.clone(), Arc::new(AtomicBool::new(false)));
         id
+    }
+
+    /// Returns a cooperative cancellation flag that flips to `true` when `cancel_task` is called.
+    pub fn cancellation_token(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        self.cancel_flags.get(id).map(|e| e.value().clone())
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.cancel_flags
+            .get(id)
+            .map(|e| e.value().load(Ordering::Acquire))
+            .unwrap_or(false)
     }
 
     pub fn complete_task(&self, id: &str, response: Value) {
         if let Some(mut entry) = self.tasks.get_mut(id) {
+            if entry.cancelled {
+                return;
+            }
             entry.completed = true;
             entry.completed_at_millis = Some(Utc::now().timestamp_millis());
             entry.response = Some(response);
         }
+        self.prune_completed_tasks();
     }
 
     pub fn fail_task(&self, id: &str, error: String) {
         if let Some(mut entry) = self.tasks.get_mut(id) {
+            if entry.cancelled {
+                return;
+            }
             entry.completed = true;
             entry.completed_at_millis = Some(Utc::now().timestamp_millis());
             entry.error = Some(error);
         }
+        self.prune_completed_tasks();
     }
 
     pub fn cancel_task(&self, id: &str) -> Option<TaskRecord> {
@@ -159,8 +188,34 @@ impl TaskManager {
             entry.cancelled = true;
             entry.completed = true;
             entry.completed_at_millis = Some(Utc::now().timestamp_millis());
+            if let Some(flag) = self.cancel_flags.get(id) {
+                flag.value().store(true, Ordering::Release);
+            }
         }
         Some(entry.clone())
+    }
+
+    fn prune_completed_tasks(&self) {
+        let mut completed: Vec<(i64, String)> = self
+            .tasks
+            .iter()
+            .filter(|e| e.completed)
+            .map(|e| {
+                (
+                    e.completed_at_millis.unwrap_or(e.start_time_in_millis),
+                    e.key().clone(),
+                )
+            })
+            .collect();
+        if completed.len() <= MAX_COMPLETED_TASKS {
+            return;
+        }
+        completed.sort_by_key(|(ts, _)| *ts);
+        let to_remove = completed.len() - MAX_COMPLETED_TASKS;
+        for (_, k) in completed.into_iter().take(to_remove) {
+            self.tasks.remove(&k);
+            self.cancel_flags.remove(&k);
+        }
     }
 
     pub fn get_task(&self, id: &str) -> Option<TaskRecord> {
@@ -184,8 +239,23 @@ impl TaskManager {
         keep_alive_ms: i64,
         owner: Option<String>,
     ) -> String {
-        let id = format!("Fm{}", uuid::Uuid::new_v4().simple());
         let now = Utc::now().timestamp_millis();
+        self.async_searches
+            .retain(|_, v| v.expiration_time_in_millis >= now);
+        while self.async_searches.len() >= MAX_ASYNC_SEARCHES {
+            let oldest = self
+                .async_searches
+                .iter()
+                .min_by_key(|e| e.expiration_time_in_millis)
+                .map(|e| e.key().clone());
+            match oldest {
+                Some(k) => {
+                    self.async_searches.remove(&k);
+                }
+                None => break,
+            }
+        }
+        let id = format!("Fm{}", uuid::Uuid::new_v4().simple());
         self.async_searches.insert(
             id.clone(),
             AsyncSearchRecord {
@@ -230,5 +300,34 @@ impl TaskManager {
 
     pub fn delete_async_search(&self, id: &str) -> bool {
         self.async_searches.remove(id).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_task_manager_bounds_and_cancellation_token() {
+        let tm = TaskManager::new("n1".into());
+
+        // 1. Cancelled task must keep cancelled=true even if complete_task runs later
+        let tid = tm.start_task("reindex", "test", true);
+        tm.cancel_task(&tid).unwrap();
+        tm.complete_task(&tid, json!({"ok": true}));
+        let rec = tm.get_task(&tid).unwrap();
+        assert!(rec.cancelled, "complete_task overwrote cancelled state");
+        assert!(rec.response.is_none(), "cancelled task should not accept completion response");
+
+        // 2. Completed task history must be bounded (<= 1000)
+        for i in 0..1200 {
+            let id = tm.start_task("bulk", &format!("t{i}"), true);
+            tm.complete_task(&id, json!({"i": i}));
+        }
+        assert!(
+            tm.list_tasks(true).len() <= 1000,
+            "completed tasks grew unbounded: {}",
+            tm.list_tasks(true).len()
+        );
     }
 }

@@ -102,9 +102,9 @@ pub struct ClusterStateMachineData {
     pub nodes: BTreeMap<NodeId, NodeDescriptor>,
     /// index_name -> (shard_id -> ShardAssignment)
     pub shard_routing: BTreeMap<String, BTreeMap<ShardId, ShardAssignment>>,
-    /// (index_name, shard_id) -> primary_term
+    /// index_name -> (shard_id -> primary_term)
     #[serde(default)]
-    pub shard_primary_terms: BTreeMap<(String, ShardId), u64>,
+    pub shard_primary_terms: BTreeMap<String, BTreeMap<ShardId, u64>>,
     #[serde(default)]
     pub persistent_settings: BTreeMap<String, Value>,
     #[serde(default)]
@@ -119,12 +119,13 @@ struct PersistedRaftLog {
     logs: BTreeMap<u64, Entry<RsTypeConfig>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSnapshot {
     meta: SnapshotMeta<NodeId, NodeDescriptor>,
     data: Vec<u8>,
 }
 
-/// Persistent OpenRaft log + state machine store wired directly to the node's local `StorageEngine`.
+/// Persistent OpenRaft log + state machine + snapshot store wired directly to the node's local `StorageEngine`.
 pub struct RaftStore {
     raft_dir: PathBuf,
     engine: Arc<StorageEngine>,
@@ -132,6 +133,23 @@ pub struct RaftStore {
     sm: RwLock<ClusterStateMachineData>,
     snapshot: RwLock<Option<StoredSnapshot>>,
     snapshot_idx: RwLock<u64>,
+    persist_lock: parking_lot::Mutex<()>,
+}
+
+fn atomic_write_fsync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 impl RaftStore {
@@ -153,34 +171,81 @@ impl RaftStore {
             ClusterStateMachineData::default()
         };
 
+        let snap_path = raft_dir.join("raft_snapshot.json");
+        let snapshot = if snap_path.exists() {
+            Some(serde_json::from_slice::<StoredSnapshot>(&std::fs::read(
+                &snap_path,
+            )?)?)
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             raft_dir,
             engine,
             log: RwLock::new(log),
             sm: RwLock::new(sm),
-            snapshot: RwLock::new(None),
+            snapshot: RwLock::new(snapshot),
             snapshot_idx: RwLock::new(0),
+            persist_lock: parking_lot::Mutex::new(()),
         }))
     }
 
-    fn persist_log(&self) {
-        if let Ok(bytes) = serde_json::to_vec(&*self.log.read()) {
-            let p = self.raft_dir.join("raft_log.json");
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
-        }
+    fn persist_log(&self) -> std::result::Result<(), StorageError<NodeId>> {
+        let _guard = self.persist_lock.lock();
+        let bytes = serde_json::to_vec(&*self.log.read()).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Logs,
+                openraft::ErrorVerb::Write,
+                std::io::Error::other(e.to_string()),
+            )
+        })?;
+        let p = self.raft_dir.join("raft_log.json");
+        atomic_write_fsync(&p, &bytes).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Logs,
+                openraft::ErrorVerb::Write,
+                e,
+            )
+        })
     }
 
-    fn persist_sm(&self) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(&*self.sm.read()) {
-            let p = self.raft_dir.join("cluster_state.json");
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
-        }
+    fn persist_sm(&self) -> std::result::Result<(), StorageError<NodeId>> {
+        let _guard = self.persist_lock.lock();
+        let bytes = serde_json::to_vec_pretty(&*self.sm.read()).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::StateMachine,
+                openraft::ErrorVerb::Write,
+                std::io::Error::other(e.to_string()),
+            )
+        })?;
+        let p = self.raft_dir.join("cluster_state.json");
+        atomic_write_fsync(&p, &bytes).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::StateMachine,
+                openraft::ErrorVerb::Write,
+                e,
+            )
+        })
+    }
+
+    fn persist_snapshot(&self, snap: &StoredSnapshot) -> std::result::Result<(), StorageError<NodeId>> {
+        let _guard = self.persist_lock.lock();
+        let bytes = serde_json::to_vec(snap).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Snapshot(Some(snap.meta.signature())),
+                openraft::ErrorVerb::Write,
+                std::io::Error::other(e.to_string()),
+            )
+        })?;
+        let p = self.raft_dir.join("raft_snapshot.json");
+        atomic_write_fsync(&p, &bytes).map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Snapshot(Some(snap.meta.signature())),
+                openraft::ErrorVerb::Write,
+                e,
+            )
+        })
     }
 
     pub fn state_snapshot(&self) -> ClusterStateMachineData {
@@ -224,6 +289,7 @@ impl RaftStore {
             }
             ClusterCommand::DeleteIndex { name } => {
                 sm.shard_routing.remove(name);
+                sm.shard_primary_terms.remove(name);
                 let _ = self.engine.delete_index(name);
                 ClusterResponse {
                     ok: true,
@@ -265,7 +331,9 @@ impl RaftStore {
                     .or_default()
                     .insert(*shard_id, assignment.clone());
                 sm.shard_primary_terms
-                    .insert((index.clone(), *shard_id), *primary_term);
+                    .entry(index.clone())
+                    .or_default()
+                    .insert(*shard_id, *primary_term);
                 if let Ok(h) = self.engine.get_index(index) {
                     if let Some(shard) = h.shards.get(*shard_id as usize) {
                         shard.set_primary_term(*primary_term);
@@ -347,10 +415,12 @@ impl RaftSnapshotBuilder<RsTypeConfig> for RaftStoreHandle {
             last_membership,
             snapshot_id,
         };
-        *self.0.snapshot.write() = Some(StoredSnapshot {
+        let stored = StoredSnapshot {
             meta: meta.clone(),
             data: data.clone(),
-        });
+        };
+        self.0.persist_snapshot(&stored)?;
+        *self.0.snapshot.write() = Some(stored);
         Ok(Snapshot {
             meta,
             snapshot: Box::new(Cursor::new(data)),
@@ -365,8 +435,7 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> std::result::Result<(), StorageError<NodeId>> {
         self.0.log.write().vote = Some(*vote);
-        self.0.persist_log();
-        Ok(())
+        self.0.persist_log()
     }
 
     async fn read_vote(&mut self) -> std::result::Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
@@ -378,8 +447,7 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
         committed: Option<LogId<NodeId>>,
     ) -> std::result::Result<(), StorageError<NodeId>> {
         self.0.log.write().committed = committed;
-        self.0.persist_log();
-        Ok(())
+        self.0.persist_log()
     }
 
     async fn read_committed(
@@ -419,8 +487,7 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
                 log.logs.insert(entry.log_id.index, entry);
             }
         }
-        self.0.persist_log();
-        Ok(())
+        self.0.persist_log()
     }
 
     async fn delete_conflict_logs_since(
@@ -434,8 +501,7 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
                 log.logs.remove(&k);
             }
         }
-        self.0.persist_log();
-        Ok(())
+        self.0.persist_log()
     }
 
     async fn purge_logs_upto(
@@ -450,8 +516,7 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
                 log.logs.remove(&k);
             }
         }
-        self.0.persist_log();
-        Ok(())
+        self.0.persist_log()
     }
 
     async fn last_applied_state(
@@ -496,7 +561,7 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
                 }
             }
         }
-        self.0.persist_sm();
+        self.0.persist_sm()?;
         Ok(responses)
     }
 
@@ -536,12 +601,14 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
                 let _ = self.0.engine.create_index(idx_name, Some(st), None, None);
             }
         }
-        *self.0.sm.write() = new_sm;
-        *self.0.snapshot.write() = Some(StoredSnapshot {
+        let stored = StoredSnapshot {
             meta: meta.clone(),
             data: raw,
-        });
-        self.0.persist_sm();
+        };
+        self.0.persist_snapshot(&stored)?;
+        *self.0.sm.write() = new_sm;
+        *self.0.snapshot.write() = Some(stored);
+        self.0.persist_sm()?;
         Ok(())
     }
 
@@ -711,4 +778,37 @@ pub async fn start_raft_node(
     Raft::new(node_id, config, network, log_store, state_machine)
         .await
         .map_err(|e| RsError::Internal(format!("raft startup failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rs_common::NodeConfig;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn test_raft_store_persists_snapshot_across_restart() {
+        let dir = tempdir().unwrap();
+        let eng = Arc::new(
+            StorageEngine::open(NodeConfig {
+                data_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let store = RaftStore::open(dir.path(), eng.clone()).unwrap();
+        let mut handle = RaftStoreHandle(store);
+        let built = handle.build_snapshot().await.unwrap();
+        let snap_id = built.meta.snapshot_id.clone();
+
+        // Reopen RaftStore from disk and verify snapshot survives restart
+        let reopened = RaftStore::open(dir.path(), eng).unwrap();
+        let mut handle2 = RaftStoreHandle(reopened);
+        let loaded = handle2
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("persisted raft snapshot lost after restart");
+        assert_eq!(loaded.meta.snapshot_id, snap_id);
+    }
 }
