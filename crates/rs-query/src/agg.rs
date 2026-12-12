@@ -756,10 +756,11 @@ impl AggState {
                     });
                 }
 
-                out_buckets.truncate(*size);
+                // Run bucket pipeline aggregations (bucket_selector / bucket_sort) BEFORE size truncation.
                 if let Some((_, (_, first_sub))) = buckets.iter().next() {
                     apply_bucket_pipelines(&mut out_buckets, first_sub);
                 }
+                out_buckets.truncate(*size);
 
                 let shown_docs: u64 = out_buckets
                     .iter()
@@ -777,7 +778,6 @@ impl AggState {
                 sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
                 let mut out_buckets: Vec<Map<String, Value>> = sorted
                     .iter()
-                    .take(*size)
                     .map(|(k, (cnt, sub))| {
                         let mut m = Map::new();
                         m.insert("key".into(), json!(k));
@@ -794,6 +794,7 @@ impl AggState {
                 if let Some((_, (_, first_sub))) = sorted.first() {
                     apply_bucket_pipelines(&mut out_buckets, first_sub);
                 }
+                out_buckets.truncate(*size);
                 json!({
                     "doc_count_error_upper_bound": 0,
                     "sum_other_doc_count": 0,
@@ -985,6 +986,26 @@ impl AggState {
                 after,
                 buckets,
             } => {
+                let cmp_composite_keys = |a: &[String], b: &[String]| -> std::cmp::Ordering {
+                    for (idx, src) in sources.iter().enumerate() {
+                        let sa = a.get(idx).map(|s| s.as_str()).unwrap_or("");
+                        let sb = b.get(idx).map(|s| s.as_str()).unwrap_or("");
+                        let ord = if src.date_interval_ms.is_some() {
+                            match (sa.parse::<i64>(), sb.parse::<i64>()) {
+                                (Ok(ia), Ok(ib)) => ia.cmp(&ib),
+                                _ => sa.cmp(sb),
+                            }
+                        } else if let (Ok(ia), Ok(ib)) = (sa.parse::<i64>(), sb.parse::<i64>()) {
+                            ia.cmp(&ib)
+                        } else {
+                            sa.cmp(sb)
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    a.cmp(b)
+                };
                 let after_vec: Option<Vec<String>> = after.as_ref().map(|a| {
                     sources
                         .iter()
@@ -998,11 +1019,15 @@ impl AggState {
                         })
                         .collect()
                 });
+                let mut ordered: Vec<(&Vec<String>, &(u64, BTreeMap<String, AggState>))> =
+                    buckets.iter().collect();
+                ordered.sort_by(|(ka, _), (kb, _)| cmp_composite_keys(ka, kb));
+
                 let mut out = Vec::new();
                 let mut last_key_obj: Option<Map<String, Value>> = None;
-                for (key_vec, (cnt, sub)) in buckets {
+                for (key_vec, (cnt, sub)) in ordered {
                     if let Some(ref av) = after_vec {
-                        if key_vec <= av {
+                        if cmp_composite_keys(key_vec, av) != std::cmp::Ordering::Greater {
                             continue;
                         }
                     }
@@ -1844,9 +1869,20 @@ where
                 let mut missing_docs = Vec::new();
                 if !has_non_pipe_subs && missing.is_none() {
                     let mut counts = vec![0u64; kw_col.dict_count];
+                    let mut extra_ords: Vec<u32> = Vec::new();
                     for batch in docs.chunks(BATCH_SIZE) {
                         for &doc_id in batch {
+                            let mut first_ord: Option<u32> = None;
+                            extra_ords.clear();
                             kw_col.for_each_ord(doc_id, |ord| {
+                                if first_ord == Some(ord) || extra_ords.contains(&ord) {
+                                    return;
+                                }
+                                if first_ord.is_none() {
+                                    first_ord = Some(ord);
+                                } else {
+                                    extra_ords.push(ord);
+                                }
                                 counts[ord as usize] += 1;
                             });
                         }
@@ -1871,7 +1907,10 @@ where
                         let mut hit = false;
                         kw_col.for_each_ord(doc_id, |ord| {
                             hit = true;
-                            ord_docs[ord as usize].push(doc_id);
+                            let slot = &mut ord_docs[ord as usize];
+                            if slot.last() != Some(&doc_id) {
+                                slot.push(doc_id);
+                            }
                         });
                         if !hit && missing.is_some() {
                             missing_docs.push(doc_id);
@@ -1929,7 +1968,10 @@ where
                     let mut hit = false;
                     i_col.for_each_value(doc_id, |v| {
                         hit = true;
-                        grouped.entry(v).or_default().push(doc_id);
+                        let slot = grouped.entry(v).or_default();
+                        if slot.last() != Some(&doc_id) {
+                            slot.push(doc_id);
+                        }
                     });
                     if !hit && missing.is_some() {
                         missing_docs.push(doc_id);
@@ -2045,7 +2087,7 @@ where
                 let mut key = Vec::with_capacity(fields.len());
                 let mut all_present = true;
                 for f in fields {
-                    if let Some(v) = read_column_string_val(seg, f, d) {
+                    if let Some(v) = read_column_string_val(seg, mapping.resolve_alias(f), d) {
                         key.push(v);
                     } else {
                         all_present = false;
@@ -2083,14 +2125,26 @@ where
             sub_aggs,
         } => {
             let mut buckets: BTreeMap<i64, (u64, BTreeMap<String, AggState>)> = BTreeMap::new();
+            let eff_field = mapping.resolve_alias(field);
             let has_non_pipe_subs = sub_aggs.values().any(|s| !matches!(s, AggSpec::Pipeline(_)));
-            if let Some(col) = seg.i64_column(field) {
+            if let Some(col) = seg.i64_column(eff_field) {
                 if !has_non_pipe_subs {
+                    let mut seen_b: Vec<i64> = Vec::new();
                     for batch in docs.chunks(BATCH_SIZE) {
                         for &doc_id in batch {
                             let iv = (*interval_ms).max(1);
+                            let mut first_b: Option<i64> = None;
+                            seen_b.clear();
                             col.for_each_value(doc_id, |ts| {
                                 let b = ts.div_euclid(iv).saturating_mul(iv);
+                                if first_b == Some(b) || seen_b.contains(&b) {
+                                    return;
+                                }
+                                if first_b.is_none() {
+                                    first_b = Some(b);
+                                } else {
+                                    seen_b.push(b);
+                                }
                                 buckets
                                     .entry(b)
                                     .or_insert_with(|| (0, empty_agg_map(sub_aggs)))
@@ -2104,7 +2158,10 @@ where
                     for &doc_id in docs {
                         col.for_each_value(doc_id, |ts| {
                             let b = ts.div_euclid(iv).saturating_mul(iv);
-                            grouped.entry(b).or_default().push(doc_id);
+                            let slot = grouped.entry(b).or_default();
+                            if slot.last() != Some(&doc_id) {
+                                slot.push(doc_id);
+                            }
                         });
                     }
                     for (b, dlist) in grouped {
@@ -2137,7 +2194,8 @@ where
             let mut min_ts = i64::MAX;
             let mut max_ts = i64::MIN;
             let mut grouped: BTreeMap<i64, Vec<DocId>> = BTreeMap::new();
-            if let Some(col) = seg.i64_column(field) {
+            let eff_field = mapping.resolve_alias(field);
+            if let Some(col) = seg.i64_column(eff_field) {
                 for &d in docs {
                     col.for_each_value(d, |ts| {
                         if ts < min_ts {
@@ -2148,7 +2206,10 @@ where
                         }
                         // Pre-bucket at 1-minute resolution for compact merging
                         let fine = ts.div_euclid(60_000).saturating_mul(60_000);
-                        grouped.entry(fine).or_default().push(d);
+                        let slot = grouped.entry(fine).or_default();
+                        if slot.last() != Some(&d) {
+                            slot.push(d);
+                        }
                     });
                 }
             }
@@ -2180,10 +2241,14 @@ where
             min_doc_count,
             sub_aggs,
         } => {
+            let eff_field = mapping.resolve_alias(field);
             let mut grouped: BTreeMap<i64, Vec<DocId>> = BTreeMap::new();
-            for_each_numeric(seg, field, docs, |doc_id, val| {
+            for_each_numeric(seg, eff_field, docs, |doc_id, val| {
                 let idx = (val / *interval).floor() as i64;
-                grouped.entry(idx).or_default().push(doc_id);
+                let slot = grouped.entry(idx).or_default();
+                if slot.last() != Some(&doc_id) {
+                    slot.push(doc_id);
+                }
             });
             let mut buckets = BTreeMap::new();
             for (b, dlist) in grouped {
@@ -2217,12 +2282,13 @@ where
             sub_aggs,
         } => {
             let is_date = matches!(spec, AggSpec::DateRange { .. });
+            let eff_field = mapping.resolve_alias(field);
             let mut grouped: Vec<Vec<DocId>> = vec![Vec::new(); ranges.len()];
-            for_each_numeric(seg, field, docs, |doc_id, val| {
+            for_each_numeric(seg, eff_field, docs, |doc_id, val| {
                 for (i, r) in ranges.iter().enumerate() {
                     let ge_ok = r.from.map(|f| val >= f).unwrap_or(true);
                     let lt_ok = r.to.map(|t| val < t).unwrap_or(true);
-                    if ge_ok && lt_ok {
+                    if ge_ok && lt_ok && grouped[i].last() != Some(&doc_id) {
                         grouped[i].push(doc_id);
                     }
                 }
@@ -2354,15 +2420,16 @@ where
                 let mut key = Vec::with_capacity(sources.len());
                 let mut ok = true;
                 for s in sources {
+                    let eff = mapping.resolve_alias(&s.field);
                     if let Some(iv) = s.date_interval_ms {
                         let iv_safe = iv.max(1);
-                        if let Some(ts) = seg.i64_column(&s.field).and_then(|c| c.get_first(d)) {
+                        if let Some(ts) = seg.i64_column(eff).and_then(|c| c.get_first(d)) {
                             key.push(ts.div_euclid(iv_safe).saturating_mul(iv_safe).to_string());
                         } else {
                             ok = false;
                             break;
                         }
-                    } else if let Some(v) = read_column_string_val(seg, &s.field, d) {
+                    } else if let Some(v) = read_column_string_val(seg, eff, d) {
                         key.push(v);
                     } else {
                         ok = false;
@@ -2395,27 +2462,29 @@ where
                 buckets,
             }
         }
-        AggSpec::Avg { field } => compute_numeric_metric(seg, field, docs, MetricKind::Avg),
-        AggSpec::Sum { field } => compute_numeric_metric(seg, field, docs, MetricKind::Sum),
-        AggSpec::Min { field } => compute_numeric_metric(seg, field, docs, MetricKind::Min),
-        AggSpec::Max { field } => compute_numeric_metric(seg, field, docs, MetricKind::Max),
+        AggSpec::Avg { field } => compute_numeric_metric(seg, mapping.resolve_alias(field), docs, MetricKind::Avg),
+        AggSpec::Sum { field } => compute_numeric_metric(seg, mapping.resolve_alias(field), docs, MetricKind::Sum),
+        AggSpec::Min { field } => compute_numeric_metric(seg, mapping.resolve_alias(field), docs, MetricKind::Min),
+        AggSpec::Max { field } => compute_numeric_metric(seg, mapping.resolve_alias(field), docs, MetricKind::Max),
         AggSpec::ValueCount { field } => {
-            compute_numeric_metric(seg, field, docs, MetricKind::ValueCount)
+            compute_numeric_metric(seg, mapping.resolve_alias(field), docs, MetricKind::ValueCount)
         }
-        AggSpec::Stats { field } => compute_numeric_metric(seg, field, docs, MetricKind::Stats),
+        AggSpec::Stats { field } => compute_numeric_metric(seg, mapping.resolve_alias(field), docs, MetricKind::Stats),
         AggSpec::ExtendedStats { field } => {
-            compute_numeric_metric(seg, field, docs, MetricKind::ExtendedStats)
+            compute_numeric_metric(seg, mapping.resolve_alias(field), docs, MetricKind::ExtendedStats)
         }
         AggSpec::WeightedAvg {
             value_field,
             weight_field,
         } => {
+            let vf = mapping.resolve_alias(value_field);
+            let wf = mapping.resolve_alias(weight_field);
             let mut wsum = 0.0;
             let mut wt = 0.0;
             for &d in docs {
                 if let (Some(v), Some(w)) = (
-                    read_numeric_first(seg, value_field, d),
-                    read_numeric_first(seg, weight_field, d),
+                    read_numeric_first(seg, vf, d),
+                    read_numeric_first(seg, wf, d),
                 ) {
                     wsum += v * w;
                     wt += w;
@@ -2427,8 +2496,9 @@ where
             }
         }
         AggSpec::Cardinality { field } => {
+            let eff = mapping.resolve_alias(field);
             let mut hll = HllSketch::new();
-            if let Some(kw) = seg.keyword_column(field) {
+            if let Some(kw) = seg.keyword_column(eff) {
                 let mut seen = vec![false; kw.dict_count];
                 for &d in docs {
                     kw.for_each_ord(d, |ord| seen[ord as usize] = true);
@@ -2438,11 +2508,11 @@ where
                         hll.add_bytes(kw.dict_str(ord as u32).as_bytes());
                     }
                 }
-            } else if let Some(icol) = seg.i64_column(field) {
+            } else if let Some(icol) = seg.i64_column(eff) {
                 for &d in docs {
                     icol.for_each_value(d, |v| hll.add_i64(v));
                 }
-            } else if let Some(fcol) = seg.f64_column(field) {
+            } else if let Some(fcol) = seg.f64_column(eff) {
                 for &d in docs {
                     fcol.for_each_value(d, |v| hll.add_bytes(&v.to_bits().to_le_bytes()));
                 }
@@ -2451,7 +2521,7 @@ where
         }
         AggSpec::Percentiles { field, percents } => {
             let mut digest = QuantileDigest::new();
-            for_each_numeric(seg, field, docs, |_, v| digest.add(v));
+            for_each_numeric(seg, mapping.resolve_alias(field), docs, |_, v| digest.add(v));
             AggState::Percentiles {
                 percents: percents.clone(),
                 digest,
@@ -2459,7 +2529,7 @@ where
         }
         AggSpec::PercentileRanks { field, values } => {
             let mut digest = QuantileDigest::new();
-            for_each_numeric(seg, field, docs, |_, v| digest.add(v));
+            for_each_numeric(seg, mapping.resolve_alias(field), docs, |_, v| digest.add(v));
             AggState::PercentileRanks {
                 values: values.clone(),
                 digest,
@@ -2470,8 +2540,9 @@ where
             ranges,
             sub_aggs,
         } => {
+            let eff = mapping.resolve_alias(field);
             let mut per_range: Vec<Vec<DocId>> = vec![Vec::new(); ranges.len()];
-            if let Some(kw) = seg.keyword_column(field) {
+            if let Some(kw) = seg.keyword_column(eff) {
                 for &d in docs {
                     kw.for_each_ord(d, |ord| {
                         let ip_s = kw.dict_str(ord);
@@ -2541,9 +2612,10 @@ where
                 "mi" | "miles" => 1_609.344,
                 _ => 1.0,
             };
+            let eff = mapping.resolve_alias(field);
             let mut per_range: Vec<Vec<DocId>> = vec![Vec::new(); ranges.len()];
-            let lat_col = seg.f64_column(&format!("{field}.__lat"));
-            let lon_col = seg.f64_column(&format!("{field}.__lon"));
+            let lat_col = seg.f64_column(&format!("{eff}.__lat"));
+            let lon_col = seg.f64_column(&format!("{eff}.__lon"));
             if let (Some(lats), Some(lons)) = (lat_col, lon_col) {
                 for &d in docs {
                     if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
@@ -2716,9 +2788,10 @@ where
             } else {
                 seg.doc_count.saturating_sub(del.len() as u32) as u64
             };
+            let eff = mapping.resolve_alias(field);
             let fg_total = docs.len() as u64;
             let mut buckets = HashMap::new();
-            if let Some(kw) = seg.keyword_column(field) {
+            if let Some(kw) = seg.keyword_column(eff) {
                 let mut bg_counts = vec![0u64; kw.dict_count];
                 if let Some(dls) = sec.dls_bm {
                     for d in dls.iter() {
@@ -2781,14 +2854,15 @@ where
             }
         }
         AggSpec::GeoBounds { field } => {
+            let eff = mapping.resolve_alias(field);
             let mut top = f64::NEG_INFINITY;
             let mut bottom = f64::INFINITY;
             let mut left = f64::INFINITY;
             let mut right = f64::NEG_INFINITY;
             let mut count = 0u64;
             if let (Some(lats), Some(lons)) = (
-                seg.f64_column(&format!("{field}.__lat")),
-                seg.f64_column(&format!("{field}.__lon")),
+                seg.f64_column(&format!("{eff}.__lat")),
+                seg.f64_column(&format!("{eff}.__lon")),
             ) {
                 for &d in docs {
                     if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
@@ -2809,12 +2883,13 @@ where
             }
         }
         AggSpec::GeoCentroid { field } => {
+            let eff = mapping.resolve_alias(field);
             let mut sum_lat = 0.0;
             let mut sum_lon = 0.0;
             let mut count = 0u64;
             if let (Some(lats), Some(lons)) = (
-                seg.f64_column(&format!("{field}.__lat")),
-                seg.f64_column(&format!("{field}.__lon")),
+                seg.f64_column(&format!("{eff}.__lat")),
+                seg.f64_column(&format!("{eff}.__lon")),
             ) {
                 for &d in docs {
                     if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
@@ -2832,7 +2907,7 @@ where
         }
         AggSpec::MedianAbsoluteDeviation { field } => {
             let mut vals = Vec::new();
-            for_each_numeric(seg, field, docs, |_, v| {
+            for_each_numeric(seg, mapping.resolve_alias(field), docs, |_, v| {
                 if vals.len() < 100_000 {
                     vals.push(v);
                 }
@@ -2840,13 +2915,14 @@ where
             AggState::MedianAbsoluteDeviation { values: vals }
         }
         AggSpec::StringStats { field } => {
+            let eff = mapping.resolve_alias(field);
             let mut count = 0u64;
             let mut min_len = usize::MAX;
             let mut max_len = 0usize;
             let mut sum_len = 0usize;
             let mut char_counts: BTreeMap<char, u64> = BTreeMap::new();
             let mut total_chars = 0u64;
-            if let Some(kw) = seg.keyword_column(field) {
+            if let Some(kw) = seg.keyword_column(eff) {
                 for &d in docs {
                     kw.for_each_ord(d, |ord| {
                         let s = kw.dict_str(ord);

@@ -2305,7 +2305,7 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
                         to: ro
                             .get("to")
                             .and_then(parse_bound)
-                            .and_then(|b| b.as_f64(now_ms, true)),
+                            .and_then(|b| b.as_f64(now_ms, false)),
                     });
                 }
                 if agg_type == "date_range" {
