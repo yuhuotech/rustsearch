@@ -1730,7 +1730,9 @@ async fn execute_authorized_pit_search(
         }
     }
     if groups.is_empty() {
-        return Ok(rs_query::SearchResponse::empty());
+        let mut empty = rs_query::SearchResponse::empty();
+        empty.pit_id = Some(pit.id.clone());
+        return Ok(empty);
     }
     if groups.len() == 1 {
         let (_, snaps, pol) = groups.into_iter().next().unwrap();
@@ -1747,6 +1749,7 @@ async fn execute_authorized_pit_search(
     }
 
     let mut merged = rs_query::SearchResponse::empty();
+    merged.pit_id = Some(pit.id.clone());
     let orig_from = req.from;
     let orig_size = req.size;
     let fetch_cap = orig_from.saturating_add(orig_size).max(1);

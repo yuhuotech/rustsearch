@@ -1683,6 +1683,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, 200);
+        assert_eq!(pit_res["pit_id"], pit_id);
         let pit_hits = pit_res["hits"]["hits"].as_array().unwrap();
         assert_eq!(pit_hits.len(), 2, "multi-index PIT leaked DLS-restricted doc: {pit_res}");
         for h in pit_hits {
