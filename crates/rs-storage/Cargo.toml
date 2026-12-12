@@ -1,0 +1,32 @@
+[package]
+name = "rs-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rs-common.workspace = true
+rs-schema.workspace = true
+rs-vector.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+fst.workspace = true
+roaring.workspace = true
+zstd.workspace = true
+memmap2.workspace = true
+crc32fast.workspace = true
+xxhash-rust.workspace = true
+byteorder.workspace = true
+arc-swap.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+hashbrown.workspace = true
+ahash.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

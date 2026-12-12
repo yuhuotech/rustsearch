@@ -1,0 +1,104 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rs-common",
+    "crates/rs-schema",
+    "crates/rs-vector",
+    "crates/rs-storage",
+    "crates/rs-query",
+    "crates/rs-telemetry",
+    "crates/rs-security",
+    "crates/rs-cluster",
+    "crates/rs-protocol",
+    "crates/rs-console",
+    "crates/rs-server",
+    "crates/rs-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["RustSearch Contributors"]
+repository = "https://github.com/yuhuotech/rustsearch"
+
+[workspace.dependencies]
+# Internal crates
+rs-common = { path = "crates/rs-common" }
+rs-schema = { path = "crates/rs-schema" }
+rs-vector = { path = "crates/rs-vector" }
+rs-storage = { path = "crates/rs-storage" }
+rs-query = { path = "crates/rs-query" }
+rs-telemetry = { path = "crates/rs-telemetry" }
+rs-security = { path = "crates/rs-security" }
+rs-cluster = { path = "crates/rs-cluster" }
+rs-protocol = { path = "crates/rs-protocol" }
+rs-console = { path = "crates/rs-console" }
+
+# Async & Web & TLS
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["macros"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "compression-br", "decompression-gzip", "trace", "limit"] }
+http = "1"
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# Consensus & Distributed
+openraft = { version = "0.9", features = ["serde"] }
+
+# Serialization & JSON
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+simd-json = "0.15"
+bincode = "1"
+toml = "0.8"
+
+# Storage & Compression & Data Structures
+fst = "0.4"
+roaring = "0.10"
+zstd = "0.13"
+memmap2 = "0.9"
+crc32fast = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+byteorder = "1"
+arc-swap = "1"
+parking_lot = "0.12"
+dashmap = "6"
+hashbrown = { version = "0.15", features = ["serde"] }
+ahash = "0.8"
+rayon = "1"
+tempfile = "3"
+rand = "0.8"
+
+# Crypto & Security (S3 SigV4 + RBAC + API Keys)
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+hex = "0.4"
+subtle = "2"
+
+# Text Analysis & Search
+jieba-rs = "0.7"
+unicode-segmentation = "1"
+regex = "1"
+
+# Time, IDs, Errors, Logging, CLI
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive", "env"] }
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
+debug = 1

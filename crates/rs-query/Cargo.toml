@@ -1,0 +1,25 @@
+[package]
+name = "rs-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rs-common.workspace = true
+rs-schema.workspace = true
+rs-storage.workspace = true
+rs-vector.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+roaring.workspace = true
+hashbrown.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+xxhash-rust.workspace = true
+rayon.workspace = true
+chrono.workspace = true
+regex.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

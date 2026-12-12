@@ -1,0 +1,27 @@
+[package]
+name = "rs-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustsearch"
+path = "src/main.rs"
+
+[dependencies]
+rs-common.workspace = true
+rs-storage.workspace = true
+rs-cluster.workspace = true
+rs-security.workspace = true
+rs-protocol.workspace = true
+rs-telemetry.workspace = true
+rs-console.workspace = true
+axum.workspace = true
+axum-server.workspace = true
+rustls.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

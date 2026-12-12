@@ -1,0 +1,23 @@
+[package]
+name = "rs-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rs-common.workspace = true
+rs-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+base64.workspace = true
+hex.workspace = true
+subtle.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "rs-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+xxhash-rust.workspace = true
+byteorder.workspace = true
+chrono.workspace = true
+toml.workspace = true
+uuid.workspace = true

@@ -1,0 +1,344 @@
+use axum::extract::DefaultBodyLimit;
+use axum_server::tls_rustls::RustlsConfig;
+use clap::Parser;
+use rs_cluster::ClusterCoordinator;
+use rs_common::{NodeConfig, SimdCapabilities, WalSyncMode};
+use rs_console::console_router;
+use rs_protocol::{AppState, es_router};
+use rs_security::SecurityManager;
+use rs_storage::StorageEngine;
+use rs_telemetry::Telemetry;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::CorsLayer;
+use tower_http::decompression::RequestDecompressionLayer;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(name = "rustsearch", version, about = "High-performance distributed Elasticsearch-compatible search engine in Rust with built-in Web Console")]
+struct CliArgs {
+    /// Path to optional TOML configuration file
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+
+    /// Unique Raft node ID within cluster (default: 1)
+    #[arg(long, env = "RS_NODE_ID")]
+    node_id: Option<u64>,
+
+    /// HTTP bind address
+    #[arg(long, env = "RS_HTTP_HOST")]
+    host: Option<String>,
+
+    /// HTTP port (ES REST API + built-in Console at /_ui)
+    #[arg(short, long, env = "RS_HTTP_PORT")]
+    port: Option<u16>,
+
+    /// Cluster internal transport host
+    #[arg(long, env = "RS_TRANSPORT_HOST")]
+    transport_host: Option<String>,
+
+    /// Cluster internal Raft & RPC transport port (default: 9300)
+    #[arg(long, env = "RS_TRANSPORT_PORT")]
+    transport_port: Option<u16>,
+
+    /// Comma-separated seed transport addresses to join an existing cluster (e.g. 127.0.0.1:9300)
+    #[arg(long, env = "RS_SEED_NODES")]
+    seed_nodes: Option<String>,
+
+    /// Optional dedicated console port
+    #[arg(long, env = "RS_CONSOLE_PORT")]
+    console_port: Option<u16>,
+
+    /// Data directory path
+    #[arg(short, long, env = "RS_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Node name
+    #[arg(long, env = "RS_NODE_NAME")]
+    node_name: Option<String>,
+
+    /// Cluster name
+    #[arg(long, env = "RS_CLUSTER_NAME")]
+    cluster_name: Option<String>,
+
+    /// Default primary shards for newly created indices
+    #[arg(long, env = "RS_DEFAULT_SHARDS")]
+    shards: Option<u32>,
+
+    /// WAL sync mode: group_commit | always | none
+    #[arg(long, env = "RS_WAL_SYNC")]
+    wal_sync: Option<String>,
+
+    /// Cold-tier object store URI (`fs:///path/to/cold` or `s3://bucket/prefix`)
+    #[arg(long, env = "RS_COLD_STORE")]
+    cold_store: Option<String>,
+
+    /// S3 custom endpoint (e.g. MinIO / OSS)
+    #[arg(long, env = "RS_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+
+    /// S3 region
+    #[arg(long, env = "RS_S3_REGION")]
+    s3_region: Option<String>,
+
+    /// S3 access key
+    #[arg(long, env = "RS_S3_ACCESS_KEY")]
+    s3_access_key: Option<String>,
+
+    /// S3 secret key
+    #[arg(long, env = "RS_S3_SECRET_KEY")]
+    s3_secret_key: Option<String>,
+
+    /// Enable RBAC & authentication (Basic Auth + ES API Key)
+    #[arg(long, env = "RS_SECURITY_ENABLED")]
+    security_enabled: bool,
+
+    /// Initial bootstrap password for default `elastic` superuser
+    #[arg(long, env = "RS_BOOTSTRAP_PASSWORD")]
+    bootstrap_password: Option<String>,
+
+    /// Optional PEM certificate file to serve HTTPS via rustls
+    #[arg(long, env = "RS_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key file for HTTPS
+    #[arg(long, env = "RS_TLS_KEY")]
+    tls_key: Option<PathBuf>,
+
+    /// Slow query capture threshold in milliseconds
+    #[arg(long, env = "RS_SLOW_QUERY_MS")]
+    slow_query_ms: Option<u64>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let args = CliArgs::parse();
+    let mut cfg = if let Some(path) = &args.config {
+        NodeConfig::from_toml_file(path)?
+    } else {
+        NodeConfig::default()
+    };
+
+    if let Some(id) = args.node_id {
+        cfg.node_id = id;
+    }
+    if let Some(h) = args.host {
+        cfg.http_host = h;
+    }
+    if let Some(p) = args.port {
+        cfg.http_port = p;
+    }
+    if let Some(th) = args.transport_host {
+        cfg.transport_host = th;
+    }
+    if let Some(tp) = args.transport_port {
+        cfg.transport_port = tp;
+    }
+    if let Some(seeds) = args.seed_nodes {
+        cfg.seed_nodes = seeds
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(cp) = args.console_port {
+        cfg.console_port = Some(cp);
+    }
+    if let Some(d) = args.data_dir {
+        cfg.data_dir = d;
+    }
+    if let Some(n) = args.node_name {
+        cfg.node_name = n;
+    }
+    if let Some(c) = args.cluster_name {
+        cfg.cluster_name = c;
+    }
+    if let Some(s) = args.shards {
+        cfg.default_shards = s.max(1);
+    }
+    if let Some(w) = args.wal_sync {
+        cfg.wal_sync_mode = match w.to_lowercase().as_str() {
+            "always" => WalSyncMode::Always,
+            "none" => WalSyncMode::None,
+            _ => WalSyncMode::GroupCommit,
+        };
+    }
+    if let Some(cs) = args.cold_store {
+        cfg.cold_store_uri = Some(cs);
+    }
+    if let Some(ep) = args.s3_endpoint {
+        cfg.s3_endpoint = Some(ep);
+    }
+    if let Some(reg) = args.s3_region {
+        cfg.s3_region = Some(reg);
+    }
+    if let Some(ak) = args.s3_access_key {
+        cfg.s3_access_key = Some(ak);
+    }
+    if let Some(sk) = args.s3_secret_key {
+        cfg.s3_secret_key = Some(sk);
+    }
+    if args.security_enabled {
+        cfg.security_enabled = true;
+    }
+    if let Some(bp) = args.bootstrap_password {
+        cfg.bootstrap_password = Some(bp);
+    }
+    if let Some(cert) = args.tls_cert {
+        cfg.tls_cert_path = Some(cert);
+    }
+    if let Some(key) = args.tls_key {
+        cfg.tls_key_path = Some(key);
+    }
+    if let Some(sq) = args.slow_query_ms {
+        cfg.slow_query_threshold_ms = sq;
+    }
+
+    let simd = SimdCapabilities::detect();
+    let engine = Arc::new(StorageEngine::open(cfg.clone())?);
+    let coord = ClusterCoordinator::start(engine.clone()).await?;
+    let security = Arc::new(SecurityManager::open(
+        &cfg.data_dir,
+        cfg.security_enabled,
+        cfg.bootstrap_password.as_deref(),
+    )?);
+    let telemetry = Arc::new(Telemetry::new(cfg.slow_query_threshold_ms));
+    let state = AppState::new(coord.clone(), security.clone(), telemetry.clone());
+
+    // Background NRT refresh & tiered merge loop
+    let maint_engine = engine.clone();
+    let refresh_ms = cfg.refresh_interval_ms.max(200);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(refresh_ms));
+        loop {
+            ticker.tick().await;
+            let eng = maint_engine.clone();
+            let _ = tokio::task::spawn_blocking(move || eng.background_maintenance()).await;
+        }
+    });
+
+    // Background telemetry time-series sampler (5s window)
+    let tel_engine = engine.clone();
+    let tel_ref = telemetry.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            ticker.tick().await;
+            let stats = tel_engine.all_index_stats();
+            let total_docs: u64 = stats.iter().map(|s| s.live_docs).sum();
+            let disk_bytes: u64 = stats.iter().map(|s| s.disk_size_bytes).sum();
+            tel_ref.sample_tick(5.0, total_docs, disk_bytes);
+        }
+    });
+
+    let app = console_router()
+        .merge(es_router(state.clone()))
+        .with_state(state.clone())
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+        .layer(RequestDecompressionLayer::new())
+        .layer(CompressionLayer::new())
+        .layer(CorsLayer::permissive());
+
+    let bind_addr: SocketAddr = format!("{}:{}", cfg.http_host, cfg.http_port).parse()?;
+    let tls_enabled = cfg.tls_cert_path.is_some() && cfg.tls_key_path.is_some();
+    let scheme = if tls_enabled { "https" } else { "http" };
+
+    if let Some(cp) = cfg.console_port {
+        let c_app = console_router()
+            .merge(es_router(state.clone()))
+            .with_state(state)
+            .layer(CorsLayer::permissive());
+        let c_addr: SocketAddr = format!("{}:{}", cfg.http_host, cp).parse()?;
+        let c_listener = TcpListener::bind(c_addr).await?;
+        tracing::info!("Dedicated Console listening on http://127.0.0.1:{cp}/_ui");
+        tokio::spawn(async move {
+            let _ = axum::serve(c_listener, c_app).await;
+        });
+    }
+
+    tracing::info!("================================================================");
+    tracing::info!("  RustSearch v{} (ES 8.15.0 Protocol Compatible)", env!("CARGO_PKG_VERSION"));
+    tracing::info!(
+        "  Node: {} (id={}) | Cluster: {} ({} node(s))",
+        cfg.node_name,
+        cfg.node_id,
+        cfg.cluster_name,
+        coord.cluster_nodes().len()
+    );
+    tracing::info!("  Data Dir: {} | Transport: {}", cfg.data_dir.display(), cfg.transport_addr());
+    tracing::info!("  SIMD: arch={} avx2={} avx512={} neon={}", simd.arch, simd.avx2, simd.avx512f, simd.neon);
+    tracing::info!(
+        "  Security RBAC: {} | TLS: {} | Cold Tier: {}",
+        cfg.security_enabled,
+        tls_enabled,
+        cfg.cold_store_uri.as_deref().unwrap_or("disabled")
+    );
+    tracing::info!("  ES REST Endpoint:   {}://{}/", scheme, bind_addr);
+    tracing::info!("  Built-in Console:   {}://127.0.0.1:{}/_ui", scheme, cfg.http_port);
+    tracing::info!("  Prometheus Metrics: {}://127.0.0.1:{}/_metrics", scheme, cfg.http_port);
+    tracing::info!("================================================================");
+
+    if let (Some(cert), Some(key)) = (&cfg.tls_cert_path, &cfg.tls_key_path) {
+        let tls_cfg = RustlsConfig::from_pem_file(cert, key).await?;
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        let shutdown_engine = engine.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tracing::info!("Shutting down RustSearch HTTPS gracefully, flushing segments...");
+            let _ = tokio::task::spawn_blocking(move || shutdown_engine.refresh_indices(None)).await;
+            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
+        });
+        axum_server::bind_rustls(bind_addr, tls_cfg)
+            .handle(handle)
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let shutdown_engine = engine.clone();
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                tracing::info!("Shutting down RustSearch gracefully, flushing segments...");
+                let _ = tokio::task::spawn_blocking(move || shutdown_engine.refresh_indices(None)).await;
+            })
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

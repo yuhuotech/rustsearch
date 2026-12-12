@@ -1,0 +1,8 @@
+/target
+/data
+/console-ui/node_modules
+/console-ui/dist
+*.tsbuildinfo
+.DS_Store
+*.log
+*.tmp

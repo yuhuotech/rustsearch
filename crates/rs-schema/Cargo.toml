@@ -1,0 +1,14 @@
+[package]
+name = "rs-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rs-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+jieba-rs.workspace = true
+unicode-segmentation.workspace = true
+regex.workspace = true
