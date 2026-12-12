@@ -23,8 +23,49 @@ impl CatParams {
     }
 
     fn show_header(&self) -> bool {
-        self.v.is_some()
+        match self.v.as_deref() {
+            None => false,
+            Some(v) => {
+                let t = v.trim();
+                t.is_empty() || !(t.eq_ignore_ascii_case("false") || t == "0")
+            }
+        }
     }
+}
+
+fn parse_cat_sortable_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(n) = t.parse::<f64>() {
+        if n.is_finite() {
+            return Some(n);
+        }
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    for (suffix, mult) in [
+        ("tb", 1024.0_f64.powi(4)),
+        ("gb", 1024.0_f64.powi(3)),
+        ("mb", 1024.0_f64.powi(2)),
+        ("kb", 1024.0_f64),
+        ("ms", 1.0),
+        ("b", 1.0),
+        ("s", 1_000.0),
+        ("m", 60_000.0),
+        ("h", 3_600_000.0),
+    ] {
+        if let Some(num_str) = lower.strip_suffix(suffix) {
+            if let Ok(n) = num_str.parse::<f64>() {
+                if n.is_finite() {
+                    return Some(n * mult);
+                }
+            }
+            return None;
+        }
+    }
+    None
 }
 
 fn format_bytes(b: u64) -> String {
@@ -66,8 +107,8 @@ fn render_cat_table(all_headers: &[&str], mut rows: Vec<Vec<String>>, params: &C
                 for &(idx, desc) in &sort_keys {
                     let av = a.get(idx).map(|s| s.as_str()).unwrap_or("");
                     let bv = b.get(idx).map(|s| s.as_str()).unwrap_or("");
-                    let ord = match (av.parse::<f64>(), bv.parse::<f64>()) {
-                        (Ok(an), Ok(bn)) => an.total_cmp(&bn),
+                    let ord = match (parse_cat_sortable_number(av), parse_cat_sortable_number(bv)) {
+                        (Some(an), Some(bn)) => an.total_cmp(&bn),
                         _ => av.cmp(bv),
                     };
                     if ord != Ordering::Equal {
@@ -126,11 +167,11 @@ fn render_cat_table(all_headers: &[&str], mut rows: Vec<Vec<String>>, params: &C
         })
         .collect();
 
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in &proj_rows {
         for (i, cell) in row.iter().enumerate() {
             if i < widths.len() {
-                widths[i] = widths[i].max(cell.len());
+                widths[i] = widths[i].max(cell.chars().count());
             }
         }
     }
@@ -141,7 +182,11 @@ fn render_cat_table(all_headers: &[&str], mut rows: Vec<Vec<String>>, params: &C
             if i > 0 {
                 out.push(' ');
             }
-            out.push_str(&format!("{:<width$}", h, width = widths[i]));
+            let pad = widths[i].saturating_sub(h.chars().count());
+            out.push_str(h);
+            for _ in 0..pad {
+                out.push(' ');
+            }
         }
         out.push('\n');
     }
@@ -150,7 +195,11 @@ fn render_cat_table(all_headers: &[&str], mut rows: Vec<Vec<String>>, params: &C
             if i > 0 {
                 out.push(' ');
             }
-            out.push_str(&format!("{:<width$}", cell, width = widths[i]));
+            let pad = widths[i].saturating_sub(cell.chars().count());
+            out.push_str(cell);
+            for _ in 0..pad {
+                out.push(' ');
+            }
         }
         out.push('\n');
     }
@@ -227,9 +276,7 @@ pub async fn cat_health(
     State(state): State<AppState>,
     Query(params): Query<CatParams>,
 ) -> Result<Response, ApiError> {
-    let stats = state.engine.all_index_stats();
-    let total_shards: usize = stats.iter().map(|s| s.shards.len()).sum();
-    let node_count = state.coord.cluster_nodes().len();
+    let summary = crate::handlers::compute_cluster_health_summary(&state, None)?;
     let now = chrono::Utc::now();
 
     Ok(render_cat_table(
@@ -250,14 +297,14 @@ pub async fn cat_health(
             now.timestamp().to_string(),
             now.format("%H:%M:%S").to_string(),
             state.engine.config.cluster_name.clone(),
-            "green".into(),
-            node_count.to_string(),
-            node_count.to_string(),
-            total_shards.to_string(),
-            total_shards.to_string(),
+            summary.status.into(),
+            summary.node_count.to_string(),
+            summary.live_data_nodes.to_string(),
+            summary.active_shards.to_string(),
+            summary.active_primary_shards.to_string(),
             "0".into(),
             "0".into(),
-            "0".into(),
+            summary.unassigned_shards.to_string(),
         ]],
         &params,
     ))
@@ -287,26 +334,56 @@ async fn cat_shards_impl(
         .engine
         .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
     let sm = state.coord.store.state_snapshot();
+    let dead = state.coord.unreachable_nodes.read().clone();
     let node_name = &state.engine.config.node_name;
     let mut rows = Vec::new();
     for h in handles {
         for s in h.stats().shards {
-            let p_name = sm
+            let assign = sm
                 .shard_routing
                 .get(&h.name)
-                .and_then(|m| m.get(&s.shard_id))
+                .and_then(|m| m.get(&s.shard_id));
+            let p_name = assign
                 .and_then(|a| sm.nodes.get(&a.primary_node))
                 .map(|d| d.node_name.as_str())
                 .unwrap_or(node_name.as_str());
+            let p_state = if assign.map(|a| dead.contains(&a.primary_node)).unwrap_or(false) {
+                "UNASSIGNED"
+            } else {
+                "STARTED"
+            };
             rows.push(vec![
                 h.name.clone(),
                 s.shard_id.to_string(),
                 "p".into(),
-                "STARTED".into(),
+                p_state.into(),
                 s.live_docs.to_string(),
                 format_bytes(s.disk_size_bytes),
                 p_name.to_string(),
             ]);
+            if let Some(a) = assign {
+                for &rep_nid in &a.replica_nodes {
+                    let r_name = sm
+                        .nodes
+                        .get(&rep_nid)
+                        .map(|d| d.node_name.as_str())
+                        .unwrap_or("");
+                    let r_state = if dead.contains(&rep_nid) {
+                        "UNASSIGNED"
+                    } else {
+                        "STARTED"
+                    };
+                    rows.push(vec![
+                        h.name.clone(),
+                        s.shard_id.to_string(),
+                        "r".into(),
+                        r_state.into(),
+                        s.live_docs.to_string(),
+                        format_bytes(s.disk_size_bytes),
+                        r_name.to_string(),
+                    ]);
+                }
+            }
         }
     }
     Ok(render_cat_table(
@@ -758,4 +835,55 @@ async fn cat_fielddata_impl(
         rows,
         &params,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_cat_table_numeric_byte_sort_v_false_and_utf8_widths() {
+        let params = CatParams {
+            format: Some("json".into()),
+            v: Some("false".into()),
+            h: None,
+            s: Some("store.size:asc".into()),
+        };
+        assert!(!params.show_header(), "v=false must hide header");
+
+        let rows = vec![
+            vec!["big".into(), "2.0mb".into()],
+            vec!["small".into(), "900b".into()],
+            vec!["mid".into(), "10.0kb".into()],
+        ];
+        let resp = render_cat_table(&["index", "store.size"], rows, &params);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let arr: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        let order: Vec<&str> = arr.iter().map(|v| v["index"].as_str().unwrap()).collect();
+        assert_eq!(order, vec!["small", "mid", "big"]);
+
+        // Plain-text UTF-8 alignment uses char count, not byte length
+        let txt_params = CatParams {
+            format: None,
+            v: Some("true".into()),
+            h: None,
+            s: None,
+        };
+        let utf8_resp = render_cat_table(
+            &["name", "val"],
+            vec![vec!["日志".into(), "1".into()], vec!["abcd".into(), "2".into()]],
+            &txt_params,
+        );
+        let txt = String::from_utf8(
+            axum::body::to_bytes(utf8_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(lines[0].chars().count(), lines[1].chars().count());
+    }
 }

@@ -53,7 +53,16 @@ pub async fn es_headers_middleware(req: Request, next: Next) -> Response {
                         resp = Response::from_parts(parts, Body::from(bytes));
                     }
                 } else {
-                    resp = Response::from_parts(parts, Body::empty());
+                    resp = state::es_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({
+                            "error": {
+                                "type": "internal_server_error",
+                                "reason": "response exceeded filter_path buffering limit (64 MiB)"
+                            },
+                            "status": 500
+                        }),
+                    );
                 }
             }
         }
@@ -81,17 +90,31 @@ pub async fn es_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn extract_filter_path_query(query: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "filter_path" && !v.is_empty() {
-                // Minimal percent-decoding for commas/wildcards if URL-encoded
-                let decoded = v
-                    .replace("%2C", ",")
-                    .replace("%2c", ",")
-                    .replace("%2A", "*")
-                    .replace("%2a", "*");
-                return Some(decoded);
+                return Some(percent_decode_query_value(v));
             }
         }
     }
@@ -273,7 +296,10 @@ fn classify_request_privilege(
             || path.contains("/_split/")
             || path.contains("/_rollover")
             || (!matches!(*method, Method::GET | Method::HEAD)
-                && (path.ends_with("/_mapping") || path.ends_with("/_settings"))));
+                && (path.ends_with("/_mapping")
+                    || path.ends_with("/_settings")
+                    || path.contains("/_alias/")
+                    || path.contains("/_aliases/"))));
 
     let priv_level = if is_read_endpoint {
         ActionPrivilege::Read
@@ -451,7 +477,7 @@ pub fn es_router(state: AppState) -> Router<AppState> {
             "/_snapshot/{repo}",
             put(advanced::put_snapshot_repo)
                 .post(advanced::put_snapshot_repo)
-                .get(advanced::get_snapshot_repos)
+                .get(advanced::get_snapshot_repo_single)
                 .delete(advanced::delete_snapshot_repo),
         )
         .route(
@@ -473,7 +499,7 @@ pub fn es_router(state: AppState) -> Router<AppState> {
             "/_security/user/{name}",
             put(advanced::put_security_user)
                 .post(advanced::put_security_user)
-                .get(advanced::get_security_users)
+                .get(advanced::get_security_user_single)
                 .delete(advanced::delete_security_user),
         )
         .route(
@@ -485,7 +511,7 @@ pub fn es_router(state: AppState) -> Router<AppState> {
             "/_security/role/{name}",
             put(advanced::put_security_role)
                 .post(advanced::put_security_role)
-                .get(advanced::get_security_roles)
+                .get(advanced::get_security_role_single)
                 .delete(advanced::delete_security_role),
         )
         .route("/_security/role_mapping", get(advanced::get_role_mappings))
@@ -493,7 +519,7 @@ pub fn es_router(state: AppState) -> Router<AppState> {
             "/_security/role_mapping/{name}",
             put(advanced::put_role_mapping)
                 .post(advanced::put_role_mapping)
-                .get(advanced::get_role_mappings)
+                .get(advanced::get_role_mapping_single)
                 .delete(advanced::delete_role_mapping),
         )
         .route(
@@ -559,6 +585,20 @@ pub fn es_router(state: AppState) -> Router<AppState> {
         )
         .route("/{index}/_alias", get(handlers::get_aliases_index))
         .route("/{index}/_aliases", get(handlers::get_aliases_index))
+        .route(
+            "/{index}/_alias/{name}",
+            put(handlers::put_alias_index)
+                .post(handlers::put_alias_index)
+                .get(handlers::get_alias_index_name)
+                .delete(handlers::delete_alias_index),
+        )
+        .route(
+            "/{index}/_aliases/{name}",
+            put(handlers::put_alias_index)
+                .post(handlers::put_alias_index)
+                .get(handlers::get_alias_index_name)
+                .delete(handlers::delete_alias_index),
+        )
         .route("/{index}/_rollover", post(advanced::rollover_alias))
         .route(
             "/{index}/_rollover/{new_index}",
@@ -1615,5 +1655,213 @@ mod tests {
                 assert!(h["_source"]["user"].get("ssn").is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_rest_protocol_bulk_mget_msearch_aliases_single_gets_and_malformed_json() {
+        let dir = tempdir().unwrap();
+        let mut cfg = NodeConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.transport_port = 29421;
+        let engine = Arc::new(StorageEngine::open(cfg).unwrap());
+        let coord = ClusterCoordinator::start(engine).await.unwrap();
+        let security = Arc::new(SecurityManager::open(dir.path(), false, None).unwrap());
+        let telemetry = Arc::new(Telemetry::new(100));
+        let state = AppState::new(coord, security, telemetry);
+        let app = es_router(state.clone()).with_state(state);
+
+        let send_raw = |method: Method, uri: &str, body: &str| {
+            let app = app.clone();
+            let uri = uri.to_string();
+            let body = body.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status().as_u16();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, val)
+            }
+        };
+
+        // 1. _bulk per-item invalid update must not abort valid items and error must carry _id
+        let bulk_ndjson = concat!(
+            "{\"index\":{\"_index\":\"idx_a\",\"_id\":\"1\"}}\n",
+            "{\"title\":\"ok-one\"}\n",
+            "{\"update\":{\"_index\":\"idx_a\",\"_id\":\"bad-upd\"}}\n",
+            "{not-valid-json}\n",
+            "{\"index\":{\"_index\":\"idx_a\",\"_id\":\"2\"}}\n",
+            "{\"title\":\"ok-two\"}\n",
+        );
+        let (st, bv) = send_raw(Method::POST, "/_bulk?refresh=true", bulk_ndjson).await;
+        assert_eq!(st, 200);
+        assert_eq!(bv["errors"], true);
+        let items = bv["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["index"]["status"], 201);
+        assert_eq!(items[1]["update"]["_id"], "bad-upd");
+        assert!(items[1]["update"].get("error").is_some());
+        assert_eq!(items[2]["index"]["status"], 201);
+
+        // 2. PUT/GET/DELETE /{index}/_alias/{name}
+        assert_eq!(send_raw(Method::PUT, "/idx_a/_alias/my_alias", "").await.0, 200);
+        let (st, av) = send_raw(Method::GET, "/idx_a/_alias/my_alias", "").await;
+        assert_eq!(st, 200);
+        assert!(av["idx_a"]["aliases"].get("my_alias").is_some());
+        assert_eq!(send_raw(Method::DELETE, "/idx_a/_alias/my_alias", "").await.0, 200);
+
+        // 3. _msearch supports array index header and rejects malformed header / missing body
+        assert_eq!(
+            send_raw(Method::PUT, "/idx_b/_doc/b1?refresh=true", r#"{"title":"from-b"}"#)
+                .await
+                .0,
+            201
+        );
+        let msearch_ok = "{\"index\":[\"idx_a\",\"idx_b\"]}\n{\"query\":{\"match_all\":{}}}\n";
+        let (st, mv) = send_raw(Method::POST, "/_msearch", msearch_ok).await;
+        assert_eq!(st, 200);
+        assert_eq!(mv["responses"][0]["hits"]["total"]["value"], 3);
+        assert_eq!(
+            send_raw(Method::POST, "/_msearch", "{bad-header}\n{}\n").await.0,
+            400
+        );
+        assert_eq!(
+            send_raw(Method::POST, "/_msearch", "{\"index\":\"idx_a\"}\n").await.0,
+            400
+        );
+
+        // 4. _mget propagates closed index error instead of masking as found:false
+        assert_eq!(send_raw(Method::POST, "/idx_b/_close", "").await.0, 200);
+        let (st, mg) = send_raw(
+            Method::POST,
+            "/_mget",
+            r#"{"docs":[{"_index":"idx_b","_id":"b1"}]}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(
+            mg["docs"][0].get("error").is_some(),
+            "closed index in _mget must surface per-doc error, got: {mg}"
+        );
+
+        // 5. Legacy ES 7.x routes must reject index starting with '_' as 404 (not creating/reading '_cluster')
+        let (st, lv) = send_raw(Method::POST, "/_cluster/nonexistent/foo", r#"{"x":1}"#).await;
+        assert_eq!(st, 404, "unexpected legacy route match: {lv}");
+
+        // 6. Single-resource GETs filter to requested resource and 404 when missing
+        let repo_dir1 = dir.path().join("snap_r1");
+        let repo_dir2 = dir.path().join("snap_r2");
+        assert_eq!(
+            send_raw(
+                Method::PUT,
+                "/_snapshot/r1",
+                &json!({"type":"fs","settings":{"location":repo_dir1}}).to_string()
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send_raw(
+                Method::PUT,
+                "/_snapshot/r2",
+                &json!({"type":"fs","settings":{"location":repo_dir2}}).to_string()
+            )
+            .await
+            .0,
+            200
+        );
+        let (st, sv) = send_raw(Method::GET, "/_snapshot/r1", "").await;
+        assert_eq!(st, 200);
+        assert!(sv.get("r1").is_some() && sv.get("r2").is_none());
+        assert_eq!(send_raw(Method::GET, "/_snapshot/missing_repo", "").await.0, 404);
+
+        assert_eq!(
+            send_raw(Method::PUT, "/_security/role/r_one", r#"{"cluster":["monitor"]}"#)
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            send_raw(Method::PUT, "/_security/role/r_two", r#"{"cluster":["monitor"]}"#)
+                .await
+                .0,
+            200
+        );
+        let (st, rv) = send_raw(Method::GET, "/_security/role/r_one", "").await;
+        assert_eq!(st, 200);
+        assert!(rv.get("r_one").is_some() && rv.get("r_two").is_none());
+        assert_eq!(send_raw(Method::GET, "/_security/role/missing_role", "").await.0, 404);
+
+        assert_eq!(
+            send_raw(Method::PUT, "/_security/user/u_one", r#"{"password":"pw","roles":["r_one"]}"#)
+                .await
+                .0,
+            200
+        );
+        let (st, uv) = send_raw(Method::GET, "/_security/user/u_one", "").await;
+        assert_eq!(st, 200);
+        assert!(uv.get("u_one").is_some() && uv.as_object().unwrap().len() == 1);
+        assert_eq!(send_raw(Method::GET, "/_security/user/missing_user", "").await.0, 404);
+
+        assert_eq!(
+            send_raw(
+                Method::PUT,
+                "/_security/role_mapping/rm_one",
+                r#"{"enabled":true,"roles":["r_one"],"rules":{"field":{"username":"u_one"}}}"#
+            )
+            .await
+            .0,
+            200
+        );
+        let (st, rmv) = send_raw(Method::GET, "/_security/role_mapping/rm_one", "").await;
+        assert_eq!(st, 200);
+        assert!(rmv.get("rm_one").is_some() && rmv.as_object().unwrap().len() == 1);
+        assert_eq!(
+            send_raw(Method::GET, "/_security/role_mapping/missing_rm", "").await.0,
+            404
+        );
+
+        // 7. Malformed JSON rejected on snapshot/role/shrink/split
+        assert_eq!(send_raw(Method::PUT, "/_snapshot/r1/s1", "{bad-json").await.0, 400);
+        assert_eq!(
+            send_raw(Method::POST, "/_snapshot/r1/s1/_restore", "{bad-json").await.0,
+            400
+        );
+        assert_eq!(
+            send_raw(Method::PUT, "/_security/role/bad_idx", r#"{"indices":"not-an-array"}"#)
+                .await
+                .0,
+            400
+        );
+        assert_eq!(send_raw(Method::POST, "/idx_a/_shrink/idx_s", "{bad-json").await.0, 400);
+        assert_eq!(send_raw(Method::POST, "/idx_a/_split/idx_p", "{bad-json").await.0, 400);
+
+        // 8. filter_path decodes %2D (-) percent-encoding
+        let (st, fv) = send_raw(
+            Method::GET,
+            "/idx_a/_search?filter_path=%2Dtook",
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(fv.get("took").is_none(), "percent-encoded -took must exclude took: {fv}");
+
+        // 9. Scriptless _update_by_query re-indexes matched docs
+        let (st, ubq) = send_raw(
+            Method::POST,
+            "/idx_a/_update_by_query?refresh=true",
+            r#"{"query":{"ids":{"values":["1"]}}}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(ubq["updated"], 1);
     }
 }

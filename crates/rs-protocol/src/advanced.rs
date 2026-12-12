@@ -644,6 +644,22 @@ pub async fn update_by_query(
                             )
                             .await?;
                         updated += 1;
+                    } else if let (_, Some(doc)) =
+                        st.coord.distributed_get_doc(&idx, &id, None).await?
+                    {
+                        st.coord
+                            .distributed_put_doc(
+                                &idx,
+                                id,
+                                doc.source,
+                                None,
+                                WriteOpType::Index,
+                                None,
+                                None,
+                                false,
+                            )
+                            .await?;
+                        updated += 1;
                     }
                 }
                 if refresh {
@@ -688,6 +704,21 @@ pub async fn update_by_query(
                     sc.clone(),
                     None,
                     None,
+                    None,
+                    None,
+                    false,
+                )
+                .await?;
+            updated += 1;
+        } else if let (_, Some(doc)) = state.coord.distributed_get_doc(&idx, &id, None).await? {
+            state
+                .coord
+                .distributed_put_doc(
+                    &idx,
+                    id,
+                    doc.source,
+                    None,
+                    WriteOpType::Index,
                     None,
                     None,
                     false,
@@ -773,7 +804,7 @@ pub async fn reindex(
         let src_s = src_index.to_string();
         let dest_s = dest_index.to_string();
         let pipe_s = dest_pipeline.map(|s| s.to_string());
-        let refresh = parse_refresh_param(params.refresh.as_deref()) || true;
+        let refresh = parse_refresh_param(params.refresh.as_deref());
         tokio::spawn(async move {
             let res: Result<Value, RsError> = async {
                 let resp = execute_authorized_search_with_dls_fls(
@@ -873,7 +904,7 @@ pub async fn reindex(
     }
 
     let total = actions.len();
-    let refresh = parse_refresh_param(params.refresh.as_deref()) || true;
+    let refresh = parse_refresh_param(params.refresh.as_deref());
     let results = state.coord.distributed_bulk(actions, refresh).await?;
     let created = results.iter().filter(|r| r.outcome.is_ok()).count();
 
@@ -1092,6 +1123,33 @@ pub async fn get_snapshot_repos(State(state): State<AppState>) -> Response {
     es_ok(json!(state.coord.snapshots.list_repositories()))
 }
 
+pub async fn get_snapshot_repo_single(
+    State(state): State<AppState>,
+    Path(repo): Path<String>,
+) -> Response {
+    let all = state.coord.snapshots.list_repositories();
+    if repo == "_all" || repo == "*" {
+        return es_ok(json!(all));
+    }
+    let filtered: std::collections::BTreeMap<_, _> = all
+        .into_iter()
+        .filter(|(k, _)| k == &repo || rs_storage::wildcard_match(&repo, k))
+        .collect();
+    if filtered.is_empty() {
+        return es_json(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": {
+                    "type": "repository_missing_exception",
+                    "reason": format!("[{repo}] missing")
+                },
+                "status": 404
+            }),
+        );
+    }
+    es_ok(json!(filtered))
+}
+
 pub async fn delete_snapshot_repo(
     State(state): State<AppState>,
     Path(repo): Path<String>,
@@ -1108,9 +1166,9 @@ pub async fn create_snapshot(
     let indices = if body.is_empty() {
         None
     } else {
-        serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| v.get("indices").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        let val: Value = serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid snapshot JSON: {e}")))?;
+        val.get("indices").and_then(|x| x.as_str()).map(|s| s.to_string())
     };
     let rec = state
         .coord
@@ -1149,7 +1207,8 @@ pub async fn restore_snapshot(
     let val: Value = if body.is_empty() {
         json!({})
     } else {
-        serde_json::from_slice(&body).unwrap_or(json!({}))
+        serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid restore JSON: {e}")))?
     };
     let rename_pattern = val.get("rename_pattern").and_then(|v| v.as_str());
     let rename_replacement = val.get("rename_replacement").and_then(|v| v.as_str());
@@ -1242,6 +1301,40 @@ pub async fn get_security_users(State(state): State<AppState>) -> Response {
     es_ok(Value::Object(map))
 }
 
+pub async fn get_security_user_single(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let mut map = Map::new();
+    for u in state.security.list_users() {
+        if u.username == name {
+            map.insert(
+                u.username.clone(),
+                json!({
+                    "username": u.username,
+                    "roles": u.roles,
+                    "full_name": u.full_name,
+                    "email": u.email,
+                    "enabled": u.enabled
+                }),
+            );
+        }
+    }
+    if map.is_empty() {
+        return es_json(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": {
+                    "type": "resource_not_found_exception",
+                    "reason": format!("user [{name}] not found")
+                },
+                "status": 404
+            }),
+        );
+    }
+    es_ok(Value::Object(map))
+}
+
 pub async fn delete_security_user(
     State(state): State<AppState>,
     Path(username): Path<String>,
@@ -1281,10 +1374,12 @@ pub async fn put_security_role(
             .into());
         }
     }
-    let indices: Vec<IndexPrivilegeRule> = val
-        .get("indices")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let indices: Vec<IndexPrivilegeRule> = match val.get("indices") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            RsError::ParsingException(format!("invalid role 'indices' specification: {e}"))
+        })?,
+        None => Vec::new(),
+    };
     let created = state.security.upsert_role(RoleSpec {
         name,
         cluster,
@@ -1297,6 +1392,34 @@ pub async fn get_security_roles(State(state): State<AppState>) -> Response {
     let mut map = Map::new();
     for r in state.security.list_roles() {
         map.insert(r.name.clone(), json!({ "cluster": r.cluster, "indices": r.indices }));
+    }
+    es_ok(Value::Object(map))
+}
+
+pub async fn get_security_role_single(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let mut map = Map::new();
+    for r in state.security.list_roles() {
+        if r.name == name {
+            map.insert(
+                r.name.clone(),
+                json!({ "cluster": r.cluster, "indices": r.indices }),
+            );
+        }
+    }
+    if map.is_empty() {
+        return es_json(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": {
+                    "type": "resource_not_found_exception",
+                    "reason": format!("role [{name}] not found")
+                },
+                "status": 404
+            }),
+        );
     }
     es_ok(Value::Object(map))
 }
@@ -1468,6 +1591,38 @@ pub async fn get_role_mappings(State(state): State<AppState>) -> Response {
                 "enabled": rm.enabled,
                 "roles": rm.roles,
                 "rules": rm.rules
+            }),
+        );
+    }
+    es_ok(Value::Object(map))
+}
+
+pub async fn get_role_mapping_single(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let mut map = Map::new();
+    for rm in state.security.list_role_mappings() {
+        if rm.name == name {
+            map.insert(
+                rm.name.clone(),
+                json!({
+                    "enabled": rm.enabled,
+                    "roles": rm.roles,
+                    "rules": rm.rules
+                }),
+            );
+        }
+    }
+    if map.is_empty() {
+        return es_json(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": {
+                    "type": "resource_not_found_exception",
+                    "reason": format!("role_mapping [{name}] not found")
+                },
+                "status": 404
             }),
         );
     }

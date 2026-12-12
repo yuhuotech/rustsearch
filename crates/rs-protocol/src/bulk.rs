@@ -46,11 +46,21 @@ struct ParsedMetaLine {
 }
 
 enum BulkPendingSlot {
-    Executed(usize, &'static str),
+    Executed {
+        pos: usize,
+        action: &'static str,
+        id: String,
+    },
     Dropped {
         action: &'static str,
         index: String,
         id: String,
+    },
+    Failed {
+        action: &'static str,
+        index: String,
+        id: String,
+        err: RsError,
     },
 }
 
@@ -70,7 +80,6 @@ async fn handle_bulk(
     let mut lines = text.lines().peekable();
     let mut actions: Vec<BulkAction> = Vec::new();
     let mut slots: Vec<BulkPendingSlot> = Vec::new();
-    let mut doc_count = 0u64;
 
     while let Some(raw_line) = lines.next() {
         let line = raw_line.trim();
@@ -96,36 +105,52 @@ async fn handle_bulk(
                     WriteOpType::Index
                 };
                 let eff_pipe = parsed.pipeline.as_deref().or(params.pipeline.as_deref());
-                let Some(raw_src) = state.engine.apply_ingest_pipeline(
+                match state.engine.apply_ingest_pipeline(
                     &parsed.index,
                     eff_pipe,
                     doc_line.as_bytes().to_vec(),
-                )? else {
-                    slots.push(BulkPendingSlot::Dropped {
-                        action: parsed.action_name,
-                        index: parsed.index,
-                        id: parsed.id,
-                    });
-                    continue;
-                };
-                let idx_pos = actions.len();
-                actions.push(BulkAction {
-                    index: parsed.index,
-                    id: parsed.id.clone(),
-                    routing: parsed.routing,
-                    request: ShardWriteRequest::Put {
-                        id: parsed.id,
-                        source: raw_src,
-                        op_type,
-                        if_seq_no: parsed.if_seq_no,
-                        if_primary_term: parsed.if_primary_term,
-                    },
-                });
-                slots.push(BulkPendingSlot::Executed(idx_pos, parsed.action_name));
-                doc_count += 1;
+                ) {
+                    Ok(None) => {
+                        slots.push(BulkPendingSlot::Dropped {
+                            action: parsed.action_name,
+                            index: parsed.index,
+                            id: parsed.id,
+                        });
+                    }
+                    Ok(Some(raw_src)) => {
+                        let idx_pos = actions.len();
+                        let id_slot = parsed.id.clone();
+                        actions.push(BulkAction {
+                            index: parsed.index,
+                            id: parsed.id.clone(),
+                            routing: parsed.routing,
+                            request: ShardWriteRequest::Put {
+                                id: parsed.id,
+                                source: raw_src,
+                                op_type,
+                                if_seq_no: parsed.if_seq_no,
+                                if_primary_term: parsed.if_primary_term,
+                            },
+                        });
+                        slots.push(BulkPendingSlot::Executed {
+                            pos: idx_pos,
+                            action: parsed.action_name,
+                            id: id_slot,
+                        });
+                    }
+                    Err(err) => {
+                        slots.push(BulkPendingSlot::Failed {
+                            action: parsed.action_name,
+                            index: parsed.index,
+                            id: parsed.id,
+                            err,
+                        });
+                    }
+                }
             }
             "delete" => {
                 let idx_pos = actions.len();
+                let id_slot = parsed.id.clone();
                 actions.push(BulkAction {
                     index: parsed.index,
                     id: parsed.id.clone(),
@@ -136,38 +161,72 @@ async fn handle_bulk(
                         if_primary_term: parsed.if_primary_term,
                     },
                 });
-                slots.push(BulkPendingSlot::Executed(idx_pos, "delete"));
+                slots.push(BulkPendingSlot::Executed {
+                    pos: idx_pos,
+                    action: "delete",
+                    id: id_slot,
+                });
             }
             "update" => {
                 let upd_line = lines.next().ok_or_else(|| {
                     RsError::ParsingException("bulk update action missing body line".into())
                 })?;
-                let upd_val: Value = serde_json::from_str(upd_line).map_err(|e| {
-                    RsError::ParsingException(format!("invalid bulk update body: {e}"))
-                })?;
-                let idx_pos = actions.len();
-                if let Some(script_val) = upd_val.get("script") {
-                    let mut script = rs_schema::ScriptSpec::from_es_json(script_val)?;
-                    script = state.engine.resolve_script(script)?;
-                    let upsert = upd_val.get("upsert").cloned();
-                    actions.push(BulkAction {
-                        index: parsed.index,
-                        id: parsed.id.clone(),
-                        routing: parsed.routing,
-                        request: ShardWriteRequest::ScriptUpdate {
+                let upd_val: Value = match serde_json::from_str(upd_line) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        slots.push(BulkPendingSlot::Failed {
+                            action: "update",
+                            index: parsed.index,
                             id: parsed.id,
-                            script,
-                            upsert,
-                            if_seq_no: parsed.if_seq_no,
-                            if_primary_term: parsed.if_primary_term,
-                        },
-                    });
-                } else {
-                    let doc_patch = upd_val.get("doc").cloned().unwrap_or(Value::Null);
+                            err: RsError::ParsingException(format!(
+                                "invalid bulk update body: {e}"
+                            )),
+                        });
+                        continue;
+                    }
+                };
+                if let Some(script_val) = upd_val.get("script") {
+                    let resolved = rs_schema::ScriptSpec::from_es_json(script_val)
+                        .and_then(|s| state.engine.resolve_script(s));
+                    match resolved {
+                        Ok(script) => {
+                            let upsert = upd_val.get("upsert").cloned();
+                            let idx_pos = actions.len();
+                            let id_slot = parsed.id.clone();
+                            actions.push(BulkAction {
+                                index: parsed.index,
+                                id: parsed.id.clone(),
+                                routing: parsed.routing,
+                                request: ShardWriteRequest::ScriptUpdate {
+                                    id: parsed.id,
+                                    script,
+                                    upsert,
+                                    if_seq_no: parsed.if_seq_no,
+                                    if_primary_term: parsed.if_primary_term,
+                                },
+                            });
+                            slots.push(BulkPendingSlot::Executed {
+                                pos: idx_pos,
+                                action: "update",
+                                id: id_slot,
+                            });
+                        }
+                        Err(err) => {
+                            slots.push(BulkPendingSlot::Failed {
+                                action: "update",
+                                index: parsed.index,
+                                id: parsed.id,
+                                err,
+                            });
+                        }
+                    }
+                } else if let Some(doc_patch) = upd_val.get("doc").cloned() {
                     let doc_as_upsert = upd_val
                         .get("doc_as_upsert")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let idx_pos = actions.len();
+                    let id_slot = parsed.id.clone();
                     actions.push(BulkAction {
                         index: parsed.index,
                         id: parsed.id.clone(),
@@ -180,9 +239,21 @@ async fn handle_bulk(
                             if_primary_term: parsed.if_primary_term,
                         },
                     });
+                    slots.push(BulkPendingSlot::Executed {
+                        pos: idx_pos,
+                        action: "update",
+                        id: id_slot,
+                    });
+                } else {
+                    slots.push(BulkPendingSlot::Failed {
+                        action: "update",
+                        index: parsed.index,
+                        id: parsed.id,
+                        err: RsError::ParsingException(
+                            "bulk update action requires 'doc' or 'script'".into(),
+                        ),
+                    });
                 }
-                slots.push(BulkPendingSlot::Executed(idx_pos, "update"));
-                doc_count += 1;
             }
             _ => unreachable!(),
         }
@@ -195,6 +266,7 @@ async fn handle_bulk(
     };
 
     let mut has_errors = false;
+    let mut succeeded_docs = 0u64;
     let mut items_json = Vec::with_capacity(slots.len());
     for slot in slots {
         let mut entry = Map::new();
@@ -212,10 +284,38 @@ async fn handle_bulk(
                     }),
                 );
             }
-            BulkPendingSlot::Executed(pos, act_name) => {
+            BulkPendingSlot::Failed {
+                action,
+                index,
+                id,
+                err,
+            } => {
+                has_errors = true;
+                state.telemetry.record_error();
+                entry.insert(
+                    action.to_string(),
+                    json!({
+                        "_index": index,
+                        "_id": id,
+                        "status": err.status_code(),
+                        "error": {
+                            "type": err.es_error_type(),
+                            "reason": err.to_string()
+                        }
+                    }),
+                );
+            }
+            BulkPendingSlot::Executed {
+                pos,
+                action: act_name,
+                id: slot_id,
+            } => {
                 let res = &results[pos];
                 match &res.outcome {
                     Ok(out) => {
+                        if matches!(act_name, "index" | "create" | "update") {
+                            succeeded_docs += 1;
+                        }
                         let status = match out.result {
                             "created" => 201,
                             "not_found" => 404,
@@ -242,6 +342,7 @@ async fn handle_bulk(
                             act_name.to_string(),
                             json!({
                                 "_index": res.index,
+                                "_id": slot_id,
                                 "status": err.status_code(),
                                 "error": {
                                     "type": err.es_error_type(),
@@ -256,7 +357,9 @@ async fn handle_bulk(
         items_json.push(Value::Object(entry));
     }
 
-    state.telemetry.record_indexed(doc_count, true);
+    if succeeded_docs > 0 {
+        state.telemetry.record_indexed(succeeded_docs, true);
+    }
     Ok(es_ok(json!({
         "took": start.elapsed().as_millis() as u64,
         "errors": has_errors,

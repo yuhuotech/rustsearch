@@ -70,13 +70,21 @@ pub async fn cluster_health_index(
     cluster_health_impl(state, Some(index)).await
 }
 
-async fn cluster_health_impl(
-    state: AppState,
-    pattern: Option<String>,
-) -> Result<Response, ApiError> {
-    let handles = state
-        .engine
-        .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
+pub(crate) struct ClusterHealthSummary {
+    pub status: &'static str,
+    pub node_count: usize,
+    pub live_data_nodes: usize,
+    pub active_primary_shards: usize,
+    pub active_shards: usize,
+    pub unassigned_shards: usize,
+    pub active_pct: f64,
+}
+
+pub(crate) fn compute_cluster_health_summary(
+    state: &AppState,
+    pattern: Option<&str>,
+) -> Result<ClusterHealthSummary, RsError> {
+    let handles = state.engine.resolve_indices(pattern.unwrap_or("_all"))?;
     let sm = state.coord.store.state_snapshot();
     let dead = state.coord.unreachable_nodes.read().clone();
     let mut active_primary_shards = 0usize;
@@ -121,29 +129,44 @@ async fn cluster_health_impl(
     } else {
         (active_shards as f64 / total_expected as f64) * 100.0
     };
-    let node_count = state.coord.cluster_nodes().len();
-    let live_data_nodes = state
-        .coord
-        .cluster_nodes()
+    let nodes = state.coord.cluster_nodes();
+    let node_count = nodes.len();
+    let live_data_nodes = nodes
         .into_iter()
         .filter(|n| !dead.contains(&n.node_id))
         .count();
+    Ok(ClusterHealthSummary {
+        status,
+        node_count,
+        live_data_nodes,
+        active_primary_shards,
+        active_shards,
+        unassigned_shards,
+        active_pct,
+    })
+}
+
+async fn cluster_health_impl(
+    state: AppState,
+    pattern: Option<String>,
+) -> Result<Response, ApiError> {
+    let s = compute_cluster_health_summary(&state, pattern.as_deref())?;
     Ok(es_ok(json!({
         "cluster_name": state.engine.config.cluster_name,
-        "status": status,
+        "status": s.status,
         "timed_out": false,
-        "number_of_nodes": node_count,
-        "number_of_data_nodes": live_data_nodes,
-        "active_primary_shards": active_primary_shards,
-        "active_shards": active_shards,
+        "number_of_nodes": s.node_count,
+        "number_of_data_nodes": s.live_data_nodes,
+        "active_primary_shards": s.active_primary_shards,
+        "active_shards": s.active_shards,
         "relocating_shards": 0,
         "initializing_shards": 0,
-        "unassigned_shards": unassigned_shards,
+        "unassigned_shards": s.unassigned_shards,
         "delayed_unassigned_shards": 0,
         "number_of_pending_tasks": 0,
         "number_of_in_flight_fetch": 0,
         "task_max_waiting_in_queue_millis": 0,
-        "active_shards_percent_as_number": active_pct
+        "active_shards_percent_as_number": s.active_pct
     })))
 }
 
@@ -403,6 +426,70 @@ pub async fn get_aliases_index(
     Path(pattern): Path<String>,
 ) -> Result<Response, ApiError> {
     get_aliases_impl(state, &pattern).await
+}
+
+pub async fn get_alias_index_name(
+    State(state): State<AppState>,
+    Path((pattern, alias_name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let handles = state.engine.resolve_indices_including_closed(&pattern)?;
+    let mut out = Map::new();
+    for h in handles {
+        let matched: Map<String, Value> = h
+            .aliases
+            .read()
+            .iter()
+            .filter(|a| *a == &alias_name || rs_storage::wildcard_match(&alias_name, a))
+            .map(|a| (a.clone(), json!({})))
+            .collect();
+        if !matched.is_empty() {
+            out.insert(h.name.clone(), json!({ "aliases": matched }));
+        }
+    }
+    if out.is_empty() {
+        return Ok(es_json(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": {
+                    "type": "resource_not_found_exception",
+                    "reason": format!("alias [{alias_name}] missing")
+                },
+                "status": 404
+            }),
+        ));
+    }
+    Ok(es_ok(Value::Object(out)))
+}
+
+pub async fn put_alias_index(
+    State(state): State<AppState>,
+    Path((index, alias_name)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    if !body.is_empty() {
+        let _: Value = serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid alias body: {e}")))?;
+    }
+    let actions = vec![json!({ "add": { "index": index, "alias": alias_name } })];
+    if state.coord.is_single_node() {
+        state.engine.update_aliases(&actions)?;
+    } else {
+        state.coord.update_aliases(actions).await?;
+    }
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn delete_alias_index(
+    State(state): State<AppState>,
+    Path((index, alias_name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let actions = vec![json!({ "remove": { "index": index, "alias": alias_name } })];
+    if state.coord.is_single_node() {
+        state.engine.update_aliases(&actions)?;
+    } else {
+        state.coord.update_aliases(actions).await?;
+    }
+    Ok(es_ok(json!({ "acknowledged": true })))
 }
 
 async fn get_aliases_impl(state: AppState, pattern: &str) -> Result<Response, ApiError> {
@@ -797,7 +884,11 @@ async fn mget_impl(
     let mut docs_out = Vec::with_capacity(pairs.len());
     for (idx, id, routing) in pairs {
         state.ensure_index_action(principal.as_ref(), &idx, ActionPrivilege::Read)?;
-        match state.engine.get_doc(&idx, &id, routing.as_deref()) {
+        match state
+            .coord
+            .distributed_get_doc(&idx, &id, routing.as_deref())
+            .await
+        {
             Ok((resolved, Some(doc))) => {
                 let mut src: Value = serde_json::from_slice(&doc.source).unwrap_or(Value::Null);
                 let mut blocked = false;
@@ -828,11 +919,29 @@ async fn mget_impl(
                     }));
                 }
             }
-            _ => {
+            Ok((resolved, None)) => {
+                docs_out.push(json!({
+                    "_index": resolved,
+                    "_id": id,
+                    "found": false
+                }));
+            }
+            Err(RsError::IndexNotFound(_)) | Err(RsError::DocumentMissing { .. }) => {
                 docs_out.push(json!({
                     "_index": idx,
                     "_id": id,
                     "found": false
+                }));
+            }
+            Err(err) => {
+                docs_out.push(json!({
+                    "_index": idx,
+                    "_id": id,
+                    "error": {
+                        "type": err.es_error_type(),
+                        "reason": err.to_string(),
+                        "index": idx
+                    }
                 }));
             }
         }
@@ -1044,14 +1153,39 @@ async fn msearch_impl(
         if hdr_trim.is_empty() {
             continue;
         }
-        let body_line = lines.next().unwrap_or("{}");
-        let hdr_val: Value = serde_json::from_str(hdr_trim).unwrap_or(json!({}));
-        let target = hdr_val
-            .get("index")
-            .and_then(|v| v.as_str())
-            .or(default_index.as_deref())
-            .unwrap_or("_all")
-            .to_string();
+        let hdr_val: Value = serde_json::from_str(hdr_trim)
+            .map_err(|e| RsError::ParsingException(format!("invalid _msearch header JSON: {e}")))?;
+        let body_line = lines.next().ok_or_else(|| {
+            RsError::ParsingException("_msearch header missing search body line".into())
+        })?;
+        let target = match hdr_val.get("index") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(arr)) => {
+                let mut names = Vec::with_capacity(arr.len());
+                for elem in arr {
+                    let s = elem.as_str().ok_or_else(|| {
+                        RsError::ParsingException(
+                            "_msearch header 'index' array elements must be strings".into(),
+                        )
+                    })?;
+                    names.push(s);
+                }
+                if names.is_empty() {
+                    default_index.clone().unwrap_or_else(|| "_all".to_string())
+                } else {
+                    names.join(",")
+                }
+            }
+            Some(Value::Null) | None => {
+                default_index.clone().unwrap_or_else(|| "_all".to_string())
+            }
+            Some(_) => {
+                return Err(RsError::ParsingException(
+                    "_msearch header 'index' must be a string or array of strings".into(),
+                )
+                .into());
+            }
+        };
 
         if state.security.enabled {
             let _ = state.resolve_authorized_read_pattern(principal.as_ref(), &target)?;
@@ -1670,7 +1804,8 @@ pub async fn shrink_index(
     let new_shards = if body.is_empty() {
         1
     } else {
-        let val: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        let val: Value = serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid _shrink JSON: {e}")))?;
         val.get("settings")
             .and_then(|s| s.get("index").unwrap_or(s).get("number_of_shards"))
             .and_then(|v| v.as_u64())
@@ -1701,7 +1836,8 @@ pub async fn split_index(
     let new_shards = if body.is_empty() {
         2
     } else {
-        let val: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        let val: Value = serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid _split JSON: {e}")))?;
         val.get("settings")
             .and_then(|s| s.get("index").unwrap_or(s).get("number_of_shards"))
             .and_then(|v| v.as_u64())
@@ -2047,14 +2183,24 @@ async fn analyze_impl(
 
 // ---------- ES 7.x Legacy Typed Document Compatibility (`/{index}/{type}/{id}`) ----------
 
+fn unknown_endpoint_404(uri: &str) -> Response {
+    es_json(
+        StatusCode::NOT_FOUND,
+        json!({
+            "error": format!("no handler found for uri [{uri}]"),
+            "status": 404
+        }),
+    )
+}
+
 pub async fn legacy_post_doc(
     State(state): State<AppState>,
     Path((index, doc_type)): Path<(String, String)>,
     Query(params): Query<DocWriteParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if doc_type.starts_with('_') {
-        return Err(RsError::IllegalArgument(format!("unknown endpoint [/{index}/{doc_type}]")).into());
+    if index.starts_with('_') || doc_type.starts_with('_') {
+        return Ok(unknown_endpoint_404(&format!("/{index}/{doc_type}")));
     }
     let id = Uuid::now_v7().to_string();
     index_doc_impl(state, index, id, params, WriteOpType::Index, body).await
@@ -2066,8 +2212,8 @@ pub async fn legacy_put_doc(
     Query(params): Query<DocWriteParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if doc_type.starts_with('_') {
-        return Err(RsError::IllegalArgument(format!("unknown endpoint [/{index}/{doc_type}/{id}]")).into());
+    if index.starts_with('_') || doc_type.starts_with('_') {
+        return Ok(unknown_endpoint_404(&format!("/{index}/{doc_type}/{id}")));
     }
     let op = if params.op_type.as_deref() == Some("create") {
         WriteOpType::Create
@@ -2083,8 +2229,8 @@ pub async fn legacy_get_doc(
     Path((index, doc_type, id)): Path<(String, String, String)>,
     Query(params): Query<DocReadParams>,
 ) -> Result<Response, ApiError> {
-    if doc_type.starts_with('_') {
-        return Err(RsError::IllegalArgument(format!("unknown endpoint [/{index}/{doc_type}/{id}]")).into());
+    if index.starts_with('_') || doc_type.starts_with('_') {
+        return Ok(unknown_endpoint_404(&format!("/{index}/{doc_type}/{id}")));
     }
     get_doc(State(state), principal, Path((index, id)), Query(params)).await
 }
@@ -2095,7 +2241,7 @@ pub async fn legacy_head_doc(
     Path((index, doc_type, id)): Path<(String, String, String)>,
     Query(params): Query<DocReadParams>,
 ) -> StatusCode {
-    if doc_type.starts_with('_') {
+    if index.starts_with('_') || doc_type.starts_with('_') {
         return StatusCode::NOT_FOUND;
     }
     head_doc(State(state), principal, Path((index, id)), Query(params)).await
@@ -2106,8 +2252,8 @@ pub async fn legacy_delete_doc(
     Path((index, doc_type, id)): Path<(String, String, String)>,
     Query(params): Query<DocWriteParams>,
 ) -> Result<Response, ApiError> {
-    if doc_type.starts_with('_') {
-        return Err(RsError::IllegalArgument(format!("unknown endpoint [/{index}/{doc_type}/{id}]")).into());
+    if index.starts_with('_') || doc_type.starts_with('_') {
+        return Ok(unknown_endpoint_404(&format!("/{index}/{doc_type}/{id}")));
     }
     delete_doc(State(state), Path((index, id)), Query(params)).await
 }

@@ -106,21 +106,24 @@ fn pattern_matches(pat: &[&str], path: &[&str]) -> bool {
 }
 
 fn pattern_match_dp(pat: &[&str], path: &[&str]) -> bool {
-    if pat.is_empty() {
-        return path.is_empty();
+    let n = path.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for &p in pat {
+        let mut next = vec![false; n + 1];
+        if p == "**" {
+            next[0] = dp[0];
+            for j in 1..=n {
+                next[j] = dp[j] || next[j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                next[j] = dp[j - 1] && segment_match(p, path[j - 1]);
+            }
+        }
+        dp = next;
     }
-    if pat[0] == "**" {
-        return pattern_match_dp(&pat[1..], path)
-            || (!path.is_empty() && pattern_match_dp(pat, &path[1..]));
-    }
-    if path.is_empty() {
-        return false;
-    }
-    if segment_match(pat[0], path[0]) {
-        pattern_match_dp(&pat[1..], &path[1..])
-    } else {
-        false
-    }
+    dp[n]
 }
 
 fn pattern_could_match_prefix(pat: &[&str], prefix: &[&str]) -> bool {
@@ -175,5 +178,19 @@ mod tests {
         assert!(f2.get("took").is_none());
         assert_eq!(f2["hits"]["hits"][0]["_source"]["name"], "a");
         assert!(f2["hits"]["hits"][0]["_source"].get("secret").is_none());
+    }
+
+    #[test]
+    fn test_filter_path_dp_linear_on_repeated_double_star() {
+        let mut pat = vec!["**"; 14];
+        pat.push("never_matches");
+        let path = vec!["a"; 14];
+        let start = std::time::Instant::now();
+        assert!(!pattern_matches(&pat, &path));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "pattern_matches took {:?}, exponential backtracking detected",
+            start.elapsed()
+        );
     }
 }
