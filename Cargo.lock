@@ -2111,6 +2111,7 @@ name = "rs-cluster"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "axum-server",
  "bincode",
  "bytes",
  "chrono",
@@ -2125,6 +2126,7 @@ dependencies = [
  "rs-query",
  "rs-schema",
  "rs-storage",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2170,6 +2172,7 @@ name = "rs-protocol"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "http",
@@ -2216,11 +2219,13 @@ name = "rs-schema"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "hex",
  "jieba-rs",
  "regex",
  "rs-common",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "unicode-segmentation",
 ]
 

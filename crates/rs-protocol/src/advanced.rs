@@ -1,14 +1,17 @@
+use crate::handlers::{apply_dls_fls_to_search, parse_index_settings_json};
 use crate::state::{ApiError, AppState, es_json, es_ok, parse_refresh_param};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use rs_cluster::{IlmPhaseSpec, SnapshotRepoSpec};
 use rs_common::RsError;
 use rs_query::{SearchRequest, collect_matching_doc_ids, execute_search};
-use rs_schema::{IndexMapping, IngestPipeline, ScriptSpec, parse_duration_ms};
-use rs_security::{IndexPrivilegeRule, RoleSpec};
-use rs_storage::{BulkAction, IndexSettings, IndexTemplate, ShardWriteRequest, WriteOpType};
+use rs_schema::{IndexMapping, IngestPipeline, PipelineOutcome, ScriptSpec, parse_duration_ms};
+use rs_security::{AuthenticatedPrincipal, IndexPrivilegeRule, RoleMappingSpec, RoleSpec};
+use rs_storage::{
+    BulkAction, ComponentTemplate, IndexTemplate, ShardWriteRequest, WriteOpType,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -122,32 +125,22 @@ pub async fn put_index_template(
         .iter()
         .filter_map(|v| v.as_str().map(|s| s.to_string()))
         .collect();
-    let priority = val.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let priority = val
+        .get("priority")
+        .or_else(|| val.get("order"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let composed_of: Vec<String> = val
+        .get("composed_of")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let data_stream = val.get("data_stream").is_some();
     let tpl_section = val.get("template").unwrap_or(&val);
 
-    let settings = tpl_section.get("settings").map(|s| {
-        let idx = s.get("index").unwrap_or(s);
-        IndexSettings {
-            number_of_shards: idx
-                .get("number_of_shards")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(state.engine.config.default_shards as u64) as u32,
-            number_of_replicas: idx
-                .get("number_of_replicas")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            refresh_interval_ms: state.engine.config.refresh_interval_ms,
-            default_pipeline: idx
-                .get("default_pipeline")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            ilm_policy: idx
-                .get("lifecycle")
-                .and_then(|l| l.get("name"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-        }
-    });
+    let settings = tpl_section
+        .get("settings")
+        .map(|s| parse_index_settings_json(s, &state));
     let mappings = match tpl_section.get("mappings") {
         Some(m) => Some(IndexMapping::from_es_json(m.clone())?),
         None => None,
@@ -157,6 +150,8 @@ pub async fn put_index_template(
         name,
         index_patterns: patterns,
         priority,
+        composed_of,
+        data_stream,
         settings,
         mappings,
     })?;
@@ -194,17 +189,272 @@ pub async fn delete_index_template(
 }
 
 fn template_to_json(t: IndexTemplate) -> Value {
+    let mut inner = Map::new();
+    inner.insert("index_patterns".into(), json!(t.index_patterns));
+    inner.insert("priority".into(), json!(t.priority));
+    if !t.composed_of.is_empty() {
+        inner.insert("composed_of".into(), json!(t.composed_of));
+    }
+    if t.data_stream {
+        inner.insert("data_stream".into(), json!({}));
+    }
+    inner.insert(
+        "template".into(),
+        json!({
+            "settings": t.settings,
+            "mappings": t.mappings.map(|m| m.to_es_json())
+        }),
+    );
     json!({
         "name": t.name,
-        "index_template": {
-            "index_patterns": t.index_patterns,
-            "priority": t.priority,
-            "template": {
+        "index_template": Value::Object(inner)
+    })
+}
+
+// ==================== Component Templates & Legacy /_template ====================
+
+pub async fn put_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = serde_json::from_slice(&body)
+        .map_err(|e| RsError::ParsingException(format!("invalid component template JSON: {e}")))?;
+    let tpl_section = val.get("template").unwrap_or(&val);
+    let settings = tpl_section
+        .get("settings")
+        .map(|s| parse_index_settings_json(s, &state));
+    let mappings = match tpl_section.get("mappings") {
+        Some(m) => Some(IndexMapping::from_es_json(m.clone())?),
+        None => None,
+    };
+    state.engine.put_component_template(ComponentTemplate {
+        name,
+        settings,
+        mappings,
+    })?;
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn get_component_templates_all(State(state): State<AppState>) -> Response {
+    let list: Vec<Value> = state
+        .engine
+        .list_component_templates()
+        .into_iter()
+        .map(|ct| {
+            json!({
+                "name": ct.name,
+                "component_template": {
+                    "template": {
+                        "settings": ct.settings,
+                        "mappings": ct.mappings.map(|m| m.to_es_json())
+                    }
+                }
+            })
+        })
+        .collect();
+    es_ok(json!({ "component_templates": list }))
+}
+
+pub async fn get_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let ct = state.engine.get_component_template(&name).ok_or_else(|| {
+        RsError::IndexNotFound(format!("component template [{name}] not found"))
+    })?;
+    Ok(es_ok(json!({
+        "component_templates": [{
+            "name": ct.name,
+            "component_template": {
+                "template": {
+                    "settings": ct.settings,
+                    "mappings": ct.mappings.map(|m| m.to_es_json())
+                }
+            }
+        }]
+    })))
+}
+
+pub async fn delete_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    if !state.engine.delete_component_template(&name)? {
+        return Err(RsError::IndexNotFound(format!("component template [{name}] not found")).into());
+    }
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn get_legacy_templates_all(State(state): State<AppState>) -> Response {
+    let mut map = Map::new();
+    for t in state.engine.list_index_templates() {
+        map.insert(
+            t.name.clone(),
+            json!({
+                "order": t.priority,
+                "index_patterns": t.index_patterns,
                 "settings": t.settings,
                 "mappings": t.mappings.map(|m| m.to_es_json())
-            }
-        }
+            }),
+        );
+    }
+    es_ok(Value::Object(map))
+}
+
+pub async fn get_legacy_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let t = state
+        .engine
+        .get_index_template(&name)
+        .ok_or_else(|| RsError::IndexNotFound(format!("template [{name}] not found")))?;
+    let mut map = Map::new();
+    map.insert(
+        t.name,
+        json!({
+            "order": t.priority,
+            "index_patterns": t.index_patterns,
+            "settings": t.settings,
+            "mappings": t.mappings.map(|m| m.to_es_json())
+        }),
+    );
+    Ok(es_ok(Value::Object(map)))
+}
+
+// ==================== Data Streams (`/_data_stream/*`) ====================
+
+pub async fn put_data_stream(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    state.engine.create_data_stream(&name)?;
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn get_data_streams_all(State(state): State<AppState>) -> Response {
+    let list: Vec<Value> = state
+        .engine
+        .get_data_streams(None)
+        .into_iter()
+        .map(data_stream_to_json)
+        .collect();
+    es_ok(json!({ "data_streams": list }))
+}
+
+pub async fn get_data_stream(
+    State(state): State<AppState>,
+    Path(pattern): Path<String>,
+) -> Result<Response, ApiError> {
+    let found = state.engine.get_data_streams(Some(&pattern));
+    if found.is_empty() && !pattern.contains('*') {
+        return Err(RsError::IndexNotFound(format!("data stream [{pattern}] not found")).into());
+    }
+    let list: Vec<Value> = found.into_iter().map(data_stream_to_json).collect();
+    Ok(es_ok(json!({ "data_streams": list })))
+}
+
+pub async fn delete_data_stream(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    if !state.engine.delete_data_stream(&name)? {
+        return Err(RsError::IndexNotFound(format!("data stream [{name}] not found")).into());
+    }
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn rollover_data_stream(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let (old_idx, new_idx) = state.engine.rollover_data_stream(&name)?;
+    Ok(es_ok(json!({
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "old_index": old_idx,
+        "new_index": new_idx,
+        "rolled_over": true,
+        "dry_run": false,
+        "conditions": {}
+    })))
+}
+
+fn data_stream_to_json(ds: rs_storage::DataStreamMeta) -> Value {
+    let indices: Vec<Value> = ds
+        .indices
+        .iter()
+        .map(|name| json!({ "index_name": name }))
+        .collect();
+    json!({
+        "name": ds.name,
+        "timestamp_field": { "name": ds.timestamp_field },
+        "indices": indices,
+        "generation": ds.generation,
+        "status": "GREEN",
+        "hidden": false
     })
+}
+
+// ==================== Stored Scripts (`/_scripts/{id}`) ====================
+
+pub async fn put_script(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = serde_json::from_slice(&body)
+        .map_err(|e| RsError::ParsingException(format!("invalid script JSON: {e}")))?;
+    let sc_obj = val.get("script").unwrap_or(&val);
+    let source = sc_obj
+        .get("source")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| RsError::ParsingException("stored script missing 'script.source'".into()))?
+        .to_string();
+    let lang = sc_obj
+        .get("lang")
+        .and_then(|v| v.as_str())
+        .unwrap_or("painless")
+        .to_string();
+    let spec = ScriptSpec {
+        source,
+        id: Some(id.clone()),
+        lang: Some(lang),
+        params: Map::new(),
+    };
+    state.engine.put_script(id, spec)?;
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn get_script(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    match state.engine.get_script(&id) {
+        Some(spec) => Ok(es_ok(json!({
+            "_id": id,
+            "found": true,
+            "script": {
+                "lang": spec.lang.unwrap_or_else(|| "painless".into()),
+                "source": spec.source
+            }
+        }))),
+        None => Ok(es_json(
+            StatusCode::NOT_FOUND,
+            json!({ "_id": id, "found": false }),
+        )),
+    }
+}
+
+pub async fn delete_script(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    if !state.engine.delete_script(&id)? {
+        return Err(RsError::IndexNotFound(format!("stored script [{id}] not found")).into());
+    }
+    Ok(es_ok(json!({ "acknowledged": true })))
 }
 
 // ==================== Ingest Pipelines ====================
@@ -266,8 +516,13 @@ pub async fn simulate_pipeline(
     let mut results = Vec::with_capacity(docs.len());
     for d in docs {
         let mut src = d.get("_source").cloned().unwrap_or(d);
-        pipe.apply(&mut src)?;
-        results.push(json!({ "doc": { "_source": src } }));
+        let outcome = pipe.apply_with_resolver(&mut src, &|nested_id| {
+            state.engine.get_pipeline(nested_id)
+        })?;
+        match outcome {
+            PipelineOutcome::Keep => results.push(json!({ "doc": { "_source": src } })),
+            PipelineOutcome::Dropped => results.push(json!({ "doc": Value::Null })),
+        }
     }
     Ok(es_ok(json!({ "docs": results })))
 }
@@ -277,6 +532,7 @@ pub async fn simulate_pipeline(
 #[derive(Debug, Deserialize, Default)]
 pub struct RefreshParam {
     pub refresh: Option<String>,
+    pub wait_for_completion: Option<bool>,
 }
 
 pub async fn update_by_query(
@@ -294,10 +550,54 @@ pub async fn update_by_query(
     };
     let req = SearchRequest::from_es_json(&val)?;
     let script = match val.get("script") {
-        Some(s) => Some(ScriptSpec::from_es_json(s)?),
+        Some(s) => Some(state.engine.resolve_script(ScriptSpec::from_es_json(s)?)?),
         None => None,
     };
     let refresh = parse_refresh_param(params.refresh.as_deref());
+    if params.wait_for_completion == Some(false) {
+        let tid = state.coord.tasks.start_task(
+            "indices:data/write/update/byquery",
+            &format!("update-by-query [{pattern}]"),
+            true,
+        );
+        let st = state.clone();
+        let tid_bg = tid.clone();
+        let pat_bg = pattern.clone();
+        tokio::spawn(async move {
+            let res: Result<Value, RsError> = async {
+                let indices = st.engine.resolve_indices(&pat_bg)?;
+                let matched = collect_matching_doc_ids(&indices, &req.query, req.now_ms);
+                let total = matched.len();
+                let mut updated = 0usize;
+                for (idx, id) in matched {
+                    if let Some(ref sc) = script {
+                        st.engine
+                            .script_update_doc(&idx, id, sc.clone(), None, None, None, None, false)?;
+                        updated += 1;
+                    }
+                }
+                if refresh {
+                    let _ = st.coord.distributed_refresh(Some(&pat_bg)).await;
+                }
+                Ok(json!({
+                    "took": start.elapsed().as_millis() as u64,
+                    "timed_out": false,
+                    "total": total,
+                    "updated": updated,
+                    "batches": 1,
+                    "version_conflicts": 0,
+                    "noops": 0,
+                    "failures": []
+                }))
+            }
+            .await;
+            match res {
+                Ok(v) => st.coord.tasks.complete_task(&tid_bg, v),
+                Err(e) => st.coord.tasks.fail_task(&tid_bg, e.to_string()),
+            }
+        });
+        return Ok(es_ok(json!({ "task": tid })));
+    }
     let indices = state.engine.resolve_indices(&pattern)?;
     let matched = collect_matching_doc_ids(&indices, &req.query, req.now_ms);
     let total = matched.len();
@@ -350,7 +650,7 @@ pub async fn reindex(
         .and_then(|d| d.get("pipeline"))
         .and_then(|v| v.as_str());
     let script = match val.get("script") {
-        Some(s) => Some(ScriptSpec::from_es_json(s)?),
+        Some(s) => Some(state.engine.resolve_script(ScriptSpec::from_es_json(s)?)?),
         None => None,
     };
 
@@ -363,6 +663,72 @@ pub async fn reindex(
         search_req.query = rs_query::dsl::parse_query(q)?;
     }
 
+    if params.wait_for_completion == Some(false) {
+        let tid = state.coord.tasks.start_task(
+            "indices:data/write/reindex",
+            &format!("reindex from [{src_index}] to [{dest_index}]"),
+            true,
+        );
+        let st = state.clone();
+        let tid_bg = tid.clone();
+        let src_s = src_index.to_string();
+        let dest_s = dest_index.to_string();
+        let pipe_s = dest_pipeline.map(|s| s.to_string());
+        let refresh = parse_refresh_param(params.refresh.as_deref()) || true;
+        tokio::spawn(async move {
+            let res: Result<Value, RsError> = async {
+                let src_indices = st.engine.resolve_indices(&src_s)?;
+                let resp = execute_search(&src_indices, &search_req)?;
+                let mut actions = Vec::with_capacity(resp.hits.len());
+                for hit in resp.hits {
+                    let Some(mut src_val) = hit.source else {
+                        continue;
+                    };
+                    if let Some(ref sc) = script {
+                        rs_schema::execute_doc_script(&mut src_val, sc)?;
+                    }
+                    let raw = serde_json::to_vec(&src_val)?;
+                    let Some(final_raw) =
+                        st.engine.apply_ingest_pipeline(&dest_s, pipe_s.as_deref(), raw)?
+                    else {
+                        continue;
+                    };
+                    actions.push(BulkAction {
+                        index: dest_s.clone(),
+                        id: hit.id.clone(),
+                        routing: None,
+                        request: ShardWriteRequest::Put {
+                            id: hit.id,
+                            source: final_raw,
+                            op_type: WriteOpType::Index,
+                            if_seq_no: None,
+                            if_primary_term: None,
+                        },
+                    });
+                }
+                let total = actions.len();
+                let results = st.coord.distributed_bulk(actions, refresh).await?;
+                let created = results.iter().filter(|r| r.outcome.is_ok()).count();
+                Ok(json!({
+                    "took": start.elapsed().as_millis() as u64,
+                    "timed_out": false,
+                    "total": total,
+                    "created": created,
+                    "updated": 0,
+                    "deleted": 0,
+                    "batches": 1,
+                    "failures": []
+                }))
+            }
+            .await;
+            match res {
+                Ok(v) => st.coord.tasks.complete_task(&tid_bg, v),
+                Err(e) => st.coord.tasks.fail_task(&tid_bg, e.to_string()),
+            }
+        });
+        return Ok(es_ok(json!({ "task": tid })));
+    }
+
     let src_indices = state.engine.resolve_indices(src_index)?;
     let resp = execute_search(&src_indices, &search_req)?;
     let mut actions = Vec::with_capacity(resp.hits.len());
@@ -373,19 +739,20 @@ pub async fn reindex(
         if let Some(ref sc) = script {
             rs_schema::execute_doc_script(&mut src_val, sc)?;
         }
-        let mut raw = serde_json::to_vec(&src_val)?;
-        if let Some(pipe) = dest_pipeline {
-            raw = state
-                .engine
-                .apply_ingest_pipeline(dest_index, Some(pipe), raw)?;
-        }
+        let raw = serde_json::to_vec(&src_val)?;
+        let Some(final_raw) = state
+            .engine
+            .apply_ingest_pipeline(dest_index, dest_pipeline, raw)?
+        else {
+            continue;
+        };
         actions.push(BulkAction {
             index: dest_index.to_string(),
             id: hit.id.clone(),
             routing: None,
             request: ShardWriteRequest::Put {
                 id: hit.id,
-                source: raw,
+                source: final_raw,
                 op_type: WriteOpType::Index,
                 if_seq_no: None,
                 if_primary_term: None,
@@ -464,9 +831,59 @@ pub async fn delete_ilm_policy(
 
 pub async fn ilm_status(State(state): State<AppState>) -> Response {
     es_ok(json!({
-        "operation_mode": "RUNNING",
+        "operation_mode": state.coord.ilm.operation_mode(),
         "indices": state.coord.ilm.index_states()
     }))
+}
+
+pub async fn ilm_start(State(state): State<AppState>) -> Result<Response, ApiError> {
+    state.coord.ilm.start()?;
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn ilm_stop(State(state): State<AppState>) -> Result<Response, ApiError> {
+    state.coord.ilm.stop()?;
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn ilm_explain_all(State(state): State<AppState>) -> Response {
+    es_ok(state.coord.ilm.explain(&state.engine, "_all"))
+}
+
+pub async fn ilm_explain_index(
+    State(state): State<AppState>,
+    Path(pattern): Path<String>,
+) -> Response {
+    es_ok(state.coord.ilm.explain(&state.engine, &pattern))
+}
+
+pub async fn ilm_move(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = serde_json::from_slice(&body)
+        .map_err(|e| RsError::ParsingException(format!("invalid ILM move JSON: {e}")))?;
+    let next_phase = val
+        .get("next_step")
+        .and_then(|s| s.get("phase"))
+        .or_else(|| val.get("phase"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| RsError::ParsingException("ILM move missing 'next_step.phase'".into()))?;
+    state
+        .coord
+        .ilm
+        .move_to_step(&state.engine, state.coord.cold_store.as_ref(), &index, next_phase)
+        .await?;
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn ilm_retry(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+) -> Result<Response, ApiError> {
+    state.coord.ilm.retry(&index)?;
+    Ok(es_ok(json!({ "acknowledged": true })))
 }
 
 pub async fn rollover_alias(
@@ -491,6 +908,14 @@ async fn rollover_impl(
     new_idx: Option<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    if state
+        .engine
+        .get_data_streams(Some(&alias))
+        .iter()
+        .any(|ds| ds.name == alias)
+    {
+        return rollover_data_stream(State(state), Path(alias)).await;
+    }
     let val: Value = if body.is_empty() {
         json!({})
     } else {
@@ -826,4 +1251,329 @@ pub async fn delete_api_key(
         "previously_invalidated_api_keys": [],
         "error_count": 0
     })))
+}
+
+pub async fn change_security_password(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = serde_json::from_slice(&body)
+        .map_err(|e| RsError::ParsingException(format!("invalid password JSON: {e}")))?;
+    let password = val
+        .get("password")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| RsError::ParsingException("change password missing 'password'".into()))?;
+    if !state.security.change_password(&username, password)? {
+        return Err(RsError::IndexNotFound(format!("user [{username}] not found")).into());
+    }
+    Ok(es_ok(json!({ "acknowledged": true })))
+}
+
+pub async fn put_role_mapping(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = serde_json::from_slice(&body)
+        .map_err(|e| RsError::ParsingException(format!("invalid role_mapping JSON: {e}")))?;
+    let roles: Vec<String> = val
+        .get("roles")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let rules = val.get("rules").cloned().unwrap_or(json!({}));
+    let created = state.security.upsert_role_mapping(RoleMappingSpec {
+        name,
+        enabled,
+        roles,
+        rules,
+    })?;
+    Ok(es_ok(json!({ "role_mapping": { "created": created } })))
+}
+
+pub async fn get_role_mappings(State(state): State<AppState>) -> Response {
+    let mut map = Map::new();
+    for rm in state.security.list_role_mappings() {
+        map.insert(
+            rm.name.clone(),
+            json!({
+                "enabled": rm.enabled,
+                "roles": rm.roles,
+                "rules": rm.rules
+            }),
+        );
+    }
+    es_ok(Value::Object(map))
+}
+
+pub async fn delete_role_mapping(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let found = state.security.delete_role_mapping(&name)?;
+    Ok(es_json(
+        if found { StatusCode::OK } else { StatusCode::NOT_FOUND },
+        json!({ "found": found }),
+    ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AuditQueryParams {
+    pub limit: Option<usize>,
+}
+
+pub async fn get_security_audit(
+    State(state): State<AppState>,
+    Query(params): Query<AuditQueryParams>,
+) -> Response {
+    let events = state.security.recent_audit_events(params.limit.unwrap_or(100));
+    es_ok(json!({ "events": events }))
+}
+
+// ==================== Cluster Ops (Settings, Allocation Explain, Reroute) ====================
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ClusterSettingsParams {
+    pub include_defaults: Option<bool>,
+}
+
+pub async fn get_cluster_settings(
+    State(state): State<AppState>,
+    Query(params): Query<ClusterSettingsParams>,
+) -> Response {
+    es_ok(
+        state
+            .coord
+            .get_cluster_settings(params.include_defaults.unwrap_or(false)),
+    )
+}
+
+pub async fn put_cluster_settings(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = serde_json::from_slice(&body)
+        .map_err(|e| RsError::ParsingException(format!("invalid cluster settings JSON: {e}")))?;
+    let persistent: BTreeMap<String, Value> = val
+        .get("persistent")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let transient: BTreeMap<String, Value> = val
+        .get("transient")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let resp = state
+        .coord
+        .update_cluster_settings(persistent, transient)
+        .await?;
+    Ok(es_ok(resp))
+}
+
+pub async fn cluster_allocation_explain(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid allocation explain JSON: {e}")))?
+    };
+    let index = if let Some(i) = val.get("index").and_then(|v| v.as_str()) {
+        i.to_string()
+    } else {
+        state
+            .engine
+            .all_index_stats()
+            .first()
+            .map(|s| s.name.clone())
+            .ok_or_else(|| RsError::IllegalArgument("no index available to explain".into()))?
+    };
+    let shard = val.get("shard").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let primary = val.get("primary").and_then(|v| v.as_bool()).unwrap_or(true);
+    Ok(es_ok(state.coord.allocation_explain(&index, shard, primary)?))
+}
+
+pub async fn cluster_reroute(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let val: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid reroute JSON: {e}")))?
+    };
+    if let Some(cmds) = val.get("commands").and_then(|v| v.as_array()) {
+        if !cmds.is_empty() {
+            let resp = state.coord.reroute(cmds).await?;
+            return Ok(es_ok(resp));
+        }
+    }
+    let moved = state.coord.rebalance_shards().await?;
+    Ok(es_ok(json!({ "acknowledged": true, "rebalanced_shards": moved })))
+}
+
+// ==================== Tasks & Async Search (`/_tasks`, `/_async_search`) ====================
+
+pub async fn list_tasks(State(state): State<AppState>) -> Response {
+    let tasks = state.coord.tasks.list_tasks(true);
+    let mut node_tasks = Map::new();
+    for t in tasks {
+        node_tasks.insert(t.id.clone(), t.to_es_task_json());
+    }
+    let node_key = format!("node-{}", state.coord.node_id);
+    let mut nodes_map = Map::new();
+    nodes_map.insert(
+        node_key,
+        json!({
+            "name": state.coord.self_desc.node_name,
+            "transport_address": state.coord.self_desc.transport_addr,
+            "tasks": Value::Object(node_tasks)
+        }),
+    );
+    es_ok(json!({ "nodes": Value::Object(nodes_map) }))
+}
+
+pub async fn get_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let rec = state
+        .coord
+        .tasks
+        .get_task(&id)
+        .ok_or_else(|| RsError::IndexNotFound(format!("task [{id}] not found")))?;
+    Ok(es_ok(rec.to_es_get_json()))
+}
+
+pub async fn cancel_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let rec = state
+        .coord
+        .tasks
+        .cancel_task(&id)
+        .ok_or_else(|| RsError::IndexNotFound(format!("task [{id}] not found")))?;
+    Ok(es_ok(json!({ "cancelled": rec.cancelled, "task": rec.to_es_task_json() })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AsyncSearchParams {
+    pub keep_alive: Option<String>,
+    pub wait_for_completion_timeout: Option<String>,
+}
+
+pub async fn async_search_root(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    Query(params): Query<AsyncSearchParams>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    async_search_impl(state, principal.map(|e| e.0), "_all".into(), params, body).await
+}
+
+pub async fn async_search_index(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    Path(pattern): Path<String>,
+    Query(params): Query<AsyncSearchParams>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    async_search_impl(state, principal.map(|e| e.0), pattern, params, body).await
+}
+
+async fn async_search_impl(
+    state: AppState,
+    principal: Option<AuthenticatedPrincipal>,
+    pattern: String,
+    params: AsyncSearchParams,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let body_json: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| RsError::ParsingException(format!("invalid _async_search JSON: {e}")))?
+    };
+    let mut req = SearchRequest::from_es_json(&body_json)?;
+    if let Some(ref p) = principal {
+        apply_dls_fls_to_search(&state, p, &pattern, &mut req)?;
+    }
+    let keep_ms = params
+        .keep_alive
+        .as_deref()
+        .and_then(parse_duration_ms)
+        .unwrap_or(5 * 60_000);
+    let wait_ms = params
+        .wait_for_completion_timeout
+        .as_deref()
+        .and_then(parse_duration_ms)
+        .unwrap_or(1_000)
+        .max(0) as u64;
+
+    let id = state.coord.tasks.start_async_search(keep_ms);
+    let st = state.clone();
+    let id_bg = id.clone();
+    let jh = tokio::spawn(async move {
+        match st.coord.distributed_search(&pattern, req).await {
+            Ok(resp) => st.coord.tasks.complete_async_search(&id_bg, resp.to_es_json()),
+            Err(e) => st.coord.tasks.fail_async_search(&id_bg, e.to_string()),
+        }
+    });
+
+    if wait_ms > 0 {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), jh).await;
+    }
+    let rec = state
+        .coord
+        .tasks
+        .get_async_search(&id)
+        .ok_or_else(|| RsError::Internal("async search record disappeared".into()))?;
+    Ok(es_ok(rec.to_es_json()))
+}
+
+pub async fn get_async_search(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let rec = state
+        .coord
+        .tasks
+        .get_async_search(&id)
+        .ok_or_else(|| RsError::IndexNotFound(format!("async search [{id}] not found")))?;
+    Ok(es_ok(rec.to_es_json()))
+}
+
+pub async fn async_search_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let rec = state
+        .coord
+        .tasks
+        .get_async_search(&id)
+        .ok_or_else(|| RsError::IndexNotFound(format!("async search [{id}] not found")))?;
+    Ok(es_ok(json!({
+        "id": rec.id,
+        "is_running": rec.is_running,
+        "is_partial": rec.is_partial,
+        "start_time_in_millis": rec.start_time_in_millis,
+        "expiration_time_in_millis": rec.expiration_time_in_millis
+    })))
+}
+
+pub async fn delete_async_search(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    if !state.coord.tasks.delete_async_search(&id) {
+        return Err(RsError::IndexNotFound(format!("async search [{id}] not found")).into());
+    }
+    Ok(es_ok(json!({ "acknowledged": true })))
 }

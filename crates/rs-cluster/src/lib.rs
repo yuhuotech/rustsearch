@@ -3,9 +3,13 @@ pub mod coordinator;
 pub mod ilm;
 pub mod raft;
 pub mod snapshot;
+pub mod tasks;
 pub mod transport;
 
-pub use cold_store::{ColdCacheStats, ColdSegmentCache, ObjectStore, archive_shard_segments_to_cold};
+pub use cold_store::{
+    ColdCacheStats, ColdSegmentCache, ColdStoreFetcher, ObjectStore,
+    archive_and_offload_shard_segments, archive_shard_segments_to_cold,
+};
 pub use coordinator::ClusterCoordinator;
 pub use ilm::{IlmIndexState, IlmManager, IlmPhaseSpec, IlmPolicy};
 pub use raft::{
@@ -13,3 +17,4 @@ pub use raft::{
     RsRaft, ShardAssignment,
 };
 pub use snapshot::{SnapshotManager, SnapshotRecord, SnapshotRepoSpec};
+pub use tasks::{AsyncSearchRecord, TaskManager, TaskRecord};

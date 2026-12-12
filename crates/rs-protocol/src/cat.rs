@@ -3,12 +3,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
+use std::cmp::Ordering;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct CatParams {
     pub format: Option<String>,
     pub v: Option<String>,
+    pub h: Option<String>,
+    pub s: Option<String>,
 }
 
 impl CatParams {
@@ -36,9 +39,95 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
-fn text_table(headers: &[&str], rows: Vec<Vec<String>>, show_header: bool) -> Response {
+/// Unified `_cat/*` renderer supporting `?s=col[:asc|desc],...` sorting, `?h=col1,col2` projection,
+/// `?format=json` JSON array output, and aligned plain-text table output (`?v`).
+fn render_cat_table(all_headers: &[&str], mut rows: Vec<Vec<String>>, params: &CatParams) -> Response {
+    // 1. Apply `?s=` multi-column sorting
+    if let Some(sort_spec) = &params.s {
+        let sort_keys: Vec<(usize, bool)> = sort_spec
+            .split(',')
+            .filter_map(|part| {
+                let t = part.trim();
+                if t.is_empty() {
+                    return None;
+                }
+                let (col, desc) = match t.split_once(':') {
+                    Some((c, o)) => (c.trim(), o.trim().eq_ignore_ascii_case("desc")),
+                    None => (t, false),
+                };
+                let idx = all_headers
+                    .iter()
+                    .position(|h| h.eq_ignore_ascii_case(col))?;
+                Some((idx, desc))
+            })
+            .collect();
+        if !sort_keys.is_empty() {
+            rows.sort_by(|a, b| {
+                for &(idx, desc) in &sort_keys {
+                    let av = a.get(idx).map(|s| s.as_str()).unwrap_or("");
+                    let bv = b.get(idx).map(|s| s.as_str()).unwrap_or("");
+                    let ord = match (av.parse::<f64>(), bv.parse::<f64>()) {
+                        (Ok(an), Ok(bn)) => an.partial_cmp(&bn).unwrap_or(Ordering::Equal),
+                        _ => av.cmp(bv),
+                    };
+                    if ord != Ordering::Equal {
+                        return if desc { ord.reverse() } else { ord };
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+    }
+
+    // 2. Apply `?h=` column projection
+    let selected_indices: Vec<usize> = if let Some(h_spec) = &params.h {
+        let idxs: Vec<usize> = h_spec
+            .split(',')
+            .filter_map(|col| {
+                let c = col.trim();
+                all_headers.iter().position(|h| h.eq_ignore_ascii_case(c))
+            })
+            .collect();
+        if idxs.is_empty() {
+            (0..all_headers.len()).collect()
+        } else {
+            idxs
+        }
+    } else {
+        (0..all_headers.len()).collect()
+    };
+
+    let headers: Vec<&str> = selected_indices.iter().map(|&i| all_headers[i]).collect();
+
+    if params.is_json() {
+        let arr: Vec<Value> = rows
+            .into_iter()
+            .map(|row| {
+                let mut m = Map::new();
+                for (&h, &idx) in headers.iter().zip(selected_indices.iter()) {
+                    m.insert(
+                        h.to_string(),
+                        Value::String(row.get(idx).cloned().unwrap_or_default()),
+                    );
+                }
+                Value::Object(m)
+            })
+            .collect();
+        return es_ok(Value::Array(arr));
+    }
+
+    let proj_rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|row| {
+            selected_indices
+                .iter()
+                .map(|&i| row.get(i).cloned().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-    for row in &rows {
+    for row in &proj_rows {
         for (i, cell) in row.iter().enumerate() {
             if i < widths.len() {
                 widths[i] = widths[i].max(cell.len());
@@ -47,7 +136,7 @@ fn text_table(headers: &[&str], rows: Vec<Vec<String>>, show_header: bool) -> Re
     }
 
     let mut out = String::new();
-    if show_header {
+    if params.show_header() {
         for (i, h) in headers.iter().enumerate() {
             if i > 0 {
                 out.push(' ');
@@ -56,7 +145,7 @@ fn text_table(headers: &[&str], rows: Vec<Vec<String>>, show_header: bool) -> Re
         }
         out.push('\n');
     }
-    for row in rows {
+    for row in proj_rows {
         for (i, cell) in row.iter().enumerate() {
             if i > 0 {
                 out.push(' ');
@@ -97,37 +186,16 @@ async fn cat_indices_impl(
     let handles = state
         .engine
         .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
-    let stats: Vec<_> = handles.iter().map(|h| h.stats()).collect();
-
-    if params.is_json() {
-        let arr: Vec<Value> = stats
-            .iter()
-            .map(|s| {
-                json!({
-                    "health": "green",
-                    "status": "open",
-                    "index": s.name,
-                    "uuid": s.uuid,
-                    "pri": s.number_of_shards.to_string(),
-                    "rep": s.number_of_replicas.to_string(),
-                    "docs.count": s.live_docs.to_string(),
-                    "docs.deleted": s.deleted_docs.to_string(),
-                    "store.size": format_bytes(s.disk_size_bytes),
-                    "pri.store.size": format_bytes(s.disk_size_bytes)
-                })
-            })
-            .collect();
-        return Ok(es_ok(Value::Array(arr)));
-    }
-
-    let rows: Vec<Vec<String>> = stats
+    let rows: Vec<Vec<String>> = handles
         .iter()
-        .map(|s| {
+        .map(|h| {
+            let s = h.stats();
+            let status = if h.settings.read().closed { "close" } else { "open" };
             vec![
                 "green".into(),
-                "open".into(),
-                s.name.clone(),
-                s.uuid.clone(),
+                status.into(),
+                s.name,
+                s.uuid,
                 s.number_of_shards.to_string(),
                 s.number_of_replicas.to_string(),
                 s.live_docs.to_string(),
@@ -137,7 +205,7 @@ async fn cat_indices_impl(
             ]
         })
         .collect();
-    Ok(text_table(
+    Ok(render_cat_table(
         &[
             "health",
             "status",
@@ -151,7 +219,7 @@ async fn cat_indices_impl(
             "pri.store.size",
         ],
         rows,
-        params.show_header(),
+        &params,
     ))
 }
 
@@ -161,25 +229,10 @@ pub async fn cat_health(
 ) -> Result<Response, ApiError> {
     let stats = state.engine.all_index_stats();
     let total_shards: usize = stats.iter().map(|s| s.shards.len()).sum();
+    let node_count = state.coord.cluster_nodes().len();
     let now = chrono::Utc::now();
 
-    if params.is_json() {
-        return Ok(es_ok(json!([{
-            "epoch": now.timestamp().to_string(),
-            "timestamp": now.format("%H:%M:%S").to_string(),
-            "cluster": state.engine.config.cluster_name,
-            "status": "green",
-            "node.total": "1",
-            "node.data": "1",
-            "shards": total_shards.to_string(),
-            "pri": total_shards.to_string(),
-            "relo": "0",
-            "init": "0",
-            "unassign": "0"
-        }])));
-    }
-
-    Ok(text_table(
+    Ok(render_cat_table(
         &[
             "epoch",
             "timestamp",
@@ -198,15 +251,15 @@ pub async fn cat_health(
             now.format("%H:%M:%S").to_string(),
             state.engine.config.cluster_name.clone(),
             "green".into(),
-            "1".into(),
-            "1".into(),
+            node_count.to_string(),
+            node_count.to_string(),
             total_shards.to_string(),
             total_shards.to_string(),
             "0".into(),
             "0".into(),
             "0".into(),
         ]],
-        params.show_header(),
+        &params,
     ))
 }
 
@@ -233,29 +286,18 @@ async fn cat_shards_impl(
     let handles = state
         .engine
         .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
+    let sm = state.coord.store.state_snapshot();
     let node_name = &state.engine.config.node_name;
-
-    if params.is_json() {
-        let mut arr = Vec::new();
-        for h in handles {
-            for s in h.stats().shards {
-                arr.push(json!({
-                    "index": h.name,
-                    "shard": s.shard_id.to_string(),
-                    "prirep": "p",
-                    "state": "STARTED",
-                    "docs": s.live_docs.to_string(),
-                    "store": format_bytes(s.disk_size_bytes),
-                    "node": node_name
-                }));
-            }
-        }
-        return Ok(es_ok(Value::Array(arr)));
-    }
-
     let mut rows = Vec::new();
     for h in handles {
         for s in h.stats().shards {
+            let p_name = sm
+                .shard_routing
+                .get(&h.name)
+                .and_then(|m| m.get(&s.shard_id))
+                .and_then(|a| sm.nodes.get(&a.primary_node))
+                .map(|d| d.node_name.as_str())
+                .unwrap_or(node_name.as_str());
             rows.push(vec![
                 h.name.clone(),
                 s.shard_id.to_string(),
@@ -263,14 +305,14 @@ async fn cat_shards_impl(
                 "STARTED".into(),
                 s.live_docs.to_string(),
                 format_bytes(s.disk_size_bytes),
-                node_name.clone(),
+                p_name.to_string(),
             ]);
         }
     }
-    Ok(text_table(
+    Ok(render_cat_table(
         &["index", "shard", "prirep", "state", "docs", "store", "node"],
         rows,
-        params.show_header(),
+        &params,
     ))
 }
 
@@ -299,22 +341,14 @@ async fn cat_count_impl(
         .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
     let total: u64 = handles.iter().map(|h| h.stats().live_docs).sum();
     let now = chrono::Utc::now();
-
-    if params.is_json() {
-        return Ok(es_ok(json!([{
-            "epoch": now.timestamp().to_string(),
-            "timestamp": now.format("%H:%M:%S").to_string(),
-            "count": total.to_string()
-        }])));
-    }
-    Ok(text_table(
+    Ok(render_cat_table(
         &["epoch", "timestamp", "count"],
         vec![vec![
             now.timestamp().to_string(),
             now.format("%H:%M:%S").to_string(),
             total.to_string(),
         ]],
-        params.show_header(),
+        &params,
     ))
 }
 
@@ -323,22 +357,17 @@ pub async fn cat_aliases(
     Query(params): Query<CatParams>,
 ) -> Result<Response, ApiError> {
     let stats = state.engine.all_index_stats();
-    if params.is_json() {
-        let mut arr = Vec::new();
-        for s in stats {
-            for a in s.aliases {
-                arr.push(json!({ "alias": a, "index": s.name }));
-            }
-        }
-        return Ok(es_ok(Value::Array(arr)));
-    }
     let mut rows = Vec::new();
     for s in stats {
         for a in s.aliases {
-            rows.push(vec![a, s.name.clone()]);
+            rows.push(vec![a, s.name.clone(), "-".into(), "-".into(), "-".into()]);
         }
     }
-    Ok(text_table(&["alias", "index"], rows, params.show_header()))
+    Ok(render_cat_table(
+        &["alias", "index", "filter", "routing.index", "routing.search"],
+        rows,
+        &params,
+    ))
 }
 
 pub async fn cat_nodes(
@@ -347,20 +376,6 @@ pub async fn cat_nodes(
 ) -> Result<Response, ApiError> {
     let nodes = state.coord.cluster_nodes();
     let leader_id = state.coord.current_leader_id();
-    if params.is_json() {
-        let arr: Vec<Value> = nodes
-            .iter()
-            .map(|n| {
-                json!({
-                    "ip": n.http_addr,
-                    "node.role": n.roles.join(","),
-                    "master": if leader_id == Some(n.node_id) { "*" } else { "-" },
-                    "name": n.node_name
-                })
-            })
-            .collect();
-        return Ok(es_ok(Value::Array(arr)));
-    }
     let rows: Vec<Vec<String>> = nodes
         .iter()
         .map(|n| {
@@ -376,9 +391,371 @@ pub async fn cat_nodes(
             ]
         })
         .collect();
-    Ok(text_table(
+    Ok(render_cat_table(
         &["ip", "node.role", "master", "name"],
         rows,
-        params.show_header(),
+        &params,
+    ))
+}
+
+pub async fn cat_master(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    let nodes = state.coord.cluster_nodes();
+    let leader_id = state.coord.current_leader_id().unwrap_or(state.coord.node_id);
+    let master = nodes
+        .iter()
+        .find(|n| n.node_id == leader_id)
+        .unwrap_or(&state.coord.self_desc);
+    Ok(render_cat_table(
+        &["id", "host", "ip", "node"],
+        vec![vec![
+            format!("node-{}", master.node_id),
+            master.http_addr.clone(),
+            master.http_addr.clone(),
+            master.node_name.clone(),
+        ]],
+        &params,
+    ))
+}
+
+pub async fn cat_allocation(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    let nodes = state.coord.cluster_nodes();
+    let sm = state.coord.store.state_snapshot();
+    let stats = state.engine.all_index_stats();
+    let total_disk: u64 = stats.iter().map(|s| s.disk_size_bytes).sum();
+    let mut rows = Vec::new();
+    for n in nodes {
+        let mut shard_cnt = 0usize;
+        for smap in sm.shard_routing.values() {
+            for a in smap.values() {
+                if a.primary_node == n.node_id || a.replica_nodes.contains(&n.node_id) {
+                    shard_cnt += 1;
+                }
+            }
+        }
+        if shard_cnt == 0 && n.node_id == state.coord.node_id {
+            shard_cnt = stats.iter().map(|s| s.shards.len()).sum();
+        }
+        rows.push(vec![
+            shard_cnt.to_string(),
+            format_bytes(total_disk),
+            "0b".into(),
+            "0b".into(),
+            "0b".into(),
+            "0".into(),
+            n.http_addr.clone(),
+            n.http_addr.clone(),
+            n.node_name.clone(),
+        ]);
+    }
+    Ok(render_cat_table(
+        &[
+            "shards",
+            "disk.indices",
+            "disk.used",
+            "disk.avail",
+            "disk.total",
+            "disk.percent",
+            "host",
+            "ip",
+            "node",
+        ],
+        rows,
+        &params,
+    ))
+}
+
+pub async fn cat_segments(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_segments_impl(state, None, params).await
+}
+
+pub async fn cat_segments_pattern(
+    State(state): State<AppState>,
+    Path(pattern): Path<String>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_segments_impl(state, Some(pattern), params).await
+}
+
+async fn cat_segments_impl(
+    state: AppState,
+    pattern: Option<String>,
+    params: CatParams,
+) -> Result<Response, ApiError> {
+    let handles = state
+        .engine
+        .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
+    let mut rows = Vec::new();
+    for h in handles {
+        for sh in &h.shards {
+            for seg in sh.segments_snapshot().iter() {
+                let del = seg.deleted_bitmap_clone().len();
+                let live = (seg.doc_count as u64).saturating_sub(del);
+                let sz = std::fs::metadata(&seg.path).map(|m| m.len()).unwrap_or(0);
+                rows.push(vec![
+                    h.name.clone(),
+                    sh.shard_id.to_string(),
+                    "p".into(),
+                    state.coord.self_desc.http_addr.clone(),
+                    format!("seg_{:016x}", seg.segment_id),
+                    seg.segment_id.to_string(),
+                    live.to_string(),
+                    del.to_string(),
+                    format_bytes(sz),
+                    if seg.is_cold_archived.load(std::sync::atomic::Ordering::Relaxed) {
+                        "cold".into()
+                    } else {
+                        "hot".into()
+                    },
+                ]);
+            }
+        }
+    }
+    Ok(render_cat_table(
+        &[
+            "index",
+            "shard",
+            "prirep",
+            "ip",
+            "segment",
+            "generation",
+            "docs.count",
+            "docs.deleted",
+            "size",
+            "tier",
+        ],
+        rows,
+        &params,
+    ))
+}
+
+pub async fn cat_recovery(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_recovery_impl(state, None, params).await
+}
+
+pub async fn cat_recovery_pattern(
+    State(state): State<AppState>,
+    Path(pattern): Path<String>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_recovery_impl(state, Some(pattern), params).await
+}
+
+async fn cat_recovery_impl(
+    state: AppState,
+    pattern: Option<String>,
+    params: CatParams,
+) -> Result<Response, ApiError> {
+    let handles = state
+        .engine
+        .resolve_indices(pattern.as_deref().unwrap_or("_all"))?;
+    let mut rows = Vec::new();
+    for h in handles {
+        for sh in &h.shards {
+            let st = sh.stats();
+            rows.push(vec![
+                h.name.clone(),
+                sh.shard_id.to_string(),
+                "1ms".into(),
+                "existing_store".into(),
+                "done".into(),
+                state.coord.self_desc.node_name.clone(),
+                state.coord.self_desc.node_name.clone(),
+                st.segment_count.to_string(),
+                "100.0%".into(),
+                format_bytes(st.disk_size_bytes),
+                "100.0%".into(),
+            ]);
+        }
+    }
+    Ok(render_cat_table(
+        &[
+            "index",
+            "shard",
+            "time",
+            "type",
+            "stage",
+            "source_node",
+            "target_node",
+            "files",
+            "files_percent",
+            "bytes",
+            "bytes_percent",
+        ],
+        rows,
+        &params,
+    ))
+}
+
+pub async fn cat_templates(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_templates_impl(state, None, params).await
+}
+
+pub async fn cat_templates_pattern(
+    State(state): State<AppState>,
+    Path(pattern): Path<String>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_templates_impl(state, Some(pattern), params).await
+}
+
+async fn cat_templates_impl(
+    state: AppState,
+    pattern: Option<String>,
+    params: CatParams,
+) -> Result<Response, ApiError> {
+    let rows: Vec<Vec<String>> = state
+        .engine
+        .list_index_templates()
+        .into_iter()
+        .filter(|t| {
+            pattern
+                .as_deref()
+                .map(|p| rs_storage::wildcard_match(p, &t.name))
+                .unwrap_or(true)
+        })
+        .map(|t| {
+            vec![
+                t.name,
+                format!("[{}]", t.index_patterns.join(", ")),
+                t.priority.to_string(),
+                t.composed_of.join(","),
+            ]
+        })
+        .collect();
+    Ok(render_cat_table(
+        &["name", "index_patterns", "order", "composed_of"],
+        rows,
+        &params,
+    ))
+}
+
+pub async fn cat_tasks(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    let tasks = state.coord.tasks.list_tasks(true);
+    let rows: Vec<Vec<String>> = tasks
+        .into_iter()
+        .map(|t| {
+            vec![
+                t.action.clone(),
+                t.id.clone(),
+                "-".into(),
+                "transport".into(),
+                t.start_time_in_millis.to_string(),
+                format!("{}ms", t.running_time_in_nanos() / 1_000_000),
+                state.coord.self_desc.http_addr.clone(),
+                t.node.clone(),
+            ]
+        })
+        .collect();
+    Ok(render_cat_table(
+        &[
+            "action",
+            "task_id",
+            "parent_task_id",
+            "type",
+            "start_time",
+            "running_time",
+            "ip",
+            "node",
+        ],
+        rows,
+        &params,
+    ))
+}
+
+pub async fn cat_thread_pool(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let node = &state.coord.self_desc.node_name;
+    let pools = ["search", "write", "get", "analyze", "force_merge", "refresh", "management"];
+    let rows: Vec<Vec<String>> = pools
+        .iter()
+        .map(|p| {
+            vec![
+                node.clone(),
+                (*p).into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                cores.to_string(),
+            ]
+        })
+        .collect();
+    Ok(render_cat_table(
+        &["node_name", "name", "active", "queue", "rejected", "size"],
+        rows,
+        &params,
+    ))
+}
+
+pub async fn cat_fielddata(
+    State(state): State<AppState>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_fielddata_impl(state, None, params).await
+}
+
+pub async fn cat_fielddata_fields(
+    State(state): State<AppState>,
+    Path(fields): Path<String>,
+    Query(params): Query<CatParams>,
+) -> Result<Response, ApiError> {
+    cat_fielddata_impl(state, Some(fields), params).await
+}
+
+async fn cat_fielddata_impl(
+    state: AppState,
+    fields_filter: Option<String>,
+    params: CatParams,
+) -> Result<Response, ApiError> {
+    let filter_list: Vec<&str> = fields_filter
+        .as_deref()
+        .map(|s| s.split(',').map(|x| x.trim()).collect())
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    let handles = state.engine.resolve_indices("_all").unwrap_or_default();
+    let mut seen_fields = std::collections::BTreeSet::new();
+    for h in handles {
+        for f in h.mapping.read().flattened_field_types().keys() {
+            if filter_list.is_empty() || filter_list.iter().any(|p| rs_storage::wildcard_match(p, f)) {
+                seen_fields.insert(f.clone());
+            }
+        }
+    }
+    for f in seen_fields {
+        rows.push(vec![
+            format!("node-{}", state.coord.node_id),
+            state.coord.self_desc.http_addr.clone(),
+            state.coord.self_desc.http_addr.clone(),
+            state.coord.self_desc.node_name.clone(),
+            f,
+            "0b".into(),
+        ]);
+    }
+    Ok(render_cat_table(
+        &["id", "host", "ip", "node", "field", "size"],
+        rows,
+        &params,
     ))
 }

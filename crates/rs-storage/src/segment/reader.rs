@@ -488,7 +488,24 @@ impl<'a> KeywordColumnView<'a> {
     }
 }
 
-/// Memory-mapped reader for an immutable `.rseg` segment paired with a mutable RoaringBitmap tombstone.
+/// Storage backing for an immutable `.rseg` segment: hot local `Mmap` or cold-tier fetched `Owned` bytes.
+enum SegmentBacking {
+    Mmap(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for SegmentBacking {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            SegmentBacking::Mmap(m) => m,
+            SegmentBacking::Owned(v) => v,
+        }
+    }
+}
+
+/// Memory-mapped (or cold-fetched) reader for an immutable `.rseg` segment paired with a mutable RoaringBitmap tombstone.
 pub struct SegmentReader {
     pub segment_id: SegmentId,
     pub path: PathBuf,
@@ -497,7 +514,7 @@ pub struct SegmentReader {
     pub file_size_bytes: u64,
     pub zonemap: SegmentZoneMap,
     pub is_cold_archived: std::sync::atomic::AtomicBool,
-    mmap: Mmap,
+    mmap: SegmentBacking,
     inverted_fields: HashMap<String, FieldInvertedMeta>,
     columns: HashMap<String, ColumnMeta>,
     vectors: HashMap<String, Arc<HnswIndex>>,
@@ -519,6 +536,31 @@ impl SegmentReader {
 
         // Safety: `.rseg` files are immutable once renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
+        Self::from_backing(
+            SegmentBacking::Mmap(mmap),
+            path.to_path_buf(),
+            false,
+        )
+    }
+
+    /// Opens an immutable `.rseg` segment transparently from cold-tier fetched bytes (via ColdSegmentCache).
+    pub fn open_from_bytes(bytes: Vec<u8>, logical_path: PathBuf) -> Result<Self> {
+        if bytes.len() < RSEG_HEADER_SIZE {
+            return Err(RsError::CorruptData(format!(
+                "cold segment {} too small ({} bytes)",
+                logical_path.display(),
+                bytes.len()
+            )));
+        }
+        Self::from_backing(SegmentBacking::Owned(bytes), logical_path, true)
+    }
+
+    fn from_backing(
+        mmap: SegmentBacking,
+        path: PathBuf,
+        is_cold: bool,
+    ) -> Result<Self> {
+        let file_size_bytes = mmap.len() as u64;
         let header = SegmentHeader::from_bytes(&mmap[..RSEG_HEADER_SIZE]).ok_or_else(|| {
             RsError::CorruptData(format!("invalid .rseg header in {}", path.display()))
         })?;
@@ -642,7 +684,7 @@ impl SegmentReader {
             doc_count: header.doc_count,
             file_size_bytes,
             zonemap,
-            is_cold_archived: std::sync::atomic::AtomicBool::new(false),
+            is_cold_archived: std::sync::atomic::AtomicBool::new(is_cold),
             mmap,
             inverted_fields,
             columns,

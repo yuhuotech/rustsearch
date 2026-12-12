@@ -1,10 +1,17 @@
 use crate::date::parse_date_to_millis;
-use crate::script::{ScriptSpec, execute_doc_script, get_dotted, get_or_create_dotted_mut};
+use crate::script::{ScriptSpec, eval_bool_expr, execute_doc_script, get_dotted, get_or_create_dotted_mut};
 use chrono::DateTime;
 use regex::Regex;
 use rs_common::{Result, RsError};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineOutcome {
+    Keep,
+    Dropped,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestPipeline {
@@ -12,28 +19,109 @@ pub struct IngestPipeline {
     pub description: Option<String>,
     #[serde(default)]
     pub processors: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_failure: Vec<Value>,
 }
 
 impl IngestPipeline {
-    /// Executes all processors sequentially on a mutable JSON document.
-    pub fn apply(&self, doc: &mut Value) -> Result<()> {
+    /// Executes all processors sequentially on a mutable JSON document (no nested pipeline lookup).
+    pub fn apply(&self, doc: &mut Value) -> Result<PipelineOutcome> {
+        self.apply_with_resolver(doc, &|_| None)
+    }
+
+    /// Executes all processors with nested `pipeline` processor lookup support and full `on_failure` handling.
+    pub fn apply_with_resolver<F>(&self, doc: &mut Value, resolve: &F) -> Result<PipelineOutcome>
+    where
+        F: Fn(&str) -> Option<IngestPipeline>,
+    {
         for proc_val in &self.processors {
-            let Some(obj) = proc_val.as_object() else {
-                continue;
-            };
-            let Some((kind, cfg)) = obj.iter().next() else {
-                continue;
-            };
-            apply_processor(kind, cfg, doc)?;
+            match run_processor_entry(proc_val, doc, resolve) {
+                Ok(PipelineOutcome::Keep) => {}
+                Ok(PipelineOutcome::Dropped) => return Ok(PipelineOutcome::Dropped),
+                Err(err) => {
+                    if !self.on_failure.is_empty() {
+                        set_failure_metadata(doc, &err);
+                        for fp in &self.on_failure {
+                            if run_processor_entry(fp, doc, resolve)? == PipelineOutcome::Dropped {
+                                return Ok(PipelineOutcome::Dropped);
+                            }
+                        }
+                        return Ok(PipelineOutcome::Keep);
+                    }
+                    return Err(err);
+                }
+            }
         }
-        Ok(())
+        Ok(PipelineOutcome::Keep)
     }
 }
 
-fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
+fn set_failure_metadata(doc: &mut Value, err: &RsError) {
+    *get_or_create_dotted_mut(doc, "_ingest.on_failure_message") =
+        Value::String(err.to_string());
+}
+
+fn run_processor_entry<F>(
+    proc_val: &Value,
+    doc: &mut Value,
+    resolve: &F,
+) -> Result<PipelineOutcome>
+where
+    F: Fn(&str) -> Option<IngestPipeline>,
+{
+    let Some(obj) = proc_val.as_object() else {
+        return Ok(PipelineOutcome::Keep);
+    };
+    let Some((kind, cfg)) = obj.iter().next() else {
+        return Ok(PipelineOutcome::Keep);
+    };
     let map = cfg.as_object().ok_or_else(|| {
         RsError::ParsingException(format!("processor [{kind}] config must be an object"))
     })?;
+
+    // Conditional execution: `"if": "ctx.env == 'prod'"`
+    if let Some(cond) = map.get("if").and_then(|v| v.as_str()) {
+        let empty = Map::new();
+        if !eval_bool_expr(cond, doc, &empty)? {
+            return Ok(PipelineOutcome::Keep);
+        }
+    }
+
+    let ignore_failure = map
+        .get("ignore_failure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let proc_on_failure = map.get("on_failure").and_then(|v| v.as_array());
+
+    match apply_processor(kind, map, doc, resolve) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            if let Some(handlers) = proc_on_failure {
+                set_failure_metadata(doc, &err);
+                for h in handlers {
+                    if run_processor_entry(h, doc, resolve)? == PipelineOutcome::Dropped {
+                        return Ok(PipelineOutcome::Dropped);
+                    }
+                }
+                Ok(PipelineOutcome::Keep)
+            } else if ignore_failure {
+                Ok(PipelineOutcome::Keep)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn apply_processor<F>(
+    kind: &str,
+    map: &Map<String, Value>,
+    doc: &mut Value,
+    resolve: &F,
+) -> Result<PipelineOutcome>
+where
+    F: Fn(&str) -> Option<IngestPipeline>,
+{
     let ignore_missing = map
         .get("ignore_missing")
         .and_then(|v| v.as_bool())
@@ -46,9 +134,43 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
                 .get("value")
                 .cloned()
                 .ok_or_else(|| RsError::ParsingException("set processor missing 'value'".into()))?;
+            let rendered = render_mustache_value(&value, doc);
             let override_val = map.get("override").and_then(|v| v.as_bool()).unwrap_or(true);
             if override_val || get_dotted(doc, &field).is_none() {
-                *get_or_create_dotted_mut(doc, &field) = value;
+                *get_or_create_dotted_mut(doc, &field) = rendered;
+            }
+        }
+        "append" => {
+            let field = req_str(map, "field", kind)?;
+            let raw_val = map
+                .get("value")
+                .cloned()
+                .ok_or_else(|| RsError::ParsingException("append processor missing 'value'".into()))?;
+            let allow_dup = map
+                .get("allow_duplicates")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let items: Vec<Value> = match raw_val {
+                Value::Array(arr) => arr
+                    .into_iter()
+                    .map(|v| render_mustache_value(&v, doc))
+                    .collect(),
+                other => vec![render_mustache_value(&other, doc)],
+            };
+            let target = get_or_create_dotted_mut(doc, &field);
+            if !target.is_array() {
+                if target.is_null() {
+                    *target = Value::Array(Vec::new());
+                } else {
+                    let prev = target.clone();
+                    *target = Value::Array(vec![prev]);
+                }
+            }
+            let arr = target.as_array_mut().unwrap();
+            for item in items {
+                if allow_dup || !arr.contains(&item) {
+                    arr.push(item);
+                }
             }
         }
         "remove" => {
@@ -77,6 +199,8 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
         "lowercase" => transform_string_field(doc, map, ignore_missing, |s| s.to_lowercase())?,
         "uppercase" => transform_string_field(doc, map, ignore_missing, |s| s.to_uppercase())?,
         "trim" => transform_string_field(doc, map, ignore_missing, |s| s.trim().to_string())?,
+        "html_strip" => transform_string_field(doc, map, ignore_missing, strip_html_tags)?,
+        "urldecode" => transform_string_field(doc, map, ignore_missing, percent_decode)?,
         "split" => {
             let field = req_str(map, "field", kind)?;
             let sep = req_str(map, "separator", kind)?;
@@ -85,13 +209,38 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&field)
                 .to_string();
-            if let Some(s) = get_dotted(doc, &field).and_then(|v| v.as_str()).map(|x| x.to_string())
+            if let Some(s) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
             {
-                let re = Regex::new(&sep).unwrap_or_else(|_| Regex::new(&regex::escape(&sep)).unwrap());
+                let re = Regex::new(&sep)
+                    .unwrap_or_else(|_| Regex::new(&regex::escape(&sep)).unwrap());
                 let parts: Vec<Value> = re.split(&s).map(|p| Value::String(p.to_string())).collect();
                 *get_or_create_dotted_mut(doc, &target) = Value::Array(parts);
             } else if !ignore_missing {
                 return Err(RsError::IllegalArgument(format!("split: missing [{field}]")));
+            }
+        }
+        "join" => {
+            let field = req_str(map, "field", kind)?;
+            let sep = req_str(map, "separator", kind)?;
+            let target = map
+                .get("target_field")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&field)
+                .to_string();
+            if let Some(arr) = get_dotted(doc, &field).and_then(|v| v.as_array()).cloned() {
+                let joined = arr
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(&sep);
+                *get_or_create_dotted_mut(doc, &target) = Value::String(joined);
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!("join: missing array [{field}]")));
             }
         }
         "gsub" => {
@@ -103,6 +252,40 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
                 re.replace_all(s, repl.as_str()).to_string()
             })?;
         }
+        "convert" => {
+            let field = req_str(map, "field", kind)?;
+            let target = map
+                .get("target_field")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&field)
+                .to_string();
+            let ctype = req_str(map, "type", kind)?;
+            if let Some(val) = get_dotted(doc, &field).cloned() {
+                let converted = convert_value(&val, &ctype)?;
+                *get_or_create_dotted_mut(doc, &target) = converted;
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!(
+                    "convert: field [{field}] missing"
+                )));
+            }
+        }
+        "bytes" => {
+            let field = req_str(map, "field", kind)?;
+            let target = map
+                .get("target_field")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&field)
+                .to_string();
+            if let Some(s) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+            {
+                let parsed = parse_human_bytes(&s)?;
+                *get_or_create_dotted_mut(doc, &target) = json!(parsed);
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!("bytes: missing [{field}]")));
+            }
+        }
         "json" => {
             let field = req_str(map, "field", kind)?;
             let target = map
@@ -110,12 +293,16 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&field)
                 .to_string();
-            if let Some(s) = get_dotted(doc, &field).and_then(|v| v.as_str()).map(|x| x.to_string())
+            if let Some(s) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
             {
                 let parsed: Value = serde_json::from_str(&s).map_err(|e| {
                     RsError::ParsingException(format!("json processor failed on [{field}]: {e}"))
                 })?;
                 *get_or_create_dotted_mut(doc, &target) = parsed;
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!("json: missing [{field}]")));
             }
         }
         "date" => {
@@ -125,7 +312,9 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("@timestamp")
                 .to_string();
-            if let Some(s) = get_dotted(doc, &field).and_then(|v| v.as_str()).map(|x| x.to_string())
+            if let Some(s) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
             {
                 if let Some(ms) = parse_date_to_millis(&s) {
                     if let Some(dt) = DateTime::from_timestamp_millis(ms) {
@@ -145,7 +334,9 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some(text) = get_dotted(doc, &field).and_then(|v| v.as_str()).map(|x| x.to_string())
+            if let Some(text) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
             {
                 for pat in patterns {
                     let regex_str = expand_grok_pattern(&pat);
@@ -168,8 +359,165 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
                 }
             }
         }
+        "dissect" => {
+            let field = req_str(map, "field", kind)?;
+            let pattern = req_str(map, "pattern", kind)?;
+            if let Some(text) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+            {
+                let extracted = run_dissect(&pattern, &text)?;
+                for (k, v) in extracted {
+                    if !k.is_empty() {
+                        *get_or_create_dotted_mut(doc, &k) = Value::String(v);
+                    }
+                }
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!("dissect: missing [{field}]")));
+            }
+        }
+        "kv" => {
+            let field = req_str(map, "field", kind)?;
+            let field_split = map
+                .get("field_split")
+                .and_then(|v| v.as_str())
+                .unwrap_or(" ");
+            let value_split = map
+                .get("value_split")
+                .and_then(|v| v.as_str())
+                .unwrap_or("=");
+            let target = map.get("target_field").and_then(|v| v.as_str());
+            if let Some(text) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+            {
+                let mut pairs = Map::new();
+                for part in text.split(field_split) {
+                    if let Some((k, v)) = part.split_once(value_split) {
+                        let key = k.trim().trim_matches('"');
+                        let val = v.trim().trim_matches('"');
+                        if !key.is_empty() {
+                            pairs.insert(key.to_string(), Value::String(val.to_string()));
+                        }
+                    }
+                }
+                if let Some(tf) = target {
+                    *get_or_create_dotted_mut(doc, tf) = Value::Object(pairs);
+                } else {
+                    for (k, v) in pairs {
+                        *get_or_create_dotted_mut(doc, &k) = v;
+                    }
+                }
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!("kv: missing [{field}]")));
+            }
+        }
+        "user_agent" => {
+            let field = req_str(map, "field", kind)?;
+            let target = map
+                .get("target_field")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user_agent");
+            if let Some(ua) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+            {
+                *get_or_create_dotted_mut(doc, target) = parse_user_agent(&ua);
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!("user_agent: missing [{field}]")));
+            }
+        }
+        "geoip" => {
+            let field = req_str(map, "field", kind)?;
+            let target = map
+                .get("target_field")
+                .and_then(|v| v.as_str())
+                .unwrap_or("geoip");
+            if let Some(ip) = get_dotted(doc, &field)
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+            {
+                *get_or_create_dotted_mut(doc, target) = lookup_geoip_basic(&ip);
+            } else if !ignore_missing {
+                return Err(RsError::IllegalArgument(format!("geoip: missing [{field}]")));
+            }
+        }
+        "fingerprint" => {
+            let fields: Vec<String> = map
+                .get("fields")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let target = map
+                .get("target_field")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fingerprint");
+            let mut hasher = Sha256::new();
+            for f in &fields {
+                hasher.update(f.as_bytes());
+                hasher.update(b":");
+                if let Some(v) = get_dotted(doc, f) {
+                    hasher.update(v.to_string().as_bytes());
+                }
+                hasher.update(b"|");
+            }
+            let digest = hex::encode(hasher.finalize());
+            *get_or_create_dotted_mut(doc, target) = Value::String(digest);
+        }
+        "dot_expander" => {
+            let field = req_str(map, "field", kind)?;
+            if let Some(obj) = doc.as_object_mut() {
+                if let Some(val) = obj.remove(&field) {
+                    *get_or_create_dotted_mut(doc, &field) = val;
+                }
+            }
+        }
+        "drop" => {
+            return Ok(PipelineOutcome::Dropped);
+        }
+        "fail" => {
+            let msg = map
+                .get("message")
+                .map(|v| render_mustache_value(v, doc))
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| "pipeline fail processor triggered".to_string());
+            return Err(RsError::IllegalArgument(msg));
+        }
+        "pipeline" => {
+            let raw_name = req_str(map, "name", kind)?;
+            let rendered = render_mustache_str(&raw_name, doc);
+            if let Some(sub) = resolve(&rendered) {
+                return sub.apply_with_resolver(doc, resolve);
+            }
+            return Err(RsError::IllegalArgument(format!(
+                "nested pipeline [{rendered}] not found"
+            )));
+        }
+        "foreach" => {
+            let field = req_str(map, "field", kind)?;
+            let inner_proc = map
+                .get("processor")
+                .ok_or_else(|| RsError::ParsingException("foreach missing 'processor'".into()))?;
+            if let Some(arr) = get_dotted(doc, &field).and_then(|v| v.as_array()).cloned() {
+                let mut out_arr = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let mut temp = json!({"_ingest": {"_value": item}});
+                    let _ = run_processor_entry(inner_proc, &mut temp, resolve)?;
+                    out_arr.push(
+                        get_dotted(&temp, "_ingest._value")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                *get_or_create_dotted_mut(doc, &field) = Value::Array(out_arr);
+            }
+        }
         "script" => {
-            let spec = ScriptSpec::from_es_json(cfg)?;
+            let spec = ScriptSpec::from_es_json(&Value::Object(map.clone()))?;
             execute_doc_script(doc, &spec)?;
         }
         other => {
@@ -178,7 +526,242 @@ fn apply_processor(kind: &str, cfg: &Value, doc: &mut Value) -> Result<()> {
             )));
         }
     }
-    Ok(())
+    Ok(PipelineOutcome::Keep)
+}
+
+fn render_mustache_value(val: &Value, doc: &Value) -> Value {
+    match val {
+        Value::String(s) if s.contains("{{") => Value::String(render_mustache_str(s, doc)),
+        other => other.clone(),
+    }
+}
+
+fn render_mustache_str(tpl: &str, doc: &Value) -> String {
+    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.\-]+)\s*\}\}").unwrap();
+    re.replace_all(tpl, |caps: &regex::Captures| {
+        let path = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        match get_dotted(doc, path) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Bool(b)) => b.to_string(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        }
+    })
+    .to_string()
+}
+
+fn run_dissect(pattern: &str, text: &str) -> Result<Vec<(String, String)>> {
+    // Convert `%{field1} %{field2} - %{field3}` into sequential delimiter matching
+    let re = Regex::new(r"%\{([^}]*)\}").unwrap();
+    let mut keys = Vec::new();
+    let mut delims = Vec::new();
+    let mut last = 0usize;
+    for m in re.captures_iter(pattern) {
+        let full = m.get(0).unwrap();
+        delims.push(&pattern[last..full.start()]);
+        keys.push(m.get(1).unwrap().as_str().trim().to_string());
+        last = full.end();
+    }
+    delims.push(&pattern[last..]);
+
+    let mut cursor = text;
+    if !delims[0].is_empty() {
+        cursor = cursor.strip_prefix(delims[0]).ok_or_else(|| {
+            RsError::IllegalArgument(format!("dissect pattern [{pattern}] failed to match prefix"))
+        })?;
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for (idx, key) in keys.iter().enumerate() {
+        let next_delim = delims[idx + 1];
+        let val = if next_delim.is_empty() {
+            let v = cursor.to_string();
+            cursor = "";
+            v
+        } else if let Some(pos) = cursor.find(next_delim) {
+            let v = cursor[..pos].to_string();
+            cursor = &cursor[pos + next_delim.len()..];
+            v
+        } else {
+            return Err(RsError::IllegalArgument(format!(
+                "dissect pattern [{pattern}] failed to find delimiter [{next_delim}]"
+            )));
+        };
+        if !key.is_empty() {
+            out.push((key.clone(), val));
+        }
+    }
+    Ok(out)
+}
+
+fn convert_value(val: &Value, ctype: &str) -> Result<Value> {
+    let raw = match val {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    };
+    match ctype {
+        "integer" | "long" => raw
+            .parse::<i64>()
+            .ok()
+            .or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f as i64)
+            })
+            .map(|i| json!(i))
+            .ok_or_else(|| RsError::IllegalArgument(format!("cannot convert [{raw}] to {ctype}"))),
+        "float" | "double" => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| json!(f))
+            .ok_or_else(|| RsError::IllegalArgument(format!("cannot convert [{raw}] to {ctype}"))),
+        "boolean" => match raw.to_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(Value::Bool(true)),
+            "false" | "0" | "no" => Ok(Value::Bool(false)),
+            _ => Err(RsError::IllegalArgument(format!(
+                "cannot convert [{raw}] to boolean"
+            ))),
+        },
+        "string" => Ok(Value::String(raw)),
+        "auto" => {
+            if let Ok(i) = raw.parse::<i64>() {
+                Ok(json!(i))
+            } else if let Ok(f) = raw.parse::<f64>() {
+                Ok(json!(f))
+            } else if raw.eq_ignore_ascii_case("true") {
+                Ok(Value::Bool(true))
+            } else if raw.eq_ignore_ascii_case("false") {
+                Ok(Value::Bool(false))
+            } else {
+                Ok(Value::String(raw))
+            }
+        }
+        other => Err(RsError::IllegalArgument(format!(
+            "unsupported convert type [{other}]"
+        ))),
+    }
+}
+
+fn parse_human_bytes(s: &str) -> Result<u64> {
+    let low = s.trim().to_ascii_lowercase();
+    let idx = low
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(low.len());
+    let num: f64 = low[..idx]
+        .parse()
+        .map_err(|_| RsError::IllegalArgument(format!("invalid byte size [{s}]")))?;
+    let unit = low[idx..].trim();
+    let mult = match unit {
+        "" | "b" => 1.0,
+        "kb" | "k" => 1024.0,
+        "mb" | "m" => 1024.0 * 1024.0,
+        "gb" | "g" => 1024.0 * 1024.0 * 1024.0,
+        "tb" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return Err(RsError::IllegalArgument(format!("unknown byte unit [{unit}]"))),
+    };
+    Ok((num * mult).round() as u64)
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for c in input.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_user_agent(ua: &str) -> Value {
+    let browser = if ua.contains("Edg/") {
+        "Edge"
+    } else if ua.contains("Chrome/") {
+        "Chrome"
+    } else if ua.contains("Firefox/") {
+        "Firefox"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else if ua.contains("curl/") {
+        "curl"
+    } else {
+        "Other"
+    };
+    let os = if ua.contains("Mac OS X") || ua.contains("Macintosh") {
+        "macOS"
+    } else if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Android") {
+        "Android"
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        "iOS"
+    } else if ua.contains("Linux") {
+        "Linux"
+    } else {
+        "Other"
+    };
+    let device = if ua.contains("Mobile") || ua.contains("iPhone") || ua.contains("Android") {
+        "Mobile"
+    } else {
+        "Desktop"
+    };
+    json!({
+        "original": ua,
+        "name": browser,
+        "os": { "name": os },
+        "device": { "name": device }
+    })
+}
+
+fn lookup_geoip_basic(ip: &str) -> Value {
+    if crate::geo::ip_in_cidr(ip, "10.0.0.0/8")
+        || crate::geo::ip_in_cidr(ip, "172.16.0.0/12")
+        || crate::geo::ip_in_cidr(ip, "192.168.0.0/16")
+        || crate::geo::ip_in_cidr(ip, "127.0.0.0/8")
+    {
+        return json!({
+            "ip": ip,
+            "country_iso_code": "PRIVATE",
+            "city_name": "Internal",
+            "location": { "lat": 0.0, "lon": 0.0 }
+        });
+    }
+    json!({
+        "ip": ip,
+        "country_iso_code": "UNSPECIFIED",
+        "location": { "lat": 0.0, "lon": 0.0 }
+    })
 }
 
 fn transform_string_field<F: Fn(&str) -> String>(
@@ -193,7 +776,10 @@ fn transform_string_field<F: Fn(&str) -> String>(
         .and_then(|v| v.as_str())
         .unwrap_or(&field)
         .to_string();
-    if let Some(s) = get_dotted(doc, &field).and_then(|v| v.as_str()).map(|x| x.to_string()) {
+    if let Some(s) = get_dotted(doc, &field)
+        .and_then(|v| v.as_str())
+        .map(|x| x.to_string())
+    {
         *get_or_create_dotted_mut(doc, &target) = Value::String(f(&s));
     } else if !ignore_missing {
         return Err(RsError::IllegalArgument(format!(
@@ -222,7 +808,6 @@ fn req_str(map: &Map<String, Value>, key: &str, ctx: &str) -> Result<String> {
         .ok_or_else(|| RsError::ParsingException(format!("processor [{ctx}] missing '{key}'")))
 }
 
-/// Expands common Grok tokens like `%{IP:client_ip}`, `%{NUMBER:status}`, `%{WORD:method}`, `%{DATA:msg}`, `%{GREEDYDATA:rest}`.
 fn expand_grok_pattern(pat: &str) -> String {
     let token_re = Regex::new(r"%\{([A-Z0-9_]+)(?::([a-zA-Z0-9_]+))?\}").unwrap();
     token_re
@@ -234,7 +819,9 @@ fn expand_grok_pattern(pat: &str) -> String {
                 "WORD" => r"\w+",
                 "NOTSPACE" => r"\S+",
                 "SPACE" => r"\s*",
-                "TIMESTAMP_ISO8601" => r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
+                "TIMESTAMP_ISO8601" => {
+                    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+                }
                 "GREEDYDATA" => r".*",
                 _ => r".*?",
             };
@@ -271,12 +858,39 @@ mod tests {
         .unwrap();
 
         let mut doc = json!({"raw": "10.0.0.5 GET /api/orders 200"});
-        pipe.apply(&mut doc).unwrap();
+        assert_eq!(pipe.apply(&mut doc).unwrap(), PipelineOutcome::Keep);
         assert_eq!(doc["client_ip"], "10.0.0.5");
         assert_eq!(doc["method"], "get");
         assert_eq!(doc["path"], "/api/orders");
         assert_eq!(doc["status"], 200);
         assert_eq!(doc["env"], "prod");
         assert_eq!(doc["is_ok"], true);
+    }
+
+    #[test]
+    fn test_ingest_advanced_dissect_kv_if_on_failure_mustache_drop() {
+        let pipe: IngestPipeline = serde_json::from_value(json!({
+            "processors": [
+                { "dissect": { "field": "msg", "pattern": "%{svc} | %{kv_part}" } },
+                { "kv": { "field": "kv_part", "field_split": "&", "value_split": "=" } },
+                { "convert": { "field": "code", "type": "integer" } },
+                { "set": { "field": "label", "value": "{{svc}}-{{code}}" } },
+                { "drop": { "if": "ctx.code == 404" } },
+                { "convert": { "field": "bad_num", "type": "integer", "ignore_missing": false, "on_failure": [
+                    { "set": { "field": "recovered", "value": true } }
+                ]}}
+            ]
+        }))
+        .unwrap();
+
+        let mut ok_doc = json!({"msg": "auth | code=200&user=alice", "bad_num": "NaN"});
+        assert_eq!(pipe.apply(&mut ok_doc).unwrap(), PipelineOutcome::Keep);
+        assert_eq!(ok_doc["svc"], "auth");
+        assert_eq!(ok_doc["code"], 200);
+        assert_eq!(ok_doc["label"], "auth-200");
+        assert_eq!(ok_doc["recovered"], true);
+
+        let mut drop_doc = json!({"msg": "auth | code=404&user=bob"});
+        assert_eq!(pipe.apply(&mut drop_doc).unwrap(), PipelineOutcome::Dropped);
     }
 }

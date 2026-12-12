@@ -66,6 +66,16 @@ pub enum ClusterCommand {
     UpdateAliases {
         actions: Vec<Value>,
     },
+    UpdateShardRouting {
+        index: String,
+        shard_id: ShardId,
+        assignment: ShardAssignment,
+        primary_term: u64,
+    },
+    UpdateClusterSettings {
+        persistent: BTreeMap<String, Value>,
+        transient: BTreeMap<String, Value>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,6 +102,13 @@ pub struct ClusterStateMachineData {
     pub nodes: BTreeMap<NodeId, NodeDescriptor>,
     /// index_name -> (shard_id -> ShardAssignment)
     pub shard_routing: BTreeMap<String, BTreeMap<ShardId, ShardAssignment>>,
+    /// (index_name, shard_id) -> primary_term
+    #[serde(default)]
+    pub shard_primary_terms: BTreeMap<(String, ShardId), u64>,
+    #[serde(default)]
+    pub persistent_settings: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub transient_settings: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -231,6 +248,51 @@ impl RaftStore {
                         ok: false,
                         message: Some(e.to_string()),
                     };
+                }
+                ClusterResponse {
+                    ok: true,
+                    message: None,
+                }
+            }
+            ClusterCommand::UpdateShardRouting {
+                index,
+                shard_id,
+                assignment,
+                primary_term,
+            } => {
+                sm.shard_routing
+                    .entry(index.clone())
+                    .or_default()
+                    .insert(*shard_id, assignment.clone());
+                sm.shard_primary_terms
+                    .insert((index.clone(), *shard_id), *primary_term);
+                if let Ok(h) = self.engine.get_index(index) {
+                    if let Some(shard) = h.shards.get(*shard_id as usize) {
+                        shard.set_primary_term(*primary_term);
+                    }
+                }
+                ClusterResponse {
+                    ok: true,
+                    message: None,
+                }
+            }
+            ClusterCommand::UpdateClusterSettings {
+                persistent,
+                transient,
+            } => {
+                for (k, v) in persistent {
+                    if v.is_null() {
+                        sm.persistent_settings.remove(k);
+                    } else {
+                        sm.persistent_settings.insert(k.clone(), v.clone());
+                    }
+                }
+                for (k, v) in transient {
+                    if v.is_null() {
+                        sm.transient_settings.remove(k);
+                    } else {
+                        sm.transient_settings.insert(k.clone(), v.clone());
+                    }
                 }
                 ClusterResponse {
                     ok: true,
@@ -498,6 +560,7 @@ impl RaftStorage<RsTypeConfig> for RaftStoreHandle {
 #[derive(Clone)]
 pub struct HttpRaftNetworkFactory {
     client: reqwest::Client,
+    use_tls: bool,
 }
 
 impl Default for HttpRaftNetworkFactory {
@@ -512,7 +575,14 @@ impl HttpRaftNetworkFactory {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .expect("reqwest client");
-        Self { client }
+        Self {
+            client,
+            use_tls: false,
+        }
+    }
+
+    pub fn with_client(client: reqwest::Client, use_tls: bool) -> Self {
+        Self { client, use_tls }
     }
 }
 
@@ -522,6 +592,7 @@ impl RaftNetworkFactory<RsTypeConfig> for HttpRaftNetworkFactory {
     async fn new_client(&mut self, target: NodeId, node: &NodeDescriptor) -> Self::Network {
         HttpRaftNetwork {
             client: self.client.clone(),
+            use_tls: self.use_tls,
             target,
             node: node.clone(),
         }
@@ -530,6 +601,7 @@ impl RaftNetworkFactory<RsTypeConfig> for HttpRaftNetworkFactory {
 
 pub struct HttpRaftNetwork {
     client: reqwest::Client,
+    use_tls: bool,
     target: NodeId,
     node: NodeDescriptor,
 }
@@ -545,7 +617,8 @@ impl HttpRaftNetwork {
         Resp: for<'de> Deserialize<'de>,
         Err: std::error::Error + for<'de> Deserialize<'de>,
     {
-        let url = format!("http://{}{}", self.node.transport_addr, path);
+        let scheme = if self.use_tls { "https" } else { "http" };
+        let url = format!("{scheme}://{}{}", self.node.transport_addr, path);
         let resp = self
             .client
             .post(&url)
@@ -616,6 +689,8 @@ pub async fn start_raft_node(
     node_id: NodeId,
     cluster_name: &str,
     store: Arc<RaftStore>,
+    rpc_client: Option<reqwest::Client>,
+    use_tls: bool,
 ) -> Result<RsRaft> {
     let config = Arc::new(
         openraft::Config {
@@ -629,7 +704,10 @@ pub async fn start_raft_node(
         .map_err(|e| RsError::Internal(format!("raft config invalid: {e}")))?,
     );
     let (log_store, state_machine) = openraft::storage::Adaptor::new(RaftStoreHandle(store));
-    let network = HttpRaftNetworkFactory::new();
+    let network = match rpc_client {
+        Some(c) => HttpRaftNetworkFactory::with_client(c, use_tls),
+        None => HttpRaftNetworkFactory::new(),
+    };
     Raft::new(node_id, config, network, log_store, state_machine)
         .await
         .map_err(|e| RsError::Internal(format!("raft startup failed: {e}")))

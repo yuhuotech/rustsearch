@@ -52,23 +52,25 @@
 
 ## 核心特性
 
-- **ES 8.x 协议零改代码接入**：完整实现 `X-Elastic-Product: Elasticsearch` 与 `application/vnd.elasticsearch+json; compatible-with=8` 握手协商、标准错误信封、UTF-16LE Murmur3 分片路由，现有 ES 客户端与脚本修改端点 URL 即可复用。
+- **ES 8.x 协议零改代码接入**：完整实现 `X-Elastic-Product: Elasticsearch`、`application/vnd.elasticsearch+json; compatible-with=8` 握手协商、全局 `?filter_path=` 裁剪、ES 7.x `/{index}/{type}/{id}` 兼容、Data Streams（`/_data_stream/*`）、Component Templates / Legacy `/_template`、自定义 `settings.analysis` 与 `/_analyze`、UTF-16LE Murmur3 分片路由，现有 ES 客户端与采集器（Filebeat / Logstash / Fluent Bit）修改端点地址即可直接复用。
 - **自研混合存储内核（`rs-storage` + `rs-vector`）**：
   - 崩溃安全分代 WAL（CRC32 校验、Group Commit 与半写尾部自动截断恢复）。
   - `.rseg` v2 复合段格式：同时封装段级 + 4096 文档块级 Mini-ZoneMap/Bloom Filter、FST 词典 + 128 文档 Block-Max 位压缩倒排与位置索引、字典编码列存 Fast Fields、64 文档 Zstd 压缩 `_source` 行存、HNSW+SQ8 向量段与 `RoaringBitmap` 删除位图。
-  - MVCC 乐观并发控制与后台自动段合并（Force Merge / Tiered Merge）。
+  - 全量 ES 字段类型支持（`geo_point` / `geo_shape` / `ip` CIDR / `join` / `completion` / `search_as_you_type` / `flattened` / `binary` / `*_range` / `alias` / `percolator` / `rank_feature` / `constant_keyword` / `wildcard` / `version` / `unsigned_long` / `sparse_vector`）及 `dynamic_templates`、`copy_to`、`normalizer`、`null_value`、`coerce`、`enabled`。
+  - MVCC 乐观并发控制、索引生命周期（`_open`/`_close`/`_clone`/`_shrink`/`_split`）与后台自动段合并（Force Merge / Tiered Merge）。
 - **SIMD 向量化与剪枝执行引擎（`rs-query`）**：
   - ARM64 NEON / x86_64 AVX2 显式 SIMD 加速（前缀和解码、列存统计、向量内积/L2/余弦距离）。
   - Block-Max WAND（BMW）Top-K 提前跳过、4096 行块级 ZoneMap 跳过、不可变段级 Filter Cache。
-  - 完整 Tier 1+2 Query DSL（`bool` / `nested` / `fuzzy` / `dis_max` / `boosting` / `function_score` / `knn` / RRF 混合检索）、零 JVM 沙箱 Painless 表达式子集、PIT / Scroll / `search_after` 深度分页。
-  - 向量化列存聚合与两阶段分布式归并：支持 `terms`、`multi_terms`、`date_histogram`、`auto_date_histogram`、`date_range`、`cardinality`（4KB 固定内存 HyperLogLog++）、`percentiles`/`percentile_ranks`（可合并 T-Digest）、`weighted_avg`、`top_hits`、`composite` 及 `bucket_sort`/`bucket_selector`/`cumulative_sum`/`derivative` 等 Pipeline 聚合。
-- **原生分布式集群与冷热分层（`rs-cluster`）**：
-  - 基于 `openraft` 的强一致元数据共识与持久化状态机，支持多节点自动选主与 Leader 转发。
-  - HTTP/2 内部 RPC（默认 `9300`）承载主副分片均衡路由、写复制与自适应副本 Scatter-Gather 检索。
-  - 支持本地文件系统（`fs://`）与 AWS S3 / MinIO / OSS（Signature V4，`s3://`）冷层对象存储、Range Read 按需拉取与有界本地块缓存。
-  - 内置 ILM 热温冷生命周期策略与 `_rollover`，内置 `_snapshot` 备份恢复与重命名正则。
+  - 全量 Query DSL 与高级检索：`bool` / `nested`（含 `inner_hits`）/ `fuzzy` / `dis_max` / `boosting` / 多函数 `function_score`（含 `gauss`/`exp`/`linear`/`random_score`）/ 多路 `knn` + BM25 RRF / `collapse` + `inner_hits` / `suggest`（`term`/`phrase`/`completion`）/ `post_filter` / `rescore` / `min_score` / `explain` & `_explain` / `_validate/query` / `runtime_mappings` / `fields` / `match_phrase_prefix` / `match_bool_prefix` / `script` / `terms_set` / `geo_distance` / `geo_bounding_box` / `geo_polygon` / `geo_shape` / `span_near` / `more_like_this` / `has_child` / `has_parent` / `parent_id` / `pinned` / `percolate` / `rank_feature` / CIDR IP。
+  - 零 JVM 沙箱 Painless AST 虚拟机（支持 `def`、`if/else`、`for`/`while`、字符串/列表/Map/`Math` 方法、`=~` 正则、`ctx.op = 'noop'|'delete'`、Stored Scripts `/_scripts/{id}`），28 种 Ingest Pipeline 处理器（含 `if`/`on_failure`/`{{mustache}}`/`drop`/`foreach`/嵌套 `pipeline`），以及 PIT / Scroll / `search_after` / `/_async_search` / `/_tasks`。
+  - 向量化列存聚合与两阶段分布式归并：支持 `terms`（`order`/`include`/`exclude`/`missing`）、`multi_terms`、`date_histogram`、`auto_date_histogram`、`date_range`、`ip_range`、`geo_distance`、`geohash_grid`/`geotile_grid`、`global`、`nested`/`reverse_nested`、`significant_terms`、`sampler`、`cardinality`（4KB 固定内存 HyperLogLog++）、`percentiles`/`percentile_ranks`（T-Digest）、`weighted_avg`、`top_hits`、`top_metrics`、`geo_bounds`/`geo_centroid`、`median_absolute_deviation`、`string_stats`、`scripted_metric`、`composite` 及 `bucket_script`/`bucket_sort`/`bucket_selector`/`stats_bucket`/`extended_stats_bucket`/`percentiles_bucket`/`serial_diff`/`moving_fn`/`cumulative_sum`/`derivative` 全套 Pipeline 聚合。
+- **原生分布式集群、高可用与冷热分层（`rs-cluster`）**：
+  - 基于 `openraft` 的强一致元数据共识与持久化状态机，支持多节点自动选主、Leader 转发、动态 `/_cluster/settings`、`/ _cluster/reroute` 与 `/_cluster/allocation/explain`。
+  - HTTP/2 内部 RPC（默认 `9300`，支持可选节点间 TLS/mTLS）承载主副分片均衡路由、写复制、自动主分片故障转移（Primary Promotion）、基于 SeqNo 的 Peer Recovery 增量追赶、分片重平衡与自适应副本 Scatter-Gather 检索。
+  - 透明冷数据检索闭环：支持本地文件系统（`fs://`）与 AWS S3 / MinIO / OSS（Signature V4，`s3://`）冷层对象存储，ILM Cold 阶段归档并释放本地热 `.rseg` 文件后，检索与 `_doc` 仍通过 `ColdStoreFetcher` + 有界本地块缓存透明命中。
+  - 内置完整 ILM 生命周期运维（`/_ilm/policy`、`explain`、`move`、`retry`、`start`/`stop`、`_rollover`）与 `_snapshot` 备份恢复。
 - **企业级安全与可观测性（`rs-security` + `rs-telemetry`）**：
-  - 原生 `rustls` HTTPS/TLS、Basic Auth、ES 兼容 API Key（`ApiKey <base64>`）、索引通配符粒度 RBAC 权限控制。
+  - 原生 `rustls` HTTPS/TLS 与节点间传输层 TLS/mTLS、Basic Auth、ES 兼容 API Key（`ApiKey <base64>`）、索引通配符 RBAC、**文档级安全（DLS）与字段级安全（FLS）**、用户改密（`/_password`）、角色映射（`/_security/role_mapping`）与持久化安全审计日志（`/_security/_audit`）。
   - 内置 Prometheus `/_metrics` 指标暴露、慢查询自动采集与查询阶段执行剖析（`profile: true`）。
 - **单二进制内置 Web 控制台（`rs-console` + `console-ui`）**：
   - 无需额外部署 Kibana，访问 `/_ui` 即可使用集群大盘、Discover、Dev Tools、分片拓扑、数据治理、RBAC 安全与慢查询诊断等 8 大模块。
@@ -276,9 +278,9 @@ print(resp["hits"]["hits"])
 
 | 兼容层级 | 涵盖能力 | 当前状态 |
 | :--- | :--- | :---: |
-| **Tier 0（握手与元数据）** | `/` 节点信息、`X-Elastic-Product`、ES 8.x Media Type 协商、`_cluster/health`、`_cat/indices` / `_cat/nodes` / `_cat/shards` / `_cat/aliases` / `_cat/allocation` | ✅ 已实现 |
-| **Tier 1（核心读写与检索）** | 单文档 CRUD、`_bulk`、`_mget`、`_msearch`、`_count`、`_search`、`_delete_by_query`、`_update_by_query`、`_update`、`_reindex`、动态 Mapping、别名、中文分词（`ik_smart`/`ik_max_word`）、核心 Query DSL 与 Metric/Bucket 聚合 | ✅ 已实现 |
-| **Tier 2（进阶分析与生产治理）** | HNSW+SQ8 向量检索与 RRF 混合排序、Nested、Fuzzy、PIT / Scroll / `search_after`、Painless 安全脚本子集、Ingest Pipeline、Index Templates、HLL++/T-Digest/Pipeline 聚合、ILM & `_rollover`、`_snapshot`、RBAC & API Key、TLS/HTTPS | ✅ 已实现 |
+| **Tier 0（握手、元数据与全套运维）** | `/`、`X-Elastic-Product`、ES 8.x Media Type 协商、全局 `?filter_path=`、`/_cluster/health` / `stats` / `state` / `settings` / `reroute` / `allocation/explain`、全套 `_cat/*`（14 类端点 + `?h=`/`?s=`/`?format=json`）、`_stats`/`_segments`/`_recovery`/`_field_caps`/`_cache/clear`/`_resolve/index`/`_tasks` | ✅ 已实现 |
+| **Tier 1（核心读写、模板与检索）** | 单文档 CRUD、ES 7.x `/{index}/{type}/{id}` 兼容、`_bulk`、`_mget`、`_msearch`、`_count`、`_search`、`_async_search`、`_explain`、`_validate/query`、`_delete_by_query` / `_update_by_query` / `_reindex`（含 `?wait_for_completion=false`）、Data Streams、Component/Index/Legacy Templates、自定义 `analysis` + `_analyze`、全量 Mapping 类型与动态模板、中文分词（`ik_smart`/`ik_max_word`） | ✅ 已实现 |
+| **Tier 2（进阶查询、冷层、HA 与企业安全）** | HNSW+SQ8 多路 `knn` + RRF、Geo / CIDR / Join / Span / Percolator / RankFeature / Collapse / Suggest / PostFilter / Rescore / RuntimeMappings、全量 Metric/Bucket/Pipeline 聚合、完整 Painless AST VM + Stored Scripts、28 种 Ingest 处理器、透明冷数据查询闭环、自动故障转移 + Peer Recovery、ILM 全运维与 `_snapshot`、RBAC + API Key + DLS/FLS + Role Mapping + Audit + HTTP/Transport TLS/mTLS | ✅ 已实现 |
 | **Tier 3（显式非目标）** | JVM Java 插件生态、X-Pack Machine Learning、Watcher、跨集群复制（CCR）、ES\|QL | ⛔ 不在范围 |
 
 ---
@@ -326,6 +328,7 @@ print(resp["hits"]["hits"])
 | `--security-enabled` | `RS_SECURITY_ENABLED` | `false` | 启用 RBAC、Basic Auth 与 API Key 鉴权 |
 | `--bootstrap-password` | `RS_BOOTSTRAP_PASSWORD` | 无 | 首次启用安全模式时 `elastic` 超级管理员初始密码 |
 | `--tls-cert` / `--tls-key` | `RS_TLS_CERT` / `RS_TLS_KEY` | 无 | PEM 证书与私钥路径，配置后启用原生 `rustls` HTTPS |
+| `--transport-tls-cert` / `--transport-tls-key` / `--transport-tls-ca` | `RS_TRANSPORT_TLS_CERT` / `RS_TRANSPORT_TLS_KEY` / `RS_TRANSPORT_TLS_CA` | 无 | 可选，为集群节点间传输层（`9300`）启用 TLS / mTLS 加密认证 |
 | `--slow-query-ms` | `RS_SLOW_QUERY_MS` | `100` | 慢查询自动采集阈值（毫秒） |
 
 ---
@@ -333,10 +336,10 @@ print(resp["hits"]["hits"])
 ## 测试与验证
 
 ```bash
-# 运行全部 12 个 Crate 的单元测试与集成测试（23 项测试：含 3 节点真 OpenRaft、SIMD、WAL 撕裂恢复、HNSW、RBAC 与冷存缓存）
+# 运行全部 12 个 Crate 的单元测试与集成测试（31 项测试：含 3 节点真 OpenRaft、冷层透明检索、SIMD、WAL 撕裂恢复、全量 Query/Agg、Painless VM、28 种 Ingest、HNSW、DLS/FLS 与 REST 协议）
 cargo test --workspace
 
-# 运行 ES 8.x 全链路黑盒兼容测试套件（8 大端到端场景）
+# 运行 ES 8.x 全链路黑盒兼容测试套件（11 大端到端场景，支持开启 RS_COLD_ENABLED=1 验证冷层透明检索）
 RS_TEST_URL=http://127.0.0.1:9200 python3 tests/es_compat/test_es8_compat.py
 ```
 

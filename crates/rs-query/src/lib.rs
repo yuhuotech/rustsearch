@@ -13,6 +13,6 @@ pub use dsl::{
 pub use executor::{
     DistributedPartialResult, SearchHit, SearchResponse, collect_matching_doc_ids, execute_count,
     execute_search, execute_search_on_pit, execute_search_partial, execute_search_with_breaker,
-    finalize_partial_results,
+    explain_document, finalize_partial_results,
 };
 pub use sketches::{HllSketch, QuantileDigest};

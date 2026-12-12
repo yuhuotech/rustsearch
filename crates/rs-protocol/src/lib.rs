@@ -1,10 +1,12 @@
 pub mod advanced;
 pub mod bulk;
 pub mod cat;
+pub mod filter_path;
 pub mod handlers;
 pub mod state;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -16,8 +18,8 @@ pub use state::AppState;
 static X_ELASTIC_PRODUCT: HeaderName = HeaderName::from_static("x-elastic-product");
 static X_ENGINE_HEADER: HeaderName = HeaderName::from_static("x-rustsearch-engine");
 
-/// Injects mandatory ES 8.x client handshake headers (`X-Elastic-Product: Elasticsearch`)
-/// and negotiates `application/vnd.elasticsearch+json; compatible-with=8` when requested by official SDKs.
+/// Injects mandatory ES 8.x client handshake headers (`X-Elastic-Product: Elasticsearch`),
+/// negotiates `application/vnd.elasticsearch+json; compatible-with=8`, and applies global `?filter_path=` JSON pruning.
 pub async fn es_headers_middleware(req: Request, next: Next) -> Response {
     let wants_vnd = req
         .headers()
@@ -26,10 +28,36 @@ pub async fn es_headers_middleware(req: Request, next: Next) -> Response {
         .map(|s| s.contains("application/vnd.elasticsearch+json"))
         .unwrap_or(false);
 
+    let filter_path_expr: Option<String> = req.uri().query().and_then(extract_filter_path_query);
     let is_ui = req.uri().path().starts_with("/_ui");
     let mut resp = next.run(req).await;
 
     if !is_ui {
+        // Apply global `?filter_path=` pruning on JSON responses when requested
+        if let Some(fp) = filter_path_expr {
+            let is_json = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.contains("json"))
+                .unwrap_or(false);
+            if is_json {
+                let (mut parts, body) = resp.into_parts();
+                if let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        let filtered = filter_path::apply_filter_path(val, &fp);
+                        let new_bytes = serde_json::to_vec(&filtered).unwrap_or_default();
+                        parts.headers.remove(header::CONTENT_LENGTH);
+                        resp = Response::from_parts(parts, Body::from(new_bytes));
+                    } else {
+                        resp = Response::from_parts(parts, Body::from(bytes));
+                    }
+                } else {
+                    resp = Response::from_parts(parts, Body::empty());
+                }
+            }
+        }
+
         resp.headers_mut()
             .insert(X_ELASTIC_PRODUCT.clone(), HeaderValue::from_static("Elasticsearch"));
         resp.headers_mut()
@@ -53,16 +81,34 @@ pub async fn es_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
-/// Optional RBAC authentication & authorization middleware (active when `--security-enabled`).
+fn extract_filter_path_query(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "filter_path" && !v.is_empty() {
+                // Minimal percent-decoding for commas/wildcards if URL-encoded
+                let decoded = v
+                    .replace("%2C", ",")
+                    .replace("%2c", ",")
+                    .replace("%2A", "*")
+                    .replace("%2a", "*");
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+/// Optional RBAC authentication, DLS/FLS principal injection & audit logging middleware (active when `--security-enabled`).
 pub async fn security_auth_middleware(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     if !state.security.enabled {
         return next.run(req).await;
     }
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
+    let method_str = req.method().as_str().to_string();
     // Allow built-in Console static assets & ping unauthenticated; API calls still enforce auth.
     if path == "/_ping" || (path.starts_with("/_ui") && !path.starts_with("/_ui/api")) {
         return next.run(req).await;
@@ -74,23 +120,38 @@ pub async fn security_auth_middleware(
         .and_then(|v| v.to_str().ok());
     let principal = match state.security.authenticate_header(auth_hdr) {
         Ok(p) => p,
-        Err(reason) => return state::es_security_error(StatusCode::UNAUTHORIZED, reason),
+        Err(reason) => {
+            state
+                .security
+                .record_audit("authentication_failed", "anonymous", &method_str, &path, false, reason);
+            return state::es_security_error(StatusCode::UNAUTHORIZED, reason);
+        }
     };
 
-    let (index_target, privilege) = classify_request_privilege(req.method(), path);
+    let (index_target, privilege) = classify_request_privilege(req.method(), &path);
     if !state
         .security
         .authorize(&principal, index_target.as_deref(), privilege)
     {
-        return state::es_security_error(
-            StatusCode::FORBIDDEN,
-            &format!(
-                "action [{:?}] is unauthorized for user [{}] with roles {:?}",
-                privilege, principal.username, principal.roles
-            ),
+        let msg = format!(
+            "action [{:?}] is unauthorized for user [{}] with roles {:?}",
+            privilege, principal.username, principal.roles
         );
+        state
+            .security
+            .record_audit("access_denied", &principal.username, &method_str, &path, false, &msg);
+        return state::es_security_error(StatusCode::FORBIDDEN, &msg);
     }
 
+    state.security.record_audit(
+        "access_granted",
+        &principal.username,
+        &method_str,
+        &path,
+        true,
+        "ok",
+    );
+    req.extensions_mut().insert(principal);
     next.run(req).await
 }
 
@@ -117,9 +178,13 @@ fn classify_request_privilege(method: &Method, path: &str) -> (Option<String>, A
     let is_read_endpoint = matches!(*method, Method::GET | Method::HEAD)
         || path.ends_with("/_search")
         || path.ends_with("/_msearch")
+        || path.ends_with("/_async_search")
         || path.ends_with("/_count")
         || path.ends_with("/_mget")
         || path.ends_with("/_pit")
+        || path.ends_with("/_validate/query")
+        || path.ends_with("/_analyze")
+        || path.contains("/_explain/")
         || path.starts_with("/_search/scroll");
 
     let priv_level = if is_read_endpoint {
@@ -144,9 +209,18 @@ pub fn es_router(state: AppState) -> Router<AppState> {
         .route("/_cluster/health/{index}", get(handlers::cluster_health_index))
         .route("/_cluster/stats", get(handlers::cluster_stats))
         .route("/_cluster/state", get(handlers::cluster_state))
+        .route(
+            "/_cluster/settings",
+            get(advanced::get_cluster_settings).put(advanced::put_cluster_settings),
+        )
+        .route(
+            "/_cluster/allocation/explain",
+            get(advanced::cluster_allocation_explain).post(advanced::cluster_allocation_explain),
+        )
+        .route("/_cluster/reroute", post(advanced::cluster_reroute))
         .route("/_nodes", get(handlers::nodes_info))
         .route("/_nodes/stats", get(handlers::nodes_info))
-        // _cat APIs
+        // _cat APIs (full suite with ?h=, ?s=, ?format=json, ?v)
         .route("/_cat/indices", get(cat::cat_indices))
         .route("/_cat/indices/{index}", get(cat::cat_indices_pattern))
         .route("/_cat/health", get(cat::cat_health))
@@ -156,9 +230,27 @@ pub fn es_router(state: AppState) -> Router<AppState> {
         .route("/_cat/count/{index}", get(cat::cat_count_pattern))
         .route("/_cat/aliases", get(cat::cat_aliases))
         .route("/_cat/nodes", get(cat::cat_nodes))
-        // Global Bulk / Search / Scroll / PIT / MSearch / MGet / Count / Reindex / Refresh / Aliases
+        .route("/_cat/master", get(cat::cat_master))
+        .route("/_cat/allocation", get(cat::cat_allocation))
+        .route("/_cat/segments", get(cat::cat_segments))
+        .route("/_cat/segments/{index}", get(cat::cat_segments_pattern))
+        .route("/_cat/recovery", get(cat::cat_recovery))
+        .route("/_cat/recovery/{index}", get(cat::cat_recovery_pattern))
+        .route("/_cat/templates", get(cat::cat_templates))
+        .route("/_cat/templates/{name}", get(cat::cat_templates_pattern))
+        .route("/_cat/tasks", get(cat::cat_tasks))
+        .route("/_cat/thread_pool", get(cat::cat_thread_pool))
+        .route("/_cat/fielddata", get(cat::cat_fielddata))
+        .route("/_cat/fielddata/{fields}", get(cat::cat_fielddata_fields))
+        // Global Bulk / Search / Async Search / Scroll / PIT / MSearch / MGet / Count / Reindex / Analysis / Ops
         .route("/_bulk", post(bulk::bulk_root).put(bulk::bulk_root))
         .route("/_search", get(handlers::search_root).post(handlers::search_root))
+        .route("/_async_search", post(advanced::async_search_root))
+        .route(
+            "/_async_search/{id}",
+            get(advanced::get_async_search).delete(advanced::delete_async_search),
+        )
+        .route("/_async_search/status/{id}", get(advanced::async_search_status))
         .route(
             "/_search/scroll",
             post(advanced::scroll_next)
@@ -174,17 +266,61 @@ pub fn es_router(state: AppState) -> Router<AppState> {
         .route("/_refresh", post(handlers::refresh_all).get(handlers::refresh_all))
         .route("/_flush", post(handlers::refresh_all).get(handlers::refresh_all))
         .route("/_forcemerge", post(handlers::forcemerge_all))
+        .route("/_stats", get(handlers::index_stats_all))
+        .route("/_segments", get(handlers::segments_all))
+        .route("/_recovery", get(handlers::recovery_all))
+        .route("/_field_caps", get(handlers::field_caps_all).post(handlers::field_caps_all))
+        .route("/_cache/clear", post(handlers::cache_clear_all))
+        .route("/_resolve/index/{name}", get(handlers::resolve_index))
+        .route("/_validate/query", get(handlers::validate_query_all).post(handlers::validate_query_all))
+        .route("/_analyze", get(handlers::analyze_global).post(handlers::analyze_global))
+        .route("/_tasks", get(advanced::list_tasks))
+        .route("/_tasks/{id}", get(advanced::get_task))
+        .route("/_tasks/{id}/_cancel", post(advanced::cancel_task))
         .route("/_aliases", post(handlers::post_aliases).get(handlers::get_aliases_all))
         .route("/_alias", get(handlers::get_aliases_all))
         .route("/_mapping", get(handlers::get_mapping_all))
         .route("/_settings", get(handlers::get_settings_all))
-        // Index Templates
+        // Stored Scripts
+        .route(
+            "/_scripts/{id}",
+            put(advanced::put_script)
+                .post(advanced::put_script)
+                .get(advanced::get_script)
+                .delete(advanced::delete_script),
+        )
+        // Data Streams
+        .route("/_data_stream", get(advanced::get_data_streams_all))
+        .route(
+            "/_data_stream/{name}",
+            put(advanced::put_data_stream)
+                .get(advanced::get_data_stream)
+                .delete(advanced::delete_data_stream),
+        )
+        .route("/_data_stream/{name}/_rollover", post(advanced::rollover_data_stream))
+        // Component Templates, Index Templates & Legacy Templates
+        .route("/_component_template", get(advanced::get_component_templates_all))
+        .route(
+            "/_component_template/{name}",
+            put(advanced::put_component_template)
+                .post(advanced::put_component_template)
+                .get(advanced::get_component_template)
+                .delete(advanced::delete_component_template),
+        )
         .route("/_index_template", get(advanced::get_index_templates_all))
         .route(
             "/_index_template/{name}",
             put(advanced::put_index_template)
                 .post(advanced::put_index_template)
                 .get(advanced::get_index_template)
+                .delete(advanced::delete_index_template),
+        )
+        .route("/_template", get(advanced::get_legacy_templates_all))
+        .route(
+            "/_template/{name}",
+            put(advanced::put_index_template)
+                .post(advanced::put_index_template)
+                .get(advanced::get_legacy_template)
                 .delete(advanced::delete_index_template),
         )
         // Ingest Pipelines
@@ -199,8 +335,12 @@ pub fn es_router(state: AppState) -> Router<AppState> {
             "/_ingest/pipeline/{id}/_simulate",
             post(advanced::simulate_pipeline),
         )
-        // ILM Lifecycle Policies
+        // ILM Lifecycle Policies & Operations
         .route("/_ilm/status", get(advanced::ilm_status))
+        .route("/_ilm/start", post(advanced::ilm_start))
+        .route("/_ilm/stop", post(advanced::ilm_stop))
+        .route("/_ilm/explain", get(advanced::ilm_explain_all))
+        .route("/_ilm/move/{index}", post(advanced::ilm_move))
         .route("/_ilm/policy", get(advanced::get_ilm_policies_all))
         .route(
             "/_ilm/policy/{name}",
@@ -228,8 +368,9 @@ pub fn es_router(state: AppState) -> Router<AppState> {
             "/_snapshot/{repo}/{snapshot}/_restore",
             post(advanced::restore_snapshot),
         )
-        // Security RBAC & API Keys
+        // Security RBAC, DLS/FLS, Password Change, Role Mappings, API Keys & Audit Log
         .route("/_security/_authenticate", get(advanced::security_authenticate))
+        .route("/_security/_audit", get(advanced::get_security_audit))
         .route("/_security/user", get(advanced::get_security_users))
         .route(
             "/_security/user/{name}",
@@ -238,6 +379,10 @@ pub fn es_router(state: AppState) -> Router<AppState> {
                 .get(advanced::get_security_users)
                 .delete(advanced::delete_security_user),
         )
+        .route(
+            "/_security/user/{name}/_password",
+            put(advanced::change_security_password).post(advanced::change_security_password),
+        )
         .route("/_security/role", get(advanced::get_security_roles))
         .route(
             "/_security/role/{name}",
@@ -245,6 +390,14 @@ pub fn es_router(state: AppState) -> Router<AppState> {
                 .post(advanced::put_security_role)
                 .get(advanced::get_security_roles)
                 .delete(advanced::delete_security_role),
+        )
+        .route("/_security/role_mapping", get(advanced::get_role_mappings))
+        .route(
+            "/_security/role_mapping/{name}",
+            put(advanced::put_role_mapping)
+                .post(advanced::put_role_mapping)
+                .get(advanced::get_role_mappings)
+                .delete(advanced::delete_role_mapping),
         )
         .route(
             "/_security/api_key",
@@ -260,6 +413,42 @@ pub fn es_router(state: AppState) -> Router<AppState> {
                 .get(handlers::get_index)
                 .head(handlers::head_index)
                 .delete(handlers::delete_index),
+        )
+        .route("/{index}/_open", post(handlers::open_index))
+        .route("/{index}/_close", post(handlers::close_index))
+        .route(
+            "/{index}/_clone/{target}",
+            put(handlers::clone_index).post(handlers::clone_index),
+        )
+        .route(
+            "/{index}/_shrink/{target}",
+            put(handlers::shrink_index).post(handlers::shrink_index),
+        )
+        .route(
+            "/{index}/_split/{target}",
+            put(handlers::split_index).post(handlers::split_index),
+        )
+        .route("/{index}/_stats", get(handlers::index_stats_pattern))
+        .route("/{index}/_segments", get(handlers::segments_pattern))
+        .route("/{index}/_recovery", get(handlers::recovery_pattern))
+        .route(
+            "/{index}/_field_caps",
+            get(handlers::field_caps_pattern).post(handlers::field_caps_pattern),
+        )
+        .route("/{index}/_cache/clear", post(handlers::cache_clear_pattern))
+        .route("/{index}/_ilm/explain", get(advanced::ilm_explain_index))
+        .route("/{index}/_ilm/retry", post(advanced::ilm_retry))
+        .route(
+            "/{index}/_validate/query",
+            get(handlers::validate_query_index).post(handlers::validate_query_index),
+        )
+        .route(
+            "/{index}/_analyze",
+            get(handlers::analyze_index).post(handlers::analyze_index),
+        )
+        .route(
+            "/{index}/_explain/{id}",
+            get(handlers::explain_doc).post(handlers::explain_doc),
         )
         .route(
             "/{index}/_mapping",
@@ -281,6 +470,7 @@ pub fn es_router(state: AppState) -> Router<AppState> {
         .route("/{index}/_pit", post(advanced::create_pit))
         .route("/{index}/_bulk", post(bulk::bulk_index).put(bulk::bulk_index))
         .route("/{index}/_search", get(handlers::search_index).post(handlers::search_index))
+        .route("/{index}/_async_search", post(advanced::async_search_index))
         .route("/{index}/_msearch", get(handlers::msearch_index).post(handlers::msearch_index))
         .route("/{index}/_mget", get(handlers::mget_index).post(handlers::mget_index))
         .route("/{index}/_count", get(handlers::count_index).post(handlers::count_index))
@@ -307,6 +497,16 @@ pub fn es_router(state: AppState) -> Router<AppState> {
         .route(
             "/{index}/_source/{id}",
             get(handlers::get_doc_source).head(handlers::head_doc),
+        )
+        // ES 7.x Legacy Typed Document Compatibility (static `_` routes above always take precedence)
+        .route("/{index}/{doc_type}", post(handlers::legacy_post_doc))
+        .route(
+            "/{index}/{doc_type}/{id}",
+            put(handlers::legacy_put_doc)
+                .post(handlers::legacy_put_doc)
+                .get(handlers::legacy_get_doc)
+                .head(handlers::legacy_head_doc)
+                .delete(handlers::legacy_delete_doc),
         )
         .layer(middleware::from_fn_with_state(state, security_auth_middleware))
         .layer(middleware::from_fn(es_headers_middleware))
@@ -463,5 +663,322 @@ mod tests {
             .unwrap();
         let pit_sj: Value = serde_json::from_slice(&axum::body::to_bytes(pit_s.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(pit_sj["hits"]["total"]["value"], 2);
+    }
+
+    #[tokio::test]
+    async fn test_full_es8_rest_compat_data_streams_templates_ops_and_dls_fls() {
+        use base64::Engine;
+        let dir = tempdir().unwrap();
+        let mut cfg = NodeConfig::default();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.transport_port = 29402;
+        cfg.security_enabled = true;
+        cfg.bootstrap_password = Some("adminpass".into());
+        let engine = Arc::new(StorageEngine::open(cfg).unwrap());
+        let coord = ClusterCoordinator::start(engine).await.unwrap();
+        let security =
+            Arc::new(SecurityManager::open(dir.path(), true, Some("adminpass")).unwrap());
+        let telemetry = Arc::new(Telemetry::new(100));
+        let state = AppState::new(coord, security, telemetry);
+        let app = es_router(state.clone()).with_state(state);
+
+        let admin_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("elastic:adminpass")
+        );
+
+        let send = |method: Method, uri: &str, auth: &str, body_opt: Option<Value>| {
+            let app_c = app.clone();
+            let auth_s = auth.to_string();
+            let uri_s = uri.to_string();
+            async move {
+                let b = match body_opt {
+                    Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+                    None => Body::empty(),
+                };
+                let resp = app_c
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri_s)
+                            .header("authorization", auth_s)
+                            .header("content-type", "application/json")
+                            .body(b)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let val: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+                (st, val)
+            }
+        };
+
+        // 1. Component Template + Index Template (composed_of + data_stream) + Data Stream rollover
+        let (st, _) = send(
+            Method::PUT,
+            "/_component_template/base_logs",
+            &admin_auth,
+            Some(json!({
+                "template": {
+                    "mappings": {
+                        "properties": {
+                            "tenant": { "type": "keyword" },
+                            "secret": { "type": "keyword" },
+                            "msg": { "type": "text" }
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, _) = send(
+            Method::PUT,
+            "/_index_template/logs_tpl",
+            &admin_auth,
+            Some(json!({
+                "index_patterns": ["logs-*"],
+                "composed_of": ["base_logs"],
+                "data_stream": {}
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, _) = send(Method::PUT, "/_data_stream/logs-app", &admin_auth, None).await;
+        assert_eq!(st, 200);
+
+        let (st, _) = send(
+            Method::POST,
+            "/logs-app/_doc?refresh=true",
+            &admin_auth,
+            Some(json!({ "@timestamp": "2026-12-12T10:00:00Z", "tenant": "acme", "secret": "s1", "msg": "hello" })),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let (st, rr) = send(
+            Method::POST,
+            "/logs-app/_rollover",
+            &admin_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(rr["rolled_over"], true);
+
+        let (st, _) = send(
+            Method::POST,
+            "/logs-app/_doc?refresh=true",
+            &admin_auth,
+            Some(json!({ "@timestamp": "2026-12-12T11:00:00Z", "tenant": "beta", "secret": "s2", "msg": "world" })),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        // Search across Data Stream sees both backing indices + global ?filter_path= works!
+        let (st, ds_s) = send(
+            Method::POST,
+            "/logs-app/_search?filter_path=hits.total.value,hits.hits._source.tenant",
+            &admin_auth,
+            Some(json!({ "query": { "match_all": {} } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(ds_s["hits"]["total"]["value"], 2);
+        assert!(ds_s.get("took").is_none());
+
+        // 2. HTTP-level DLS + FLS enforcement + Role Mapping + Password Change + Audit Log
+        let (st, _) = send(
+            Method::PUT,
+            "/_security/role/acme_reader",
+            &admin_auth,
+            Some(json!({
+                "cluster": ["monitor"],
+                "indices": [{
+                    "names": ["logs-*", ".ds-logs-*"],
+                    "privileges": ["read"],
+                    "query": { "term": { "tenant": "acme" } },
+                    "field_security": { "grant": ["*"], "except": ["secret"] }
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, _) = send(
+            Method::PUT,
+            "/_security/user/acme_user",
+            &admin_auth,
+            Some(json!({ "password": "old", "roles": [] })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _) = send(
+            Method::PUT,
+            "/_security/user/acme_user/_password",
+            &admin_auth,
+            Some(json!({ "password": "new" })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _) = send(
+            Method::PUT,
+            "/_security/role_mapping/acme_map",
+            &admin_auth,
+            Some(json!({ "roles": ["acme_reader"], "rules": { "field": { "username": "acme_*" } } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let acme_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("acme_user:new")
+        );
+        let (st, dls_resp) = send(
+            Method::POST,
+            "/logs-app/_search",
+            &acme_auth,
+            Some(json!({ "query": { "match_all": {} } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(dls_resp["hits"]["total"]["value"], 1);
+        assert_eq!(dls_resp["hits"]["hits"][0]["_source"]["tenant"], "acme");
+        assert!(dls_resp["hits"]["hits"][0]["_source"].get("secret").is_none());
+
+        let (st, audit) = send(Method::GET, "/_security/_audit", &admin_auth, None).await;
+        assert_eq!(st, 200);
+        assert!(!audit["events"].as_array().unwrap().is_empty());
+
+        // 3. Stored Scripts + /_analyze + Index Lifecycle (_close/_open/_clone/_stats/_segments/_field_caps/_explain/_validate/query)
+        let (st, _) = send(
+            Method::PUT,
+            "/_scripts/add_one",
+            &admin_auth,
+            Some(json!({ "script": { "lang": "painless", "source": "ctx._source.count += params.n" } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, _) = send(
+            Method::PUT,
+            "/ops_idx",
+            &admin_auth,
+            Some(json!({
+                "settings": {
+                    "analysis": {
+                        "filter": { "my_syn": { "type": "synonym", "synonyms": ["fast, rapid"] } },
+                        "analyzer": { "my_an": { "tokenizer": "standard", "filter": ["lowercase", "my_syn"] } }
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, an_res) = send(
+            Method::POST,
+            "/ops_idx/_analyze",
+            &admin_auth,
+            Some(json!({ "analyzer": "my_an", "text": "Fast" })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(an_res["tokens"].as_array().unwrap().len() >= 2);
+
+        // ES 7.x legacy typed document path + stored script update
+        let (st, _) = send(
+            Method::PUT,
+            "/ops_idx/article/d1?refresh=true",
+            &admin_auth,
+            Some(json!({ "title": "hello", "count": 1 })),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let (st, _) = send(
+            Method::POST,
+            "/ops_idx/_update/d1?refresh=true",
+            &admin_auth,
+            Some(json!({ "script": { "id": "add_one", "params": { "n": 4 } } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, g1) = send(Method::GET, "/ops_idx/article/d1", &admin_auth, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(g1["_source"]["count"], 5);
+
+        // _explain & _validate/query
+        let (st, exp) = send(
+            Method::POST,
+            "/ops_idx/_explain/d1",
+            &admin_auth,
+            Some(json!({ "query": { "match": { "title": "hello" } } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(exp["matched"], true);
+
+        let (st, val_q) = send(
+            Method::POST,
+            "/ops_idx/_validate/query",
+            &admin_auth,
+            Some(json!({ "query": { "term": { "count": 5 } } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(val_q["valid"], true);
+
+        // _close blocks reads, _open restores, _clone copies docs
+        let (st, _) = send(Method::POST, "/ops_idx/_close", &admin_auth, None).await;
+        assert_eq!(st, 200);
+        let (st, _) = send(Method::POST, "/ops_idx/_search", &admin_auth, Some(json!({}))).await;
+        assert_eq!(st, 400);
+        let (st, _) = send(Method::POST, "/ops_idx/_open", &admin_auth, None).await;
+        assert_eq!(st, 200);
+        let (st, cl) = send(Method::POST, "/ops_idx/_clone/ops_clone", &admin_auth, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(cl["copied_docs"], 1);
+
+        // _stats, _segments, _recovery, _field_caps, _resolve/index, _cat/* with ?h= & ?s=, _async_search, _cluster/settings, _ilm/stop/start
+        for ep in [
+            "/ops_idx/_stats",
+            "/ops_idx/_segments",
+            "/ops_idx/_recovery",
+            "/ops_idx/_field_caps?fields=*",
+            "/_resolve/index/ops*",
+            "/_cat/indices?format=json&h=index,docs.count&s=index:asc",
+            "/_cat/allocation?format=json",
+            "/_cat/segments?format=json",
+            "/_cat/recovery?format=json",
+            "/_cat/templates?format=json",
+            "/_cat/tasks?format=json",
+            "/_cat/master?format=json",
+            "/_cat/thread_pool?format=json",
+            "/_cat/fielddata?format=json",
+            "/_cluster/settings?include_defaults=true",
+            "/_tasks",
+            "/_ilm/explain",
+        ] {
+            let (st, _) = send(Method::GET, ep, &admin_auth, None).await;
+            assert_eq!(st, 200, "endpoint {ep} failed with {st}");
+        }
+
+        let (st, as_res) = send(
+            Method::POST,
+            "/ops_idx/_async_search?wait_for_completion_timeout=2s",
+            &admin_auth,
+            Some(json!({ "query": { "match_all": {} } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(as_res["is_running"], false);
+        assert_eq!(as_res["response"]["hits"]["total"]["value"], 1);
     }
 }

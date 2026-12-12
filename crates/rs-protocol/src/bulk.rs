@@ -37,8 +37,18 @@ struct ParsedMetaLine {
     index: String,
     id: String,
     routing: Option<String>,
+    pipeline: Option<String>,
     if_seq_no: Option<u64>,
     if_primary_term: Option<u64>,
+}
+
+enum BulkPendingSlot {
+    Executed(usize, &'static str),
+    Dropped {
+        action: &'static str,
+        index: String,
+        id: String,
+    },
 }
 
 async fn handle_bulk(
@@ -55,7 +65,7 @@ async fn handle_bulk(
 
     let mut lines = text.lines().peekable();
     let mut actions: Vec<BulkAction> = Vec::new();
-    let mut action_names: Vec<&'static str> = Vec::new();
+    let mut slots: Vec<BulkPendingSlot> = Vec::new();
     let mut doc_count = 0u64;
 
     while let Some(raw_line) = lines.next() {
@@ -80,11 +90,20 @@ async fn handle_bulk(
                 } else {
                     WriteOpType::Index
                 };
-                let raw_src = state.engine.apply_ingest_pipeline(
+                let eff_pipe = parsed.pipeline.as_deref().or(params.pipeline.as_deref());
+                let Some(raw_src) = state.engine.apply_ingest_pipeline(
                     &parsed.index,
-                    params.pipeline.as_deref(),
+                    eff_pipe,
                     doc_line.as_bytes().to_vec(),
-                )?;
+                )? else {
+                    slots.push(BulkPendingSlot::Dropped {
+                        action: parsed.action_name,
+                        index: parsed.index,
+                        id: parsed.id,
+                    });
+                    continue;
+                };
+                let idx_pos = actions.len();
                 actions.push(BulkAction {
                     index: parsed.index,
                     id: parsed.id.clone(),
@@ -97,10 +116,11 @@ async fn handle_bulk(
                         if_primary_term: parsed.if_primary_term,
                     },
                 });
-                action_names.push(parsed.action_name);
+                slots.push(BulkPendingSlot::Executed(idx_pos, parsed.action_name));
                 doc_count += 1;
             }
             "delete" => {
+                let idx_pos = actions.len();
                 actions.push(BulkAction {
                     index: parsed.index,
                     id: parsed.id.clone(),
@@ -111,7 +131,7 @@ async fn handle_bulk(
                         if_primary_term: parsed.if_primary_term,
                     },
                 });
-                action_names.push("delete");
+                slots.push(BulkPendingSlot::Executed(idx_pos, "delete"));
             }
             "update" => {
                 let upd_line = lines.next().ok_or_else(|| {
@@ -120,71 +140,112 @@ async fn handle_bulk(
                 let upd_val: Value = serde_json::from_str(upd_line).map_err(|e| {
                     RsError::ParsingException(format!("invalid bulk update body: {e}"))
                 })?;
-                let doc_patch = upd_val.get("doc").cloned().unwrap_or(Value::Null);
-                let doc_as_upsert = upd_val
-                    .get("doc_as_upsert")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                actions.push(BulkAction {
-                    index: parsed.index,
-                    id: parsed.id.clone(),
-                    routing: parsed.routing,
-                    request: ShardWriteRequest::Update {
-                        id: parsed.id,
-                        doc_patch,
-                        doc_as_upsert,
-                        if_seq_no: parsed.if_seq_no,
-                        if_primary_term: parsed.if_primary_term,
-                    },
-                });
-                action_names.push("update");
+                let idx_pos = actions.len();
+                if let Some(script_val) = upd_val.get("script") {
+                    let mut script = rs_schema::ScriptSpec::from_es_json(script_val)?;
+                    script = state.engine.resolve_script(script)?;
+                    let upsert = upd_val.get("upsert").cloned();
+                    actions.push(BulkAction {
+                        index: parsed.index,
+                        id: parsed.id.clone(),
+                        routing: parsed.routing,
+                        request: ShardWriteRequest::ScriptUpdate {
+                            id: parsed.id,
+                            script,
+                            upsert,
+                            if_seq_no: parsed.if_seq_no,
+                            if_primary_term: parsed.if_primary_term,
+                        },
+                    });
+                } else {
+                    let doc_patch = upd_val.get("doc").cloned().unwrap_or(Value::Null);
+                    let doc_as_upsert = upd_val
+                        .get("doc_as_upsert")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    actions.push(BulkAction {
+                        index: parsed.index,
+                        id: parsed.id.clone(),
+                        routing: parsed.routing,
+                        request: ShardWriteRequest::Update {
+                            id: parsed.id,
+                            doc_patch,
+                            doc_as_upsert,
+                            if_seq_no: parsed.if_seq_no,
+                            if_primary_term: parsed.if_primary_term,
+                        },
+                    });
+                }
+                slots.push(BulkPendingSlot::Executed(idx_pos, "update"));
                 doc_count += 1;
             }
             _ => unreachable!(),
         }
     }
 
-    let results = state.coord.distributed_bulk(actions, refresh).await?;
+    let results = if actions.is_empty() {
+        Vec::new()
+    } else {
+        state.coord.distributed_bulk(actions, refresh).await?
+    };
 
     let mut has_errors = false;
-    let mut items_json = Vec::with_capacity(results.len());
-    for (act_name, res) in action_names.into_iter().zip(results.into_iter()) {
+    let mut items_json = Vec::with_capacity(slots.len());
+    for slot in slots {
         let mut entry = Map::new();
-        match res.outcome {
-            Ok(out) => {
-                let status = match out.result {
-                    "created" => 201,
-                    "not_found" => 404,
-                    _ => 200,
-                };
+        match slot {
+            BulkPendingSlot::Dropped { action, index, id } => {
                 entry.insert(
-                    act_name.to_string(),
+                    action.to_string(),
                     json!({
-                        "_index": res.index,
-                        "_id": out.id,
-                        "_version": out.version,
-                        "result": out.result,
-                        "_shards": { "total": 1, "successful": 1, "failed": 0 },
-                        "_seq_no": out.seq_no,
-                        "_primary_term": out.primary_term,
-                        "status": status
+                        "_index": index,
+                        "_id": id,
+                        "_version": -1,
+                        "result": "noop",
+                        "_shards": { "total": 0, "successful": 0, "failed": 0 },
+                        "status": 200
                     }),
                 );
             }
-            Err(err) => {
-                has_errors = true;
-                state.telemetry.record_error();
-                entry.insert(
-                    act_name.to_string(),
-                    json!({
-                        "_index": res.index,
-                        "status": err.status_code(),
-                        "error": {
-                            "type": err.es_error_type(),
-                            "reason": err.to_string()
-                        }
-                    }),
-                );
+            BulkPendingSlot::Executed(pos, act_name) => {
+                let res = &results[pos];
+                match &res.outcome {
+                    Ok(out) => {
+                        let status = match out.result {
+                            "created" => 201,
+                            "not_found" => 404,
+                            _ => 200,
+                        };
+                        entry.insert(
+                            act_name.to_string(),
+                            json!({
+                                "_index": res.index,
+                                "_id": out.id,
+                                "_version": out.version,
+                                "result": out.result,
+                                "_shards": { "total": 1, "successful": 1, "failed": 0 },
+                                "_seq_no": out.seq_no,
+                                "_primary_term": out.primary_term,
+                                "status": status
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        has_errors = true;
+                        state.telemetry.record_error();
+                        entry.insert(
+                            act_name.to_string(),
+                            json!({
+                                "_index": res.index,
+                                "status": err.status_code(),
+                                "error": {
+                                    "type": err.es_error_type(),
+                                    "reason": err.to_string()
+                                }
+                            }),
+                        );
+                    }
+                }
             }
         }
         items_json.push(Value::Object(entry));
@@ -245,6 +306,10 @@ fn parse_action_meta(val: &Value, default_index: Option<&str>) -> Result<ParsedM
         .or_else(|| meta.get("_routing"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let pipeline = meta
+        .get("pipeline")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let if_seq_no = meta.get("if_seq_no").and_then(|v| v.as_u64());
     let if_primary_term = meta.get("if_primary_term").and_then(|v| v.as_u64());
 
@@ -253,6 +318,7 @@ fn parse_action_meta(val: &Value, default_index: Option<&str>) -> Result<ParsedM
         index,
         id,
         routing,
+        pipeline,
         if_seq_no,
         if_primary_term,
     })

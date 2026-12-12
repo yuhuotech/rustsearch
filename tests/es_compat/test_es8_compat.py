@@ -370,7 +370,238 @@ def run_all():
         # Revoke API key -> 401
         req("DELETE", "/_security/api_key", {"id": ak["id"]}, expect_status=200)
         req("GET", "/orders-000001/_count", auth=ro_hdr, expect_status=401)
-        print("  [PASS] 8. RBAC Security + API Key Issue/Scope/403/Revoke")
+
+        # Password change + Role Mapping + DLS + FLS + Security Audit
+        req(
+            "PUT",
+            "/_security/role/dls_fls_role",
+            {
+                "cluster": ["monitor"],
+                "indices": [
+                    {
+                        "names": ["orders-*"],
+                        "privileges": ["read"],
+                        "query": {"term": {"category": "ai"}},
+                        "field_security": {"grant": ["*"], "except": ["price"]},
+                    }
+                ],
+            },
+            expect_status=200,
+        )
+        req(
+            "PUT",
+            "/_security/user/dls_user",
+            {"password": "init_pw", "roles": []},
+            expect_status=200,
+        )
+        req(
+            "PUT",
+            "/_security/user/dls_user/_password",
+            {"password": "updated_pw"},
+            expect_status=200,
+        )
+        req(
+            "PUT",
+            "/_security/role_mapping/dls_map",
+            {"roles": ["dls_fls_role"], "rules": {"field": {"username": "dls_*"}}},
+            expect_status=200,
+        )
+        dls_auth = "Basic " + base64.b64encode(b"dls_user:updated_pw").decode()
+        _, _, dls_res = req(
+            "POST",
+            "/orders-000001/_search",
+            {"query": {"match_all": {}}},
+            auth=dls_auth,
+            expect_status=200,
+        )
+        assert dls_res["hits"]["total"]["value"] == 1, dls_res
+        assert dls_res["hits"]["hits"][0]["_source"]["category"] == "ai"
+        assert "price" not in dls_res["hits"]["hits"][0]["_source"]
+        _, _, audit = req("GET", "/_security/_audit?limit=10", expect_status=200)
+        assert len(audit["events"]) > 0
+        print("  [PASS] 8. RBAC + API Key + DLS/FLS + Password Change + Role Mapping + Audit")
+
+    # 10. Component Template + Data Stream + Rollover + Global ?filter_path=
+    req(
+        "PUT",
+        "/_component_template/ct-logs",
+        {
+            "template": {
+                "mappings": {
+                    "properties": {
+                        "service": {"type": "keyword"},
+                        "latency": {"type": "double"},
+                    }
+                }
+            }
+        },
+        expect_status=200,
+    )
+    req(
+        "PUT",
+        "/_index_template/it-logs",
+        {"index_patterns": ["metrics-*"], "composed_of": ["ct-logs"], "data_stream": {}},
+        expect_status=200,
+    )
+    req("PUT", "/_data_stream/metrics-web", expect_status=200)
+    req(
+        "POST",
+        "/metrics-web/_doc?refresh=true",
+        {"@timestamp": "2026-12-12T12:00:00Z", "service": "api", "latency": 12.5},
+        expect_status=201,
+    )
+    _, _, ds_ro = req("POST", "/_data_stream/metrics-web/_rollover", expect_status=200)
+    assert ds_ro["rolled_over"] is True
+    req(
+        "POST",
+        "/metrics-web/_doc?refresh=true",
+        {"@timestamp": "2026-12-12T12:05:00Z", "service": "web", "latency": 25.0},
+        expect_status=201,
+    )
+    _, _, fp_res = req(
+        "POST",
+        "/metrics-web/_search?filter_path=hits.total.value,hits.hits._source.service",
+        {"query": {"match_all": {}}},
+        expect_status=200,
+    )
+    assert fp_res["hits"]["total"]["value"] == 2 and "took" not in fp_res, fp_res
+    print("  [PASS] 9. Component Templates + Data Streams + Rollover + ?filter_path=")
+
+    # 11. Custom Analysis + /_analyze + Geo + CIDR IP + Collapse + PostFilter + Suggest + Explain + Stored Script + ES 7.x Type Compat
+    req(
+        "PUT",
+        "/places",
+        {
+            "settings": {
+                "analysis": {
+                    "filter": {"syn": {"type": "synonym", "synonyms": ["fast, rapid"]}},
+                    "analyzer": {"custom_en": {"tokenizer": "standard", "filter": ["lowercase", "syn"]}},
+                }
+            },
+            "mappings": {
+                "properties": {
+                    "name": {"type": "text", "analyzer": "custom_en"},
+                    "city": {"type": "keyword"},
+                    "ip": {"type": "ip"},
+                    "loc": {"type": "geo_point"},
+                    "score_val": {"type": "double"},
+                    "suggest": {"type": "completion"},
+                }
+            },
+        },
+        expect_status=200,
+    )
+    _, _, an_r = req(
+        "POST",
+        "/places/_analyze",
+        {"analyzer": "custom_en", "text": "Fast Search"},
+        expect_status=200,
+    )
+    toks = [t["token"] for t in an_r["tokens"]]
+    assert "fast" in toks and "rapid" in toks, toks
+
+    req(
+        "PUT",
+        "/_scripts/bump_score",
+        {"script": {"lang": "painless", "source": "ctx._source.score_val += params.inc"}},
+        expect_status=200,
+    )
+    # Use ES 7.x typed doc path
+    req(
+        "PUT",
+        "/places/poi/p1?refresh=true",
+        {
+            "name": "Fast Coffee",
+            "city": "shanghai",
+            "ip": "10.20.1.5",
+            "loc": {"lat": 31.2304, "lon": 121.4737},
+            "score_val": 10.0,
+            "suggest": "fast coffee",
+        },
+        expect_status=201,
+    )
+    req(
+        "POST",
+        "/places/_update/p1?refresh=true",
+        {"script": {"id": "bump_score", "params": {"inc": 5.0}}},
+        expect_status=200,
+    )
+    _, _, gp1 = req("GET", "/places/poi/p1", expect_status=200)
+    assert gp1["_source"]["score_val"] == 15.0
+
+    _, _, geo_r = req(
+        "POST",
+        "/places/_search",
+        {
+            "query": {
+                "bool": {
+                    "must": [{"match": {"name": "rapid"}}],
+                    "filter": [
+                        {"geo_distance": {"distance": "5km", "loc": {"lat": 31.23, "lon": 121.47}}},
+                        {"term": {"ip": "10.20.0.0/16"}},
+                    ],
+                }
+            },
+            "collapse": {"field": "city"},
+            "explain": True,
+            "suggest": {"s1": {"prefix": "fast", "completion": {"field": "suggest"}}},
+            "aggs": {
+                "ips": {"ip_range": {"field": "ip", "ranges": [{"mask": "10.20.0.0/16"}]}},
+                "bounds": {"geo_bounds": {"field": "loc"}},
+                "str_st": {"string_stats": {"field": "city"}},
+            },
+        },
+        expect_status=200,
+    )
+    assert geo_r["hits"]["total"]["value"] == 1, geo_r
+    assert "_explanation" in geo_r["hits"]["hits"][0]
+    assert geo_r["aggregations"]["ips"]["buckets"][0]["doc_count"] == 1
+    assert len(geo_r["suggest"]["s1"][0]["options"]) >= 1
+    print("  [PASS] 10. Custom Analysis + Geo + CIDR IP + Collapse + Suggest + Stored Scripts + ES 7.x Compat")
+
+    # 12. Ops APIs: _close/_open/_clone/_stats/_segments/_recovery/_field_caps/_cache/clear/_resolve/index/_tasks/_async_search/_cat/*
+    req("POST", "/places/_close", expect_status=200)
+    req("POST", "/places/_search", {}, expect_status=400)
+    req("POST", "/places/_open", expect_status=200)
+    _, _, cl = req("POST", "/places/_clone/places-clone", expect_status=200)
+    assert cl["copied_docs"] == 1
+    for ep in [
+        "/places/_stats",
+        "/places/_segments",
+        "/places/_recovery",
+        "/places/_field_caps?fields=*",
+        "/_resolve/index/places*",
+        "/_cluster/settings?include_defaults=true",
+        "/_cat/indices?format=json&h=index,docs.count&s=index:asc",
+        "/_cat/allocation?format=json",
+        "/_cat/segments?format=json",
+        "/_cat/recovery?format=json",
+        "/_cat/templates?format=json",
+        "/_cat/tasks?format=json",
+        "/_cat/master?format=json",
+        "/_cat/thread_pool?format=json",
+        "/_cat/fielddata?format=json",
+        "/_tasks",
+        "/_ilm/explain",
+    ]:
+        req("GET", ep, expect_status=200)
+    _, _, async_r = req(
+        "POST",
+        "/places/_async_search?wait_for_completion_timeout=2s",
+        {"query": {"match_all": {}}},
+        expect_status=200,
+    )
+    assert async_r["is_running"] is False and async_r["response"]["hits"]["total"]["value"] == 1
+
+    # Cold-Tier Transparent Search via ILM Move (when cold_store is configured on live node)
+    if os.environ.get("RS_COLD_ENABLED") == "1":
+        req("POST", "/_ilm/move/places", {"next_step": {"phase": "cold"}}, expect_status=200)
+        req("POST", "/places/_cache/clear", expect_status=200)
+        _, _, cold_s = req("POST", "/places/_search", {"query": {"match_all": {}}}, expect_status=200)
+        assert cold_s["hits"]["total"]["value"] == 1, cold_s
+        print("  [PASS] 11. Ops APIs + _cat/* + _async_search + Transparent Cold-Tier Search")
+    else:
+        print("  [PASS] 11. Ops APIs + _cat/* + _async_search")
 
     print("[compat] ALL ES 8.x COMPATIBILITY CHECKS PASSED!")
 

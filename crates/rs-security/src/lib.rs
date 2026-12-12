@@ -7,8 +7,9 @@ use rand::RngCore;
 use rs_common::{Result, RsError};
 use rs_storage::wildcard_match;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,10 +26,57 @@ pub enum ActionPrivilege {
     ClusterAdmin,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FieldSecuritySpec {
+    #[serde(default)]
+    pub grant: Vec<String>,
+    #[serde(default)]
+    pub except: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexPrivilegeRule {
     pub names: Vec<String>,
     pub privileges: Vec<String>, // "all" | "read" | "write" | "manage" | "create_index" | "delete"
+    #[serde(default)]
+    pub field_security: Option<FieldSecuritySpec>,
+    /// Optional ES Document-Level Security (DLS) query JSON (object or stringified JSON).
+    #[serde(default)]
+    pub query: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DlsFlsPolicy {
+    pub unrestricted: bool,
+    pub dls_query: Option<Value>,
+    pub fls_includes: Vec<String>,
+    pub fls_excludes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleMappingSpec {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub rules: Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub timestamp_ms: i64,
+    pub event_type: String,
+    pub username: String,
+    pub method: String,
+    pub path: String,
+    pub allowed: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,13 +125,18 @@ struct SecurityStoreData {
     users: BTreeMap<String, UserRecord>,
     roles: BTreeMap<String, RoleSpec>,
     api_keys: BTreeMap<String, ApiKeyRecord>,
+    #[serde(default)]
+    role_mappings: BTreeMap<String, RoleMappingSpec>,
 }
 
-/// Persistent RBAC Security Manager supporting ES-compatible Basic Auth, API Keys, Users, and Roles.
+/// Persistent RBAC Security Manager supporting ES-compatible Basic Auth, API Keys, Users, Roles,
+/// Document-Level Security (DLS), Field-Level Security (FLS), Role Mappings, and Audit Logging.
 pub struct SecurityManager {
     pub enabled: bool,
     path: PathBuf,
+    audit_path: PathBuf,
     data: RwLock<SecurityStoreData>,
+    audit_ring: RwLock<VecDeque<AuditEvent>>,
 }
 
 impl SecurityManager {
@@ -103,6 +156,8 @@ impl SecurityManager {
             indices: vec![IndexPrivilegeRule {
                 names: vec!["*".into()],
                 privileges: vec!["all".into()],
+                field_security: None,
+                query: None,
             }],
         });
         store.roles.entry("reader".into()).or_insert(RoleSpec {
@@ -111,6 +166,8 @@ impl SecurityManager {
             indices: vec![IndexPrivilegeRule {
                 names: vec!["*".into()],
                 privileges: vec!["read".into()],
+                field_security: None,
+                query: None,
             }],
         });
         store.roles.entry("writer".into()).or_insert(RoleSpec {
@@ -119,6 +176,8 @@ impl SecurityManager {
             indices: vec![IndexPrivilegeRule {
                 names: vec!["*".into()],
                 privileges: vec!["read".into(), "write".into(), "create_index".into()],
+                field_security: None,
+                query: None,
             }],
         });
 
@@ -143,7 +202,9 @@ impl SecurityManager {
         let mgr = Self {
             enabled,
             path,
+            audit_path: data_dir.join("security_audit.jsonl"),
             data: RwLock::new(store),
+            audit_ring: RwLock::new(VecDeque::with_capacity(256)),
         };
         mgr.persist()?;
         Ok(mgr)
@@ -190,9 +251,11 @@ impl SecurityManager {
             if !rec.enabled || !verify_password(pass, &rec.password_salt, &rec.password_hash) {
                 return Err("invalid username or password");
             }
+            let mut effective_roles = rec.roles.clone();
+            apply_role_mappings(&guard.role_mappings, &rec.username, &mut effective_roles);
             return Ok(AuthenticatedPrincipal {
                 username: rec.username.clone(),
-                roles: rec.roles.clone(),
+                roles: effective_roles,
                 auth_type: "basic".into(),
             });
         }
@@ -285,6 +348,195 @@ impl SecurityManager {
             }
         }
         false
+    }
+
+    /// Resolves effective Document-Level Security (DLS) query and Field-Level Security (FLS) filters
+    /// for a principal reading `index_target`.
+    pub fn resolve_dls_fls(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        index_target: &str,
+    ) -> DlsFlsPolicy {
+        if !self.enabled || principal.roles.iter().any(|r| r == "superuser") {
+            return DlsFlsPolicy {
+                unrestricted: true,
+                ..Default::default()
+            };
+        }
+        let guard = self.data.read();
+        let mut dls_queries: Vec<Value> = Vec::new();
+        let mut any_unrestricted_docs = false;
+        let mut fls_grants: Vec<String> = Vec::new();
+        let mut fls_excepts: Vec<String> = Vec::new();
+        let mut any_unrestricted_fields = false;
+
+        for role_name in &principal.roles {
+            let Some(role) = guard.roles.get(role_name) else {
+                continue;
+            };
+            for rule in &role.indices {
+                let name_ok = index_target == "_all"
+                    || index_target == "*"
+                    || rule
+                        .names
+                        .iter()
+                        .any(|pat| pat == "*" || wildcard_match(pat, index_target));
+                if !name_ok {
+                    continue;
+                }
+                let can_read = rule
+                    .privileges
+                    .iter()
+                    .any(|p| matches!(p.as_str(), "all" | "read"));
+                if !can_read {
+                    continue;
+                }
+                if let Some(q) = &rule.query {
+                    // ES allows `query` to be either a JSON object or a stringified JSON query
+                    let parsed_q = if let Some(s) = q.as_str() {
+                        serde_json::from_str::<Value>(s).ok()
+                    } else if q.is_object() {
+                        Some(q.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(pq) = parsed_q {
+                        dls_queries.push(pq);
+                    } else {
+                        any_unrestricted_docs = true;
+                    }
+                } else {
+                    any_unrestricted_docs = true;
+                }
+
+                if let Some(fs) = &rule.field_security {
+                    for g in &fs.grant {
+                        if !fls_grants.contains(g) {
+                            fls_grants.push(g.clone());
+                        }
+                    }
+                    for e in &fs.except {
+                        if !fls_excepts.contains(e) {
+                            fls_excepts.push(e.clone());
+                        }
+                    }
+                } else {
+                    any_unrestricted_fields = true;
+                }
+            }
+        }
+
+        let dls_query = if any_unrestricted_docs || dls_queries.is_empty() {
+            None
+        } else if dls_queries.len() == 1 {
+            dls_queries.into_iter().next()
+        } else {
+            Some(serde_json::json!({
+                "bool": {
+                    "should": dls_queries,
+                    "minimum_should_match": 1
+                }
+            }))
+        };
+
+        let (fls_includes, fls_excludes) = if any_unrestricted_fields {
+            (Vec::new(), Vec::new())
+        } else {
+            (fls_grants, fls_excepts)
+        };
+
+        DlsFlsPolicy {
+            unrestricted: dls_query.is_none() && fls_includes.is_empty() && fls_excludes.is_empty(),
+            dls_query,
+            fls_includes,
+            fls_excludes,
+        }
+    }
+
+    pub fn change_password(&self, username: &str, new_password: &str) -> Result<bool> {
+        let (salt, hash) = hash_password(new_password);
+        let updated = {
+            let mut g = self.data.write();
+            if let Some(u) = g.users.get_mut(username) {
+                u.password_salt = salt;
+                u.password_hash = hash;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.persist()?;
+        }
+        Ok(updated)
+    }
+
+    pub fn upsert_role_mapping(&self, mapping: RoleMappingSpec) -> Result<bool> {
+        let created = {
+            let mut g = self.data.write();
+            let existed = g.role_mappings.contains_key(&mapping.name);
+            g.role_mappings.insert(mapping.name.clone(), mapping);
+            !existed
+        };
+        self.persist()?;
+        Ok(created)
+    }
+
+    pub fn delete_role_mapping(&self, name: &str) -> Result<bool> {
+        let removed = self.data.write().role_mappings.remove(name).is_some();
+        if removed {
+            self.persist()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_role_mappings(&self) -> Vec<RoleMappingSpec> {
+        self.data.read().role_mappings.values().cloned().collect()
+    }
+
+    pub fn record_audit(
+        &self,
+        event_type: &str,
+        username: &str,
+        method: &str,
+        path: &str,
+        allowed: bool,
+        detail: &str,
+    ) {
+        let ev = AuditEvent {
+            timestamp_ms: Utc::now().timestamp_millis(),
+            event_type: event_type.to_string(),
+            username: username.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            allowed,
+            detail: detail.to_string(),
+        };
+        {
+            let mut ring = self.audit_ring.write();
+            if ring.len() >= 1000 {
+                ring.pop_front();
+            }
+            ring.push_back(ev.clone());
+        }
+        if let Ok(line) = serde_json::to_string(&ev) {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.audit_path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    pub fn recent_audit_events(&self, limit: usize) -> Vec<AuditEvent> {
+        let ring = self.audit_ring.read();
+        ring.iter()
+            .rev()
+            .take(limit.max(1))
+            .cloned()
+            .collect()
     }
 
     // ---------- Management CRUD ----------
@@ -406,6 +658,46 @@ impl SecurityManager {
     }
 }
 
+fn apply_role_mappings(
+    mappings: &BTreeMap<String, RoleMappingSpec>,
+    username: &str,
+    out_roles: &mut Vec<String>,
+) {
+    for rm in mappings.values() {
+        if !rm.enabled {
+            continue;
+        }
+        if role_mapping_matches(&rm.rules, username) {
+            for r in &rm.roles {
+                if !out_roles.contains(r) {
+                    out_roles.push(r.clone());
+                }
+            }
+        }
+    }
+}
+
+fn role_mapping_matches(rule: &Value, username: &str) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    if let Some(field_obj) = obj.get("field").and_then(|v| v.as_object()) {
+        if let Some(target_user) = field_obj.get("username").and_then(|v| v.as_str()) {
+            return wildcard_match(target_user, username);
+        }
+    }
+    if let Some(all) = obj.get("all").and_then(|v| v.as_array()) {
+        return !all.is_empty() && all.iter().all(|r| role_mapping_matches(r, username));
+    }
+    if let Some(any) = obj.get("any").and_then(|v| v.as_array()) {
+        return any.iter().any(|r| role_mapping_matches(r, username));
+    }
+    if let Some(except) = obj.get("except") {
+        return !role_mapping_matches(except, username);
+    }
+    false
+}
+
 fn hash_password(password: &str) -> (String, String) {
     let mut salt_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt_bytes);
@@ -458,13 +750,18 @@ mod tests {
         let bad = format!("Basic {}", B64.encode("elastic:wrong"));
         assert!(mgr.authenticate_header(Some(&bad)).is_err());
 
-        // 2. Scoped role + user + API key
+        // 2. Scoped role with DLS & FLS + user + API key
         mgr.upsert_role(RoleSpec {
             name: "logs_reader".into(),
             cluster: vec!["monitor".into()],
             indices: vec![IndexPrivilegeRule {
                 names: vec!["logs-*".into()],
                 privileges: vec!["read".into()],
+                field_security: Some(FieldSecuritySpec {
+                    grant: vec!["*".into()],
+                    except: vec!["secret".into()],
+                }),
+                query: Some(serde_json::json!({ "term": { "tenant": "acme" } })),
             }],
         })
         .unwrap();
@@ -477,7 +774,30 @@ mod tests {
         assert!(!mgr.authorize(&p2, Some("logs-2026"), ActionPrivilege::Write));
         assert!(!mgr.authorize(&p2, Some("secrets-idx"), ActionPrivilege::Read));
 
-        // 3. Invalidate API key
+        let dls_fls = mgr.resolve_dls_fls(&p2, "logs-2026");
+        assert!(!dls_fls.unrestricted);
+        assert_eq!(dls_fls.dls_query.unwrap()["term"]["tenant"], "acme");
+        assert_eq!(dls_fls.fls_excludes, vec!["secret".to_string()]);
+
+        // 3. Password change + Role Mapping + Audit Log
+        mgr.upsert_user("alice".into(), "oldpw".into(), vec![], None, None, true)
+            .unwrap();
+        mgr.change_password("alice", "newpw").unwrap();
+        mgr.upsert_role_mapping(RoleMappingSpec {
+            name: "map-alice".into(),
+            enabled: true,
+            roles: vec!["logs_reader".into()],
+            rules: serde_json::json!({ "field": { "username": "ali*" } }),
+        })
+        .unwrap();
+        let alice_hdr = format!("Basic {}", B64.encode("alice:newpw"));
+        let pa = mgr.authenticate_header(Some(&alice_hdr)).unwrap();
+        assert!(pa.roles.contains(&"logs_reader".to_string()));
+
+        mgr.record_audit("access_granted", "alice", "GET", "/logs-2026/_search", true, "ok");
+        assert_eq!(mgr.recent_audit_events(10).len(), 1);
+
+        // 4. Invalidate API key
         mgr.invalidate_api_key(&kid).unwrap();
         assert!(mgr.authenticate_header(Some(&api_hdr)).is_err());
     }

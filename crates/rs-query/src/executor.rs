@@ -3,24 +3,40 @@ use crate::agg::{
 };
 use crate::cache::{PitSession, global_filter_cache};
 use crate::dsl::{
-    FieldValueFactor, HighlightSpec, KnnRequest, MatchOperator, QueryNode, SearchProfile,
-    SearchRequest, SortOrder, SortSpec, SourceFilter,
+    DecaySpec, FieldValueFactor, HighlightSpec, InnerHitsSpec, KnnRequest, MatchOperator,
+    QueryNode, ScoreFunction, SearchProfile, SearchRequest, SortOrder, SortSpec, SourceFilter,
+    SuggestKind,
 };
 use hashbrown::HashMap;
 use rayon::prelude::*;
 use regex::Regex;
 use roaring::RoaringBitmap;
-use rs_common::{CircuitBreaker, DocId, Result, ShardId};
-use rs_schema::{AnalyzerRegistry, FieldType, IndexMapping, eval_numeric_expr};
+use rs_common::{CircuitBreaker, DocId, Result, ShardId, shard_for_routing};
+use rs_schema::{
+    AnalysisSettings, AnalyzerRegistry, FieldType, GeoPoint, IndexMapping, eval_bool_expr,
+    eval_numeric_expr, eval_script_value, ip_in_cidr, point_in_polygon,
+};
 use rs_storage::{IndexHandle, SegmentReader, ZONEMAP_BLOCK_DOCS, wildcard_match};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 use std::time::Instant;
 use xxhash_rust::xxh3::xxh3_64;
+
+thread_local! {
+    static ACTIVE_ANALYSIS: RefCell<Option<Arc<AnalysisSettings>>> = const { RefCell::new(None) };
+}
+
+fn analyze_active(analyzer_name: &str, text: &str) -> Vec<rs_schema::Token> {
+    ACTIVE_ANALYSIS.with(|cell| {
+        let borrow = cell.borrow();
+        AnalyzerRegistry::analyze_with_settings(analyzer_name, text, borrow.as_deref())
+    })
+}
 
 const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
@@ -35,17 +51,25 @@ pub struct SearchHit {
     pub highlight: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, Vec<Value>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_hits: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub took_ms: u64,
+    #[serde(default)]
+    pub timed_out: bool,
     pub total_shards: usize,
     pub successful_shards: usize,
     pub total_hits: u64,
     pub max_score: Option<f32>,
     pub hits: Vec<SearchHit>,
     pub aggs: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub suggest: BTreeMap<String, Value>,
     pub profile: Option<SearchProfile>,
     #[serde(default)]
     pub scroll_id: Option<String>,
@@ -62,6 +86,10 @@ pub struct DistributedPartialResult {
     pub max_score: Option<f32>,
     pub hits: Vec<SearchHit>,
     pub agg_states: BTreeMap<String, AggState>,
+    #[serde(default)]
+    pub suggest: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub timed_out: bool,
     pub profile: SearchProfile,
 }
 
@@ -94,6 +122,12 @@ impl SearchResponse {
                 if let Some(sf) = &h.fields {
                     m.insert("fields".into(), json!(sf));
                 }
+                if let Some(ih) = &h.inner_hits {
+                    m.insert("inner_hits".into(), json!(ih));
+                }
+                if let Some(ex) = &h.explanation {
+                    m.insert("_explanation".into(), ex.clone());
+                }
                 Value::Object(m)
             })
             .collect();
@@ -106,7 +140,7 @@ impl SearchResponse {
             root.insert("pit_id".into(), json!(pid));
         }
         root.insert("took".into(), json!(self.took_ms));
-        root.insert("timed_out".into(), json!(false));
+        root.insert("timed_out".into(), json!(self.timed_out));
         root.insert(
             "_shards".into(),
             json!({
@@ -129,6 +163,9 @@ impl SearchResponse {
         );
         if !self.aggs.is_empty() {
             root.insert("aggregations".into(), json!(self.aggs));
+        }
+        if !self.suggest.is_empty() {
+            root.insert("suggest".into(), json!(self.suggest));
         }
         if let Some(prof) = &self.profile {
             root.insert("profile".into(), json!(prof));
@@ -214,6 +251,7 @@ struct SegmentWork {
     index_name: String,
     _shard_id: ShardId,
     mapping: Arc<IndexMapping>,
+    analysis: Arc<AnalysisSettings>,
     seg: Arc<SegmentReader>,
 }
 
@@ -276,6 +314,7 @@ pub fn execute_search_on_pit(
                 index_name: idx_name.clone(),
                 _shard_id: 0,
                 mapping: mapping.clone(),
+                analysis: Arc::new(AnalysisSettings::default()),
                 seg: seg.clone(),
             });
         }
@@ -294,23 +333,80 @@ pub fn execute_search_partial(
     req: &SearchRequest,
     breaker: Option<&Arc<CircuitBreaker>>,
 ) -> Result<DistributedPartialResult> {
-    let total_shards: usize = indices.iter().map(|i| i.shards.len()).sum();
+    let mut total_shards = 0usize;
     let mut work: Vec<SegmentWork> = Vec::new();
     for idx in indices {
         let mapping = Arc::new(idx.mapping.read().clone());
+        let analysis = Arc::new(idx.analysis.read().clone());
+        let routed_shard = req
+            .routing
+            .as_deref()
+            .map(|r| shard_for_routing(r, idx.shards.len() as u32));
         for shard in &idx.shards {
+            if let Some(target_sid) = routed_shard {
+                if shard.shard_id != target_sid {
+                    continue;
+                }
+            }
+            total_shards += 1;
             let snap = shard.segments_snapshot();
             for seg in snap.iter() {
                 work.push(SegmentWork {
                     index_name: idx.name.clone(),
                     _shard_id: shard.shard_id,
                     mapping: mapping.clone(),
+                    analysis: analysis.clone(),
                     seg: seg.clone(),
                 });
             }
         }
     }
     execute_segment_work(work, total_shards, req, breaker)
+}
+
+/// Explains why a specific document matches (or does not match) a query (`/{index}/_explain/{id}`).
+pub fn explain_document(
+    index: &Arc<IndexHandle>,
+    doc_id_str: &str,
+    query: &QueryNode,
+    now_ms: i64,
+) -> Value {
+    let mapping = index.mapping.read().clone();
+    let analysis = Arc::new(index.analysis.read().clone());
+    ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = Some(analysis));
+    let counters = ExecCounters::default();
+    let mut matched = false;
+    let mut score = 0.0f32;
+    for shard in &index.shards {
+        for seg in shard.segments_snapshot().iter() {
+            let live = live_docs_bitmap(seg);
+            for d in live.iter() {
+                if seg.doc_id_str(d) == Some(doc_id_str) {
+                    let scored = eval_scored(query, seg, &mapping, now_ms, &counters, None);
+                    if let Some((_, sc)) = scored.into_iter().find(|(did, _)| *did == d) {
+                        matched = true;
+                        score = sc;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = None);
+    json!({
+        "_index": index.name,
+        "_id": doc_id_str,
+        "matched": matched,
+        "explanation": {
+            "value": if matched { score } else { 0.0 },
+            "description": if matched {
+                format!("matched query {:?} with BM25/relevance score", query)
+            } else {
+                "document did not match query".to_string()
+            },
+            "details": []
+        }
+    })
 }
 
 /// Merges partial results from multiple cluster nodes into the final ES `SearchResponse`.
@@ -325,17 +421,23 @@ pub fn finalize_partial_results(
     let mut max_score: Option<f32> = None;
     let mut all_hits: Vec<SearchHit> = Vec::new();
     let mut merged_aggs = empty_agg_map(&req.aggs);
+    let mut merged_suggest: BTreeMap<String, Value> = BTreeMap::new();
+    let mut any_timed_out = false;
     let mut prof = SearchProfile::default();
 
     for p in partials {
         total_shards += p.total_shards;
         successful_shards += p.successful_shards;
         total_hits += p.total_hits;
+        any_timed_out |= p.timed_out;
         if let Some(ms) = p.max_score {
             max_score = Some(max_score.map(|prev| prev.max(ms)).unwrap_or(ms));
         }
         all_hits.extend(p.hits);
         merge_agg_maps(&mut merged_aggs, p.agg_states);
+        for (k, v) in p.suggest {
+            merged_suggest.entry(k).or_insert(v);
+        }
 
         prof.total_segments += p.profile.total_segments;
         prof.pruned_segments += p.profile.pruned_segments;
@@ -376,6 +478,67 @@ pub fn finalize_partial_results(
         });
     }
 
+    // Apply `collapse` (field-based deduplication + optional `inner_hits`)
+    if let Some(col) = &req.collapse {
+        let mut groups: Vec<(String, SearchHit, Vec<SearchHit>)> = Vec::new();
+        let mut key_pos: HashMap<String, usize> = HashMap::new();
+        for hit in deduped {
+            let key = hit
+                .source
+                .as_ref()
+                .and_then(|s| rs_schema::get_dotted(s, col.field.strip_suffix(".keyword").unwrap_or(&col.field)))
+                .map(|v| match v {
+                    Value::String(st) => st.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| hit.id.clone());
+            if let Some(&idx) = key_pos.get(&key) {
+                groups[idx].2.push(hit);
+            } else {
+                key_pos.insert(key.clone(), groups.len());
+                groups.push((key, hit, Vec::new()));
+            }
+        }
+        deduped = groups
+            .into_iter()
+            .map(|(_, mut primary, mut others)| {
+                if !col.inner_hits.is_empty() {
+                    let mut ih_map = primary.inner_hits.take().unwrap_or_default();
+                    let mut all_group = vec![primary.clone()];
+                    all_group.append(&mut others);
+                    for ih in &col.inner_hits {
+                        let ih_name = ih.name.clone().unwrap_or_else(|| col.field.clone());
+                        let total = all_group.len();
+                        let sub_hits: Vec<Value> = all_group
+                            .iter()
+                            .take(ih.size)
+                            .map(|h| {
+                                json!({
+                                    "_index": h.index,
+                                    "_id": h.id,
+                                    "_score": h.score,
+                                    "_source": h.source
+                                })
+                            })
+                            .collect();
+                        ih_map.insert(
+                            ih_name,
+                            json!({
+                                "hits": {
+                                    "total": { "value": total, "relation": "eq" },
+                                    "max_score": primary.score,
+                                    "hits": sub_hits
+                                }
+                            }),
+                        );
+                    }
+                    primary.inner_hits = Some(ih_map);
+                }
+                primary
+            })
+            .collect();
+    }
+
     let final_hits: Vec<SearchHit> = deduped
         .into_iter()
         .skip(if req.search_after.is_some() { 0 } else { req.from })
@@ -386,12 +549,14 @@ pub fn finalize_partial_results(
 
     SearchResponse {
         took_ms,
+        timed_out: any_timed_out,
         total_shards,
         successful_shards,
         total_hits,
         max_score: if has_custom_sort { None } else { max_score },
         hits: final_hits,
         aggs: aggs_json,
+        suggest: merged_suggest,
         profile: if req.profile { Some(prof) } else { None },
         scroll_id: None,
         pit_id: None,
@@ -413,17 +578,32 @@ fn execute_segment_work(
         None
     };
 
+    let exec_start = Instant::now();
     let total_segments = work.len();
-    let needed_top = if req.search_after.is_some() {
+    let needed_top = if req.collapse.is_some() {
+        (req.from.saturating_add(req.size) * 6).max(200)
+    } else if req.search_after.is_some() {
         (req.size * 4).max(200)
     } else {
         req.from.saturating_add(req.size)
     };
-    let highlight_terms = if req.highlight.is_some() {
-        collect_query_highlight_terms(&req.query)
+    let highlight_terms = if let Some(hl) = &req.highlight {
+        let q_for_hl = hl.highlight_query.as_deref().unwrap_or(&req.query);
+        collect_query_highlight_terms(q_for_hl)
     } else {
         Vec::new()
     };
+
+    // Execute `suggest` across segments if requested
+    let suggest_out = if !req.suggest.is_empty() {
+        execute_suggest(&work, req)
+    } else {
+        BTreeMap::new()
+    };
+
+    // Collect nested inner_hits paths from query AST
+    let mut nested_ih_specs: Vec<(String, QueryNode, InnerHitsSpec)> = Vec::new();
+    collect_nested_inner_hits(&req.query, &mut nested_ih_specs);
 
     // Execute every segment concurrently via Rayon.
     let seg_outputs: Vec<SegmentExecOutput> = work
@@ -469,13 +649,16 @@ fn execute_segment_work(
 
     // Late Materialization (Fetch phase): decompress `_source` ONLY for top candidates.
     let fetch_start = Instant::now();
-    let fetch_limit = if req.search_after.is_some() {
+    let fetch_limit = if req.collapse.is_some() {
+        needed_top
+    } else if req.search_after.is_some() {
         req.size
     } else {
         req.from.saturating_add(req.size)
     };
     let mut hits = Vec::with_capacity(fetch_limit.min(all_candidates.len()));
     let has_custom_sort = !req.sort.is_empty();
+    let has_fls = !req.fls_includes.is_empty() || !req.fls_excludes.is_empty();
 
     for cand in all_candidates.into_iter().take(fetch_limit) {
         let id = cand
@@ -486,7 +669,12 @@ fn execute_segment_work(
 
         let need_raw = !matches!(req.source_filter, SourceFilter::None)
             || req.highlight.is_some()
-            || !req.script_fields.is_empty();
+            || !req.script_fields.is_empty()
+            || !req.runtime_mappings.is_empty()
+            || !req.fields.is_empty()
+            || !req.stored_fields.is_empty()
+            || req.collapse.is_some()
+            || !nested_ih_specs.is_empty();
         let raw_val = if need_raw {
             cand.seg
                 .doc_source_bytes(cand.doc_id)
@@ -501,15 +689,81 @@ fn execute_segment_work(
             _ => None,
         };
 
-        let fields = if !req.script_fields.is_empty() {
-            if let Some(val) = &raw_val {
-                let mut f_map = BTreeMap::new();
-                for (fname, spec) in &req.script_fields {
-                    if let Ok(num) = eval_numeric_expr(&spec.source, val, &spec.params) {
-                        f_map.insert(fname.clone(), vec![json!(num)]);
+        // Evaluate script_fields, runtime_mappings, and requested `fields` / `stored_fields`
+        let mut fields_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        if let Some(val) = &raw_val {
+            for (fname, spec) in &req.script_fields {
+                if let Ok(v) = eval_script_value(spec, val) {
+                    if !v.is_null() {
+                        fields_map.insert(fname.clone(), vec![v]);
                     }
                 }
-                if f_map.is_empty() { None } else { Some(f_map) }
+            }
+            for (rname, rdef) in &req.runtime_mappings {
+                if let Ok(v) = eval_script_value(&rdef.script, val) {
+                    if !v.is_null() {
+                        fields_map.insert(rname.clone(), vec![v]);
+                    }
+                }
+            }
+            for req_f in req.fields.iter().chain(req.stored_fields.iter()) {
+                if fields_map.contains_key(req_f) || req_f == "_none_" {
+                    continue;
+                }
+                if req_f == "*" {
+                    if let Some(obj) = val.as_object() {
+                        for (k, v) in obj {
+                            fields_map.entry(k.clone()).or_insert_with(|| vec![v.clone()]);
+                        }
+                    }
+                } else if let Some(v) = rs_schema::get_dotted(val, req_f) {
+                    fields_map.insert(req_f.clone(), vec![v.clone()]);
+                }
+            }
+        }
+        // Apply FLS to `fields_map`
+        if has_fls {
+            fields_map.retain(|k, _| fls_allows_field(k, &req.fls_includes, &req.fls_excludes));
+        }
+        let fields = if fields_map.is_empty() {
+            None
+        } else {
+            Some(fields_map)
+        };
+
+        // Compute `nested.inner_hits` if requested in query
+        let inner_hits = if !nested_ih_specs.is_empty() {
+            if let Some(val) = &raw_val {
+                let mut ih_out = BTreeMap::new();
+                for (npath, nq, ih_spec) in &nested_ih_specs {
+                    let name = ih_spec.name.clone().unwrap_or_else(|| npath.clone());
+                    let matched_elems = collect_matched_nested_elements(val, npath, nq, req.now_ms);
+                    let total = matched_elems.len();
+                    let sub_hits: Vec<Value> = matched_elems
+                        .into_iter()
+                        .take(ih_spec.size)
+                        .map(|(offset, elem)| {
+                            json!({
+                                "_index": cand.index,
+                                "_id": id,
+                                "_nested": { "field": npath, "offset": offset },
+                                "_score": cand.score,
+                                "_source": elem
+                            })
+                        })
+                        .collect();
+                    ih_out.insert(
+                        name,
+                        json!({
+                            "hits": {
+                                "total": { "value": total, "relation": "eq" },
+                                "max_score": cand.score,
+                                "hits": sub_hits
+                            }
+                        }),
+                    );
+                }
+                if ih_out.is_empty() { None } else { Some(ih_out) }
             } else {
                 None
             }
@@ -517,7 +771,17 @@ fn execute_segment_work(
             None
         };
 
-        let source = match (&req.source_filter, raw_val) {
+        let explanation = if req.explain {
+            Some(json!({
+                "value": cand.score,
+                "description": format!("relevance score from query {:?} on segment {}", req.query, cand.seg.segment_id),
+                "details": []
+            }))
+        } else {
+            None
+        };
+
+        let mut source = match (&req.source_filter, raw_val) {
             (SourceFilter::None, _) => None,
             (SourceFilter::All, v) => v,
             (SourceFilter::Patterns { includes, excludes }, Some(v)) => {
@@ -525,6 +789,9 @@ fn execute_segment_work(
             }
             _ => None,
         };
+        if has_fls {
+            source = source.map(|v| apply_source_filter(v, &req.fls_includes, &req.fls_excludes));
+        }
 
         let sort_values = if has_custom_sort {
             cand.sort_keys.iter().map(|k| k.to_json()).collect()
@@ -544,9 +811,15 @@ fn execute_segment_work(
             source,
             highlight,
             fields,
+            inner_hits,
+            explanation,
         });
     }
     prof.fetch_time_us = fetch_start.elapsed().as_micros() as u64;
+    let timed_out = req
+        .timeout_ms
+        .map(|limit| exec_start.elapsed().as_millis() as u64 > limit)
+        .unwrap_or(false);
 
     Ok(DistributedPartialResult {
         total_shards,
@@ -555,6 +828,8 @@ fn execute_segment_work(
         max_score: if has_custom_sort { None } else { max_score },
         hits,
         agg_states: merged_aggs,
+        suggest: suggest_out,
+        timed_out,
         profile: prof,
     })
 }
@@ -615,11 +890,28 @@ pub fn collect_matching_doc_ids(
 }
 
 fn execute_on_segment(w: SegmentWork, req: &SearchRequest, needed_top: usize) -> SegmentExecOutput {
+    ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = Some(w.analysis.clone()));
+    let res = execute_on_segment_inner(w, req, needed_top);
+    ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = None);
+    res
+}
+
+fn execute_on_segment_inner(
+    w: SegmentWork,
+    req: &SearchRequest,
+    needed_top: usize,
+) -> SegmentExecOutput {
     let q_start = Instant::now();
     let counters = ExecCounters::default();
+    let has_global_agg = req
+        .aggs
+        .values()
+        .any(|s| matches!(s, crate::dsl::AggSpec::Global { .. }));
+    let has_knns = req.knn.is_some() || !req.knns.is_empty();
 
-    // 1. Segment-level ZoneMap & Bloom Filter pruning (skip when top-level knn is present without query pruning)
-    let can_prune = req.knn.is_none()
+    // 1. Segment-level ZoneMap & Bloom Filter pruning
+    let can_prune = !has_knns
+        && !has_global_agg
         && (w.seg.live_docs_count() == 0
             || can_prune_segment(&req.query, &w.seg, &w.mapping, req.now_ms));
 
@@ -639,20 +931,42 @@ fn execute_on_segment(w: SegmentWork, req: &SearchRequest, needed_top: usize) ->
         };
     }
 
-    // 2. Hybrid BM25 + Vector kNN RRF path or standard path
-    let (matched_docs, scores_opt): (Vec<DocId>, Option<Vec<f32>>) = if let Some(knn_req) = &req.knn
-    {
-        let knn_scored = eval_knn_scored(knn_req, &w.seg, &w.mapping, req.now_ms, &counters);
-        let fused = if req.has_explicit_query {
-            let bm25_scored = eval_scored(&req.query, &w.seg, &w.mapping, req.now_ms, &counters, None);
-            let rank_k = req
-                .rank_rrf
-                .as_ref()
-                .map(|r| r.rank_constant)
-                .unwrap_or(60) as f32;
-            fuse_rrf(bm25_scored, knn_scored, rank_k)
+    // Optional Document-Level Security (DLS) bitmap restriction
+    let dls_bm: Option<RoaringBitmap> = req
+        .dls_filter
+        .as_ref()
+        .map(|dq| eval_filter_bitmap(dq, &w.seg, &w.mapping, req.now_ms, &counters));
+
+    // 2. Hybrid BM25 + multi-Vector kNN RRF path or standard path
+    let (mut matched_docs, mut scores_opt): (Vec<DocId>, Option<Vec<f32>>) = if has_knns {
+        let all_knns: Vec<&KnnRequest> = if !req.knns.is_empty() {
+            req.knns.iter().collect()
         } else {
-            knn_scored
+            req.knn.iter().collect()
+        };
+        let rank_k = req
+            .rank_rrf
+            .as_ref()
+            .map(|r| r.rank_constant)
+            .unwrap_or(60) as f32;
+        let mut lists: Vec<Vec<(DocId, f32)>> = Vec::new();
+        if req.has_explicit_query {
+            lists.push(eval_scored(
+                &req.query,
+                &w.seg,
+                &w.mapping,
+                req.now_ms,
+                &counters,
+                None,
+            ));
+        }
+        for kreq in all_knns {
+            lists.push(eval_knn_scored(kreq, &w.seg, &w.mapping, req.now_ms, &counters));
+        }
+        let fused = if lists.len() == 1 {
+            lists.pop().unwrap()
+        } else {
+            fuse_rrf_multi(lists, rank_k)
         };
         let mut docs = Vec::with_capacity(fused.len());
         let mut sc = Vec::with_capacity(fused.len());
@@ -662,11 +976,15 @@ fn execute_on_segment(w: SegmentWork, req: &SearchRequest, needed_top: usize) ->
         }
         (docs, Some(sc))
     } else {
-        let need_scores = req.sort.is_empty() && needed_top > 0;
+        let need_scores = (req.sort.is_empty() && needed_top > 0)
+            || req.min_score.is_some()
+            || !req.rescore.is_empty();
         if need_scores {
-            // Enable Block-Max WAND early block skipping when no aggs & track_total_hits is false
-            // OR on single-term/multi-term fast top-k path!
-            let bmw_top_k = if req.aggs.is_empty() && !req.track_total_hits {
+            let bmw_top_k = if req.aggs.is_empty()
+                && !req.track_total_hits
+                && req.post_filter.is_none()
+                && req.dls_filter.is_none()
+            {
                 Some(needed_top)
             } else {
                 None
@@ -693,14 +1011,62 @@ fn execute_on_segment(w: SegmentWork, req: &SearchRequest, needed_top: usize) ->
         }
     };
 
-    let query_us = q_start.elapsed().as_micros() as u64;
-    let total_hits = matched_docs.len() as u64;
+    // Enforce DLS restriction before aggregations AND hits
+    if let Some(ref allowed_dls) = dls_bm {
+        if let Some(scores) = &mut scores_opt {
+            let mut nd = Vec::with_capacity(matched_docs.len());
+            let mut ns = Vec::with_capacity(scores.len());
+            for (d, s) in matched_docs.into_iter().zip(scores.drain(..)) {
+                if allowed_dls.contains(d) {
+                    nd.push(d);
+                    ns.push(s);
+                }
+            }
+            matched_docs = nd;
+            *scores = ns;
+        } else {
+            matched_docs.retain(|d| allowed_dls.contains(*d));
+        }
+    }
 
-    // 3. Columnar Batch Aggregations over matched docs.
+    // Apply `terminate_after` early cap if requested
+    if let Some(cap) = req.terminate_after {
+        let limit = cap as usize;
+        if matched_docs.len() > limit {
+            matched_docs.truncate(limit);
+            if let Some(sc) = &mut scores_opt {
+                sc.truncate(limit);
+            }
+        }
+    }
+
+    // Apply `min_score` threshold
+    if let Some(min_s) = req.min_score {
+        if let Some(scores) = &mut scores_opt {
+            let mut nd = Vec::with_capacity(matched_docs.len());
+            let mut ns = Vec::with_capacity(scores.len());
+            for (d, s) in matched_docs.into_iter().zip(scores.drain(..)) {
+                if s >= min_s {
+                    nd.push(d);
+                    ns.push(s);
+                }
+            }
+            matched_docs = nd;
+            *scores = ns;
+        }
+    }
+
+    let query_us = q_start.elapsed().as_micros() as u64;
+
+    // 3. Columnar Batch Aggregations over `query` matches (BEFORE `post_filter` per ES spec!)
     let agg_start = Instant::now();
-    let aggs = if !req.aggs.is_empty() && !matched_docs.is_empty() {
+    let aggs = if !req.aggs.is_empty() && (!matched_docs.is_empty() || has_global_agg) {
         let eval_fn = |q: &QueryNode, s: &SegmentReader, m: &IndexMapping, now: i64| {
-            eval_filter_bitmap(q, s, m, now, &counters)
+            let mut bm = eval_filter_bitmap(q, s, m, now, &counters);
+            if let Some(ref dls) = dls_bm {
+                bm &= dls;
+            }
+            bm
         };
         execute_segment_aggs(
             &w.index_name,
@@ -715,6 +1081,57 @@ fn execute_on_segment(w: SegmentWork, req: &SearchRequest, needed_top: usize) ->
         empty_agg_map(&req.aggs)
     };
     let agg_us = agg_start.elapsed().as_micros() as u64;
+
+    // 3.5. Apply `post_filter` AFTER aggregations so faceted counts remain intact while hits narrow!
+    if let Some(pf) = &req.post_filter {
+        let pf_bm = eval_filter_bitmap(pf, &w.seg, &w.mapping, req.now_ms, &counters);
+        if let Some(scores) = &mut scores_opt {
+            let mut nd = Vec::with_capacity(matched_docs.len());
+            let mut ns = Vec::with_capacity(scores.len());
+            for (d, s) in matched_docs.into_iter().zip(scores.drain(..)) {
+                if pf_bm.contains(d) {
+                    nd.push(d);
+                    ns.push(s);
+                }
+            }
+            matched_docs = nd;
+            *scores = ns;
+        } else {
+            matched_docs.retain(|d| pf_bm.contains(*d));
+        }
+    }
+
+    let total_hits = matched_docs.len() as u64;
+
+    // 3.6. Apply `rescore` window re-scoring on top candidates
+    if !req.rescore.is_empty() && !matched_docs.is_empty() {
+        let mut pairs: Vec<(DocId, f32)> = match scores_opt.take() {
+            Some(sc) => matched_docs.iter().copied().zip(sc.into_iter()).collect(),
+            None => matched_docs.iter().copied().map(|d| (d, 1.0)).collect(),
+        };
+        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        for rs in &req.rescore {
+            let win = rs.window_size.min(pairs.len());
+            let rescore_map: HashMap<DocId, f32> = eval_scored(
+                &rs.rescore_query,
+                &w.seg,
+                &w.mapping,
+                req.now_ms,
+                &counters,
+                None,
+            )
+            .into_iter()
+            .collect();
+            for (d, sc) in pairs[..win].iter_mut() {
+                if let Some(&add) = rescore_map.get(d) {
+                    *sc = *sc * rs.query_weight + add * rs.rescore_query_weight;
+                }
+            }
+            pairs[..win].sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        }
+        matched_docs = pairs.iter().map(|(d, _)| *d).collect();
+        scores_opt = Some(pairs.into_iter().map(|(_, s)| s).collect());
+    }
 
     // 4. Local Top-K candidate selection without touching `_source`.
     let mut max_score: Option<f32> = None;
@@ -786,21 +1203,14 @@ fn execute_on_segment(w: SegmentWork, req: &SearchRequest, needed_top: usize) ->
     }
 }
 
-/// Reciprocal Rank Fusion (RRF): combines BM25 lexical ranking and HNSW vector ranking seamlessly.
-fn fuse_rrf(
-    mut lexical: Vec<(DocId, f32)>,
-    mut vector: Vec<(DocId, f32)>,
-    rank_constant: f32,
-) -> Vec<(DocId, f32)> {
-    lexical.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-    vector.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-
-    let mut fused: HashMap<DocId, f32> = HashMap::with_capacity(lexical.len() + vector.len());
-    for (rank, (doc_id, _)) in lexical.into_iter().enumerate() {
-        *fused.entry(doc_id).or_insert(0.0) += 1.0 / (rank_constant + (rank as f32 + 1.0));
-    }
-    for (rank, (doc_id, _)) in vector.into_iter().enumerate() {
-        *fused.entry(doc_id).or_insert(0.0) += 1.0 / (rank_constant + (rank as f32 + 1.0));
+/// Multi-list Reciprocal Rank Fusion (RRF): combines lexical BM25 + N vector kNN rankings seamlessly.
+fn fuse_rrf_multi(lists: Vec<Vec<(DocId, f32)>>, rank_constant: f32) -> Vec<(DocId, f32)> {
+    let mut fused: HashMap<DocId, f32> = HashMap::new();
+    for mut list in lists {
+        list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        for (rank, (doc_id, _)) in list.into_iter().enumerate() {
+            *fused.entry(doc_id).or_insert(0.0) += 1.0 / (rank_constant + (rank as f32 + 1.0));
+        }
     }
     fused.into_iter().collect()
 }
@@ -838,11 +1248,17 @@ fn can_prune_segment(
     match query {
         QueryNode::MatchNone => true,
         QueryNode::MatchAll { .. } => false,
-        QueryNode::Exists { field } => !seg.has_field(field),
+        QueryNode::Exists { field } => {
+            let field = mapping.resolve_alias(field);
+            !seg.has_field(field)
+        }
         QueryNode::Term { field, value, .. } => {
+            let field = mapping.resolve_alias(field);
             if let Some(s) = value.as_str() {
                 let ft = mapping.resolve_field(field).and_then(|f| f.field_type);
-                if matches!(ft, Some(FieldType::Keyword) | Some(FieldType::Ip) | None) {
+                // Do not Bloom-prune CIDR notation queries (e.g., "10.0.0.0/16") against exact IP strings.
+                let is_cidr = s.contains('/') && matches!(ft, Some(FieldType::Ip) | None);
+                if !is_cidr && matches!(ft, Some(FieldType::Keyword) | Some(FieldType::Ip) | None) {
                     if seg.zonemap.keyword_blooms.contains_key(field)
                         && !seg.may_match_keyword(field, s)
                     {
@@ -867,6 +1283,7 @@ fn can_prune_segment(
             lt,
             ..
         } => {
+            let field = mapping.resolve_alias(field);
             if seg.zonemap.i64_zones.contains_key(field) {
                 let lo = gte
                     .as_ref()
@@ -992,7 +1409,10 @@ fn eval_filter_uncached(
     match query {
         QueryNode::MatchAll { .. } => live.clone(),
         QueryNode::MatchNone => RoaringBitmap::new(),
-        QueryNode::Exists { field } => posting_to_bitmap(seg.term_postings("_field_names", field)),
+        QueryNode::Exists { field } => {
+            let f = mapping.resolve_alias(field);
+            posting_to_bitmap(seg.term_postings("_field_names", f))
+        }
         QueryNode::Ids { values, .. } => {
             let set: hashbrown::HashSet<&str> = values.iter().map(|s| s.as_str()).collect();
             let mut bm = RoaringBitmap::new();
@@ -1005,11 +1425,15 @@ fn eval_filter_uncached(
             }
             bm
         }
-        QueryNode::Term { field, value, .. } => eval_term_bitmap(field, value, seg, live, now_ms),
+        QueryNode::Term { field, value, .. } => {
+            let f = mapping.resolve_alias(field);
+            eval_term_bitmap(f, value, seg, live, now_ms)
+        }
         QueryNode::Terms { field, values, .. } => {
+            let f = mapping.resolve_alias(field);
             let mut bm = RoaringBitmap::new();
             for v in values {
-                bm |= eval_term_bitmap(field, v, seg, live, now_ms);
+                bm |= eval_term_bitmap(f, v, seg, live, now_ms);
             }
             bm
         }
@@ -1020,31 +1444,37 @@ fn eval_filter_uncached(
             lte,
             lt,
             ..
-        } => eval_range_bitmap(field, gte, gt, lte, lt, seg, live, now_ms, counters),
+        } => {
+            let f = mapping.resolve_alias(field);
+            eval_range_bitmap(f, gte, gt, lte, lt, seg, live, now_ms, counters)
+        }
         QueryNode::Prefix { field, value, .. } => {
+            let f = mapping.resolve_alias(field);
             let mut bm = RoaringBitmap::new();
-            for (_, off) in seg.terms_with_prefix(field, value) {
-                bm |= posting_to_bitmap(seg.postings_at_offset(field, off));
+            for (_, off) in seg.terms_with_prefix(f, value) {
+                bm |= posting_to_bitmap(seg.postings_at_offset(f, off));
             }
             bm
         }
         QueryNode::Wildcard { field, value, .. } => {
+            let f = mapping.resolve_alias(field);
             let mut bm = RoaringBitmap::new();
-            for (term, off) in seg.all_terms(field) {
+            for (term, off) in seg.all_terms(f) {
                 if wildcard_match(value, &term) {
-                    bm |= posting_to_bitmap(seg.postings_at_offset(field, off));
+                    bm |= posting_to_bitmap(seg.postings_at_offset(f, off));
                 }
             }
             bm
         }
         QueryNode::Regexp { field, value, .. } => {
+            let f = mapping.resolve_alias(field);
             let Ok(re) = Regex::new(&format!("^(?:{value})$")) else {
                 return RoaringBitmap::new();
             };
             let mut bm = RoaringBitmap::new();
-            for (term, off) in seg.all_terms(field) {
+            for (term, off) in seg.all_terms(f) {
                 if re.is_match(&term) {
-                    bm |= posting_to_bitmap(seg.postings_at_offset(field, off));
+                    bm |= posting_to_bitmap(seg.postings_at_offset(f, off));
                 }
             }
             bm
@@ -1055,11 +1485,12 @@ fn eval_filter_uncached(
             fuzziness,
             ..
         } => {
+            let f = mapping.resolve_alias(field);
             let target = value.to_lowercase();
             let mut bm = RoaringBitmap::new();
-            for (term, off) in seg.all_terms(field) {
+            for (term, off) in seg.all_terms(f) {
                 if levenshtein_bounded(&target, &term, *fuzziness) <= *fuzziness {
-                    bm |= posting_to_bitmap(seg.postings_at_offset(field, off));
+                    bm |= posting_to_bitmap(seg.postings_at_offset(f, off));
                 }
             }
             bm
@@ -1071,8 +1502,9 @@ fn eval_filter_uncached(
             analyzer,
             ..
         } => {
-            let an = resolve_search_analyzer(field, analyzer.as_deref(), mapping);
-            let tokens = AnalyzerRegistry::analyze(&an, query);
+            let f = mapping.resolve_alias(field);
+            let an = resolve_search_analyzer(f, analyzer.as_deref(), mapping);
+            let tokens = analyze_active(&an, query);
             if tokens.is_empty() {
                 return RoaringBitmap::new();
             }
@@ -1080,19 +1512,19 @@ fn eval_filter_uncached(
                 MatchOperator::Or => {
                     let mut bm = RoaringBitmap::new();
                     for t in tokens {
-                        bm |= posting_to_bitmap(seg.term_postings(field, &t.text));
+                        bm |= posting_to_bitmap(seg.term_postings(f, &t.text));
                     }
                     bm
                 }
                 MatchOperator::And => {
                     let mut iter = tokens.into_iter();
                     let first = iter.next().unwrap();
-                    let mut bm = posting_to_bitmap(seg.term_postings(field, &first.text));
+                    let mut bm = posting_to_bitmap(seg.term_postings(f, &first.text));
                     for t in iter {
                         if bm.is_empty() {
                             break;
                         }
-                        bm &= posting_to_bitmap(seg.term_postings(field, &t.text));
+                        bm &= posting_to_bitmap(seg.term_postings(f, &t.text));
                     }
                     bm
                 }
@@ -1104,36 +1536,125 @@ fn eval_filter_uncached(
             slop,
             analyzer,
             ..
-        } => eval_phrase_docs(field, query, *slop, analyzer.as_deref(), seg, mapping)
-            .into_iter()
-            .map(|(d, _)| d)
-            .collect(),
+        } => {
+            let f = mapping.resolve_alias(field);
+            eval_phrase_docs(f, query, *slop, analyzer.as_deref(), seg, mapping)
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect()
+        }
+        QueryNode::MatchPhrasePrefix {
+            field,
+            query,
+            slop,
+            max_expansions,
+            analyzer,
+            ..
+        } => {
+            let f = mapping.resolve_alias(field);
+            eval_phrase_prefix_docs(f, query, *slop, *max_expansions, analyzer.as_deref(), seg, mapping)
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect()
+        }
+        QueryNode::MatchBoolPrefix {
+            field,
+            query,
+            operator,
+            analyzer,
+            ..
+        } => {
+            let f = mapping.resolve_alias(field);
+            let an = resolve_search_analyzer(f, analyzer.as_deref(), mapping);
+            let tokens = analyze_active(&an, query);
+            if tokens.is_empty() {
+                return RoaringBitmap::new();
+            }
+            let last_idx = tokens.len() - 1;
+            let mut clauses = Vec::with_capacity(tokens.len());
+            for (i, tok) in tokens.into_iter().enumerate() {
+                if i == last_idx {
+                    clauses.push(QueryNode::Prefix {
+                        field: f.to_string(),
+                        value: tok.text,
+                        boost: 1.0,
+                    });
+                } else {
+                    clauses.push(QueryNode::Term {
+                        field: f.to_string(),
+                        value: Value::String(tok.text),
+                        boost: 1.0,
+                    });
+                }
+            }
+            let expanded = match operator {
+                MatchOperator::And => QueryNode::Bool {
+                    must: clauses,
+                    filter: Vec::new(),
+                    should: Vec::new(),
+                    must_not: Vec::new(),
+                    minimum_should_match: None,
+                    boost: 1.0,
+                },
+                MatchOperator::Or => QueryNode::Bool {
+                    must: Vec::new(),
+                    filter: Vec::new(),
+                    should: clauses,
+                    must_not: Vec::new(),
+                    minimum_should_match: Some(1),
+                    boost: 1.0,
+                },
+            };
+            eval_filter_raw(&expanded, seg, mapping, now_ms, live, counters)
+        }
         QueryNode::MultiMatch {
             query,
             fields,
             operator,
             is_phrase,
+            match_type,
             ..
         } => {
             let target_fields = expand_target_fields(fields, mapping);
             let mut bm = RoaringBitmap::new();
             for (f, _) in target_fields {
-                let sub = if *is_phrase {
-                    QueryNode::MatchPhrase {
+                let sub = match match_type.as_str() {
+                    "phrase" => QueryNode::MatchPhrase {
                         field: f,
                         query: query.clone(),
                         slop: 0,
                         analyzer: None,
                         boost: 1.0,
-                    }
-                } else {
-                    QueryNode::Match {
+                    },
+                    "phrase_prefix" => QueryNode::MatchPhrasePrefix {
+                        field: f,
+                        query: query.clone(),
+                        slop: 0,
+                        max_expansions: 50,
+                        analyzer: None,
+                        boost: 1.0,
+                    },
+                    "bool_prefix" => QueryNode::MatchBoolPrefix {
                         field: f,
                         query: query.clone(),
                         operator: *operator,
                         analyzer: None,
                         boost: 1.0,
-                    }
+                    },
+                    _ if *is_phrase => QueryNode::MatchPhrase {
+                        field: f,
+                        query: query.clone(),
+                        slop: 0,
+                        analyzer: None,
+                        boost: 1.0,
+                    },
+                    _ => QueryNode::Match {
+                        field: f,
+                        query: query.clone(),
+                        operator: *operator,
+                        analyzer: None,
+                        boost: 1.0,
+                    },
                 };
                 bm |= eval_filter_raw(&sub, seg, mapping, now_ms, live, counters);
             }
@@ -1249,6 +1770,320 @@ fn eval_filter_uncached(
             }
             exact
         }
+        QueryNode::Script { script } => {
+            let mut bm = RoaringBitmap::new();
+            for d in live.iter() {
+                if let Ok(raw) = seg.doc_source_bytes(d) {
+                    if let Ok(doc_val) = serde_json::from_slice::<Value>(&raw) {
+                        if eval_bool_expr(&script.source, &doc_val, &script.params).unwrap_or(false)
+                        {
+                            bm.insert(d);
+                        }
+                    }
+                }
+            }
+            bm
+        }
+        QueryNode::TermsSet {
+            field,
+            terms,
+            minimum_should_match_field,
+            minimum_should_match_script,
+            ..
+        } => {
+            let f = mapping.resolve_alias(field);
+            let mut counts: HashMap<DocId, usize> = HashMap::new();
+            for t in terms {
+                let tbm = eval_term_bitmap(f, t, seg, live, now_ms);
+                for d in tbm.iter() {
+                    *counts.entry(d).or_insert(0) += 1;
+                }
+            }
+            let mut out = RoaringBitmap::new();
+            for (d, matched) in counts {
+                let req_cnt = if let Some(msm_field) = minimum_should_match_field {
+                    seg.i64_column(msm_field)
+                        .and_then(|c| c.get_first(d))
+                        .unwrap_or(1)
+                        .max(1) as usize
+                } else if let Some(script) = minimum_should_match_script {
+                    seg.doc_source_bytes(d)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| eval_numeric_expr(&script.source, &v, &script.params).ok())
+                        .unwrap_or(1.0)
+                        .max(1.0) as usize
+                } else {
+                    1
+                };
+                if matched >= req_cnt {
+                    out.insert(d);
+                }
+            }
+            out
+        }
+        QueryNode::GeoDistance {
+            field,
+            origin,
+            distance_m,
+            ..
+        } => {
+            let f = mapping.resolve_alias(field);
+            let mut bm = RoaringBitmap::new();
+            if let (Some(lats), Some(lons)) = (
+                seg.f64_column(&format!("{f}.__lat")),
+                seg.f64_column(&format!("{f}.__lon")),
+            ) {
+                for d in live.iter() {
+                    if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
+                        if let Ok(pt) = GeoPoint::new(lat, lon) {
+                            if origin.distance_meters(pt) <= *distance_m {
+                                bm.insert(d);
+                            }
+                        }
+                    }
+                }
+            }
+            bm
+        }
+        QueryNode::GeoBoundingBox {
+            field,
+            top_left,
+            bottom_right,
+            ..
+        } => {
+            let f = mapping.resolve_alias(field);
+            let mut bm = RoaringBitmap::new();
+            let min_lat = bottom_right.lat.min(top_left.lat);
+            let max_lat = top_left.lat.max(bottom_right.lat);
+            let min_lon = top_left.lon.min(bottom_right.lon);
+            let max_lon = bottom_right.lon.max(top_left.lon);
+            if let (Some(lats), Some(lons)) = (
+                seg.f64_column(&format!("{f}.__lat")),
+                seg.f64_column(&format!("{f}.__lon")),
+            ) {
+                for d in live.iter() {
+                    if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
+                        if lat >= min_lat && lat <= max_lat && lon >= min_lon && lon <= max_lon {
+                            bm.insert(d);
+                        }
+                    }
+                }
+            }
+            bm
+        }
+        QueryNode::GeoPolygon { field, points, .. } => {
+            let f = mapping.resolve_alias(field);
+            let mut bm = RoaringBitmap::new();
+            if let (Some(lats), Some(lons)) = (
+                seg.f64_column(&format!("{f}.__lat")),
+                seg.f64_column(&format!("{f}.__lon")),
+            ) {
+                for d in live.iter() {
+                    if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
+                        if let Ok(pt) = GeoPoint::new(lat, lon) {
+                            if point_in_polygon(pt, points) {
+                                bm.insert(d);
+                            }
+                        }
+                    }
+                }
+            }
+            bm
+        }
+        QueryNode::GeoShape {
+            field,
+            top_left,
+            bottom_right,
+            polygon,
+            relation,
+            ..
+        } => {
+            let base = if let (Some(tl), Some(br)) = (top_left, bottom_right) {
+                eval_filter_uncached(
+                    &QueryNode::GeoBoundingBox {
+                        field: field.clone(),
+                        top_left: *tl,
+                        bottom_right: *br,
+                        boost: 1.0,
+                    },
+                    seg,
+                    mapping,
+                    now_ms,
+                    live,
+                    counters,
+                )
+            } else if !polygon.is_empty() {
+                eval_filter_uncached(
+                    &QueryNode::GeoPolygon {
+                        field: field.clone(),
+                        points: polygon.clone(),
+                        boost: 1.0,
+                    },
+                    seg,
+                    mapping,
+                    now_ms,
+                    live,
+                    counters,
+                )
+            } else {
+                RoaringBitmap::new()
+            };
+            if relation == "disjoint" {
+                let mut inv = live.clone();
+                inv -= base;
+                inv
+            } else {
+                base
+            }
+        }
+        QueryNode::SpanNear {
+            field,
+            terms,
+            slop,
+            in_order,
+            ..
+        } => eval_span_near_docs(field, terms, *slop, *in_order, seg)
+            .into_iter()
+            .collect(),
+        QueryNode::MoreLikeThis {
+            fields, like_texts, ..
+        } => {
+            let target_fields: Vec<(String, f32)> = if fields.is_empty() {
+                expand_target_fields(&[], mapping)
+            } else {
+                fields.iter().map(|f| (f.clone(), 1.0)).collect()
+            };
+            let joined = like_texts.join(" ");
+            eval_filter_raw(
+                &QueryNode::MultiMatch {
+                    query: joined,
+                    fields: target_fields,
+                    operator: MatchOperator::Or,
+                    is_phrase: false,
+                    match_type: "best_fields".into(),
+                    tie_breaker: 0.0,
+                    boost: 1.0,
+                },
+                seg,
+                mapping,
+                now_ms,
+                live,
+                counters,
+            )
+        }
+        QueryNode::ParentId { child_type, id, .. } => {
+            eval_join_parent_id(child_type, id, seg, mapping, live)
+        }
+        QueryNode::HasChild {
+            child_type, query, ..
+        } => {
+            let child_bm = eval_filter_raw(query, seg, mapping, now_ms, live, counters);
+            let join_f = find_join_field_name(mapping);
+            let mut parent_ids: hashbrown::HashSet<String> = hashbrown::HashSet::new();
+            if let (Some(name_col), Some(par_col)) = (
+                seg.keyword_column(&format!("{join_f}.__name")),
+                seg.keyword_column(&format!("{join_f}.__parent")),
+            ) {
+                for d in child_bm.iter() {
+                    let is_type = name_col
+                        .get_first_ord(d)
+                        .map(|o| name_col.dict_str(o) == child_type)
+                        .unwrap_or(false);
+                    if is_type {
+                        if let Some(po) = par_col.get_first_ord(d) {
+                            parent_ids.insert(par_col.dict_str(po).to_string());
+                        }
+                    }
+                }
+            }
+            let mut out = RoaringBitmap::new();
+            for d in live.iter() {
+                if let Some(did) = seg.doc_id_str(d) {
+                    if parent_ids.contains(did) {
+                        out.insert(d);
+                    }
+                }
+            }
+            out
+        }
+        QueryNode::HasParent {
+            parent_type, query, ..
+        } => {
+            let parent_bm = eval_filter_raw(query, seg, mapping, now_ms, live, counters);
+            let join_f = find_join_field_name(mapping);
+            let mut matching_parent_ids: hashbrown::HashSet<String> = hashbrown::HashSet::new();
+            if let Some(name_col) = seg.keyword_column(&format!("{join_f}.__name")) {
+                for d in parent_bm.iter() {
+                    let is_ptype = name_col
+                        .get_first_ord(d)
+                        .map(|o| name_col.dict_str(o) == parent_type)
+                        .unwrap_or(false);
+                    if is_ptype {
+                        if let Some(id) = seg.doc_id_str(d) {
+                            matching_parent_ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+            let mut out = RoaringBitmap::new();
+            if let Some(par_col) = seg.keyword_column(&format!("{join_f}.__parent")) {
+                for d in live.iter() {
+                    if let Some(po) = par_col.get_first_ord(d) {
+                        if matching_parent_ids.contains(par_col.dict_str(po)) {
+                            out.insert(d);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        QueryNode::Pinned { organic, ids, .. } => {
+            let mut bm = eval_filter_raw(organic, seg, mapping, now_ms, live, counters);
+            bm |= eval_filter_raw(
+                &QueryNode::Ids {
+                    values: ids.clone(),
+                    boost: 1.0,
+                },
+                seg,
+                mapping,
+                now_ms,
+                live,
+                counters,
+            );
+            bm
+        }
+        QueryNode::Percolate {
+            field, document, ..
+        } => {
+            let mut bm = RoaringBitmap::new();
+            if let Some(kw) = seg.keyword_column(field) {
+                for d in live.iter() {
+                    if let Some(ord) = kw.get_first_ord(d) {
+                        let raw_q = kw.dict_str(ord);
+                        if let Ok(qval) = serde_json::from_str::<Value>(raw_q) {
+                            if let Ok(qnode) = crate::dsl::parse_query(&qval) {
+                                if eval_query_on_json_element(document, "", &qnode, now_ms) {
+                                    bm.insert(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bm
+        }
+        QueryNode::RankFeature { field, .. } => {
+            let mut bm = RoaringBitmap::new();
+            if let Some(fcol) = seg.f64_column(field) {
+                for d in live.iter() {
+                    if fcol.get_first(d).map(|v| v > 0.0).unwrap_or(false) {
+                        bm.insert(d);
+                    }
+                }
+            }
+            bm
+        }
         QueryNode::Knn(knn) => eval_knn_scored(knn, seg, mapping, now_ms, counters)
             .into_iter()
             .map(|(d, _)| d)
@@ -1358,7 +2193,7 @@ fn eval_query_on_json_element(elem: &Value, prefix: &str, query: &QueryNode, now
                 return false;
             };
             let lower = text.to_lowercase();
-            let toks = AnalyzerRegistry::analyze("standard", query);
+            let toks = analyze_active("standard", query);
             match operator {
                 MatchOperator::And => toks.iter().all(|t| lower.contains(&t.text)),
                 MatchOperator::Or => toks.iter().any(|t| lower.contains(&t.text)),
@@ -1437,6 +2272,118 @@ fn eval_scored_map(
             let bm = eval_filter_raw(filter, seg, mapping, now_ms, live, counters);
             bm.iter().map(|d| (d, *boost)).collect()
         }
+        QueryNode::MatchPhrasePrefix {
+            field,
+            query,
+            slop,
+            max_expansions,
+            analyzer,
+            boost,
+        } => eval_phrase_prefix_docs(
+            field,
+            query,
+            *slop,
+            *max_expansions,
+            analyzer.as_deref(),
+            seg,
+            mapping,
+        )
+        .into_iter()
+        .map(|(d, sc)| (d, sc * *boost))
+        .collect(),
+        QueryNode::MatchBoolPrefix {
+            field,
+            query,
+            operator,
+            analyzer,
+            boost,
+        } => {
+            let an = resolve_search_analyzer(field, analyzer.as_deref(), mapping);
+            let tokens = analyze_active(&an, query);
+            if tokens.is_empty() {
+                return HashMap::new();
+            }
+            let last_idx = tokens.len() - 1;
+            let mut acc: HashMap<DocId, (f32, usize)> = HashMap::new();
+            for (i, tok) in tokens.iter().enumerate() {
+                if i == last_idx {
+                    let mut p_seen = hashbrown::HashSet::new();
+                    for (_, off) in seg.terms_with_prefix(field, &tok.text).into_iter().take(50) {
+                        if let Some(c) = seg.postings_at_offset(field, off) {
+                            for (d, s) in score_posting_bm25_bmw(seg, field, c, *boost, None, counters) {
+                                if p_seen.insert(d) {
+                                    acc.entry(d)
+                                        .and_modify(|(sc, cnt)| {
+                                            *sc += s;
+                                            *cnt += 1;
+                                        })
+                                        .or_insert((s, 1));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(c) = seg.term_postings(field, &tok.text) {
+                    for (d, s) in score_posting_bm25_bmw(seg, field, c, *boost, None, counters) {
+                        acc.entry(d)
+                            .and_modify(|(sc, cnt)| {
+                                *sc += s;
+                                *cnt += 1;
+                            })
+                            .or_insert((s, 1));
+                    }
+                }
+            }
+            let req = tokens.len();
+            acc.into_iter()
+                .filter_map(|(d, (sc, cnt))| {
+                    if *operator == MatchOperator::And && cnt < req {
+                        None
+                    } else {
+                        Some((d, sc))
+                    }
+                })
+                .collect()
+        }
+        QueryNode::SpanNear {
+            field,
+            terms,
+            slop,
+            in_order,
+            boost,
+        } => eval_span_near_docs(field, terms, *slop, *in_order, seg)
+            .into_iter()
+            .map(|d| (d, 1.5 * *boost))
+            .collect(),
+        QueryNode::MoreLikeThis {
+            fields,
+            like_texts,
+            boost,
+            ..
+        } => {
+            let target_fields: Vec<(String, f32)> = if fields.is_empty() {
+                expand_target_fields(&[], mapping)
+            } else {
+                fields.iter().map(|f| (f.clone(), 1.0)).collect()
+            };
+            let joined = like_texts.join(" ");
+            eval_scored_map(
+                &QueryNode::MultiMatch {
+                    query: joined,
+                    fields: target_fields,
+                    operator: MatchOperator::Or,
+                    is_phrase: false,
+                    match_type: "best_fields".into(),
+                    tie_breaker: 0.0,
+                    boost: *boost,
+                },
+                seg,
+                mapping,
+                now_ms,
+                live,
+                counters,
+                bmw_top_k,
+            )
+        }
         QueryNode::Knn(knn) => eval_knn_scored(knn, seg, mapping, now_ms, counters)
             .into_iter()
             .collect(),
@@ -1461,7 +2408,7 @@ fn eval_scored_map(
             boost,
         } => {
             let an = resolve_search_analyzer(field, analyzer.as_deref(), mapping);
-            let tokens = AnalyzerRegistry::analyze(&an, query);
+            let tokens = analyze_active(&an, query);
             if tokens.is_empty() {
                 return HashMap::new();
             }
@@ -1521,39 +2468,121 @@ fn eval_scored_map(
             fields,
             operator,
             is_phrase,
+            match_type,
+            tie_breaker,
             boost,
         } => {
             let target_fields = expand_target_fields(fields, mapping);
-            let mut best: HashMap<DocId, f32> = HashMap::new();
+            let mut per_doc: HashMap<DocId, (f32, f32)> = HashMap::new(); // (max, sum_others)
             for (f, f_boost) in target_fields {
-                let sub = if *is_phrase {
-                    QueryNode::MatchPhrase {
+                let sub = match match_type.as_str() {
+                    "phrase" => QueryNode::MatchPhrase {
                         field: f,
                         query: query.clone(),
                         slop: 0,
                         analyzer: None,
                         boost: f_boost * *boost,
-                    }
-                } else {
-                    QueryNode::Match {
+                    },
+                    "phrase_prefix" => QueryNode::MatchPhrasePrefix {
+                        field: f,
+                        query: query.clone(),
+                        slop: 0,
+                        max_expansions: 50,
+                        analyzer: None,
+                        boost: f_boost * *boost,
+                    },
+                    "bool_prefix" => QueryNode::MatchBoolPrefix {
                         field: f,
                         query: query.clone(),
                         operator: *operator,
                         analyzer: None,
                         boost: f_boost * *boost,
-                    }
+                    },
+                    _ if *is_phrase => QueryNode::MatchPhrase {
+                        field: f,
+                        query: query.clone(),
+                        slop: 0,
+                        analyzer: None,
+                        boost: f_boost * *boost,
+                    },
+                    _ => QueryNode::Match {
+                        field: f,
+                        query: query.clone(),
+                        operator: *operator,
+                        analyzer: None,
+                        boost: f_boost * *boost,
+                    },
                 };
                 for (d, sc) in eval_scored_map(&sub, seg, mapping, now_ms, live, counters, None) {
-                    best.entry(d)
-                        .and_modify(|prev| {
-                            if sc > *prev {
-                                *prev = sc;
+                    per_doc
+                        .entry(d)
+                        .and_modify(|(mx, others)| {
+                            if sc > *mx {
+                                *others += *mx;
+                                *mx = sc;
+                            } else {
+                                *others += sc;
                             }
                         })
-                        .or_insert(sc);
+                        .or_insert((sc, 0.0));
                 }
             }
-            best
+            let sum_all = matches!(match_type.as_str(), "most_fields" | "cross_fields");
+            per_doc
+                .into_iter()
+                .map(|(d, (mx, others))| {
+                    let final_s = if sum_all {
+                        mx + others
+                    } else {
+                        mx + *tie_breaker * others
+                    };
+                    (d, final_s)
+                })
+                .collect()
+        }
+        QueryNode::Pinned {
+            organic,
+            ids,
+            boost,
+        } => {
+            let mut base = eval_scored_map(organic, seg, mapping, now_ms, live, counters, None);
+            let max_org = base.values().copied().fold(1.0f32, f32::max);
+            let pin_base = max_org + 1000.0;
+            for (rank, pid) in ids.iter().enumerate() {
+                for d in live.iter() {
+                    if seg.doc_id_str(d) == Some(pid.as_str()) {
+                        let pin_score = (pin_base + (ids.len() - rank) as f32) * *boost;
+                        base.insert(d, pin_score);
+                        break;
+                    }
+                }
+            }
+            base
+        }
+        QueryNode::RankFeature {
+            field,
+            saturation_pivot,
+            log_scaling,
+            boost,
+        } => {
+            let mut out = HashMap::new();
+            if let Some(fcol) = seg.f64_column(field) {
+                for d in live.iter() {
+                    if let Some(val) = fcol.get_first(d) {
+                        if val > 0.0 {
+                            let s = if let Some(pivot) = saturation_pivot {
+                                val / (val + *pivot)
+                            } else if let Some(sf) = log_scaling {
+                                (sf + val).ln()
+                            } else {
+                                val / (val + 1.0)
+                            };
+                            out.insert(d, (s as f32) * *boost);
+                        }
+                    }
+                }
+            }
+            out
         }
         QueryNode::QueryString {
             query,
@@ -1622,25 +2651,62 @@ fn eval_scored_map(
             field_value_factor,
             script_score,
             weight,
+            functions,
+            score_mode,
             boost_mode,
         } => {
             let mut base = eval_scored_map(query, seg, mapping, now_ms, live, counters, None);
+            // Precompute function filter bitmaps once per segment
+            let fn_filters: Vec<Option<RoaringBitmap>> = functions
+                .iter()
+                .map(|f| {
+                    f.filter
+                        .as_ref()
+                        .map(|fq| eval_filter_raw(fq, seg, mapping, now_ms, live, counters))
+                })
+                .collect();
+
             for (&d, sc) in base.iter_mut() {
-                let mut func_val = weight.unwrap_or(1.0) as f64;
-                if let Some(fvf) = field_value_factor {
-                    func_val *= eval_field_value_factor(seg, d, fvf);
-                }
-                if let Some(script) = script_score {
-                    if let Ok(raw) = seg.doc_source_bytes(d) {
-                        if let Ok(doc_v) = serde_json::from_slice::<Value>(&raw) {
-                            if let Ok(sv) = eval_numeric_expr(&script.source, &doc_v, &script.params)
-                            {
-                                func_val *= sv;
+                let mut func_scores: Vec<f64> = Vec::new();
+                if weight.is_some() || field_value_factor.is_some() || script_score.is_some() {
+                    let mut fv = weight.unwrap_or(1.0) as f64;
+                    if let Some(fvf) = field_value_factor {
+                        fv *= eval_field_value_factor(seg, d, fvf);
+                    }
+                    if let Some(script) = script_score {
+                        if let Ok(raw) = seg.doc_source_bytes(d) {
+                            if let Ok(doc_v) = serde_json::from_slice::<Value>(&raw) {
+                                if let Ok(sv) =
+                                    eval_numeric_expr(&script.source, &doc_v, &script.params)
+                                {
+                                    fv *= sv;
+                                }
                             }
                         }
                     }
+                    func_scores.push(fv);
                 }
-                let fv = func_val as f32;
+                for (fspec, filt_bm) in functions.iter().zip(fn_filters.iter()) {
+                    if let Some(bm) = filt_bm {
+                        if !bm.contains(d) {
+                            continue;
+                        }
+                    }
+                    func_scores.push(eval_single_score_fn(seg, d, fspec));
+                }
+                let combined: f64 = if func_scores.is_empty() {
+                    1.0
+                } else {
+                    match score_mode.as_str() {
+                        "sum" => func_scores.iter().sum(),
+                        "avg" => func_scores.iter().sum::<f64>() / func_scores.len() as f64,
+                        "first" => func_scores[0],
+                        "max" => func_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        "min" => func_scores.iter().copied().fold(f64::INFINITY, f64::min),
+                        _ => func_scores.iter().product(),
+                    }
+                };
+                let fv = combined as f32;
                 *sc = match boost_mode.as_str() {
                     "replace" => fv,
                     "sum" => *sc + fv,
@@ -1777,7 +2843,16 @@ fn eval_scored_map(
                 | QueryNode::Wildcard { boost, .. }
                 | QueryNode::Regexp { boost, .. }
                 | QueryNode::Fuzzy { boost, .. }
-                | QueryNode::Nested { boost, .. } => *boost,
+                | QueryNode::Nested { boost, .. }
+                | QueryNode::TermsSet { boost, .. }
+                | QueryNode::GeoDistance { boost, .. }
+                | QueryNode::GeoBoundingBox { boost, .. }
+                | QueryNode::GeoPolygon { boost, .. }
+                | QueryNode::GeoShape { boost, .. }
+                | QueryNode::ParentId { boost, .. }
+                | QueryNode::HasChild { boost, .. }
+                | QueryNode::HasParent { boost, .. }
+                | QueryNode::Percolate { boost, .. } => *boost,
                 _ => 1.0,
             };
             let bm = eval_filter_raw(other, seg, mapping, now_ms, live, counters);
@@ -1923,7 +2998,7 @@ fn eval_phrase_docs(
     mapping: &IndexMapping,
 ) -> Vec<(DocId, f32)> {
     let an = resolve_search_analyzer(field, analyzer, mapping);
-    let tokens = AnalyzerRegistry::analyze(&an, query);
+    let tokens = analyze_active(&an, query);
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -2008,6 +3083,25 @@ fn eval_term_bitmap(
 ) -> RoaringBitmap {
     match value {
         Value::String(s) => {
+            if s.contains('/') {
+                if let Some(kw) = seg.keyword_column(field) {
+                    let mut cidr_bm = RoaringBitmap::new();
+                    for d in live.iter() {
+                        let mut hit = false;
+                        kw.for_each_ord(d, |ord| {
+                            if ip_in_cidr(kw.dict_str(ord), s) {
+                                hit = true;
+                            }
+                        });
+                        if hit {
+                            cidr_bm.insert(d);
+                        }
+                    }
+                    if !cidr_bm.is_empty() {
+                        return cidr_bm;
+                    }
+                }
+            }
             let bm = posting_to_bitmap(seg.term_postings(field, s));
             if !bm.is_empty() {
                 return bm;
@@ -2369,6 +3463,12 @@ fn parse_query_string_to_node(
                 fields: default_targets.clone(),
                 operator: MatchOperator::Or,
                 is_phrase,
+                match_type: if is_phrase {
+                    "phrase".into()
+                } else {
+                    "best_fields".into()
+                },
+                tie_breaker: 0.0,
                 boost: 1.0,
             }
         };
@@ -2519,9 +3619,11 @@ fn collect_query_highlight_terms(q: &QueryNode) -> Vec<String> {
             QueryNode::Fuzzy { value, .. } => out.push(value.to_lowercase()),
             QueryNode::Match { query, .. }
             | QueryNode::MatchPhrase { query, .. }
+            | QueryNode::MatchPhrasePrefix { query, .. }
+            | QueryNode::MatchBoolPrefix { query, .. }
             | QueryNode::MultiMatch { query, .. }
             | QueryNode::QueryString { query, .. } => {
-                for tok in AnalyzerRegistry::analyze("standard", query) {
+                for tok in analyze_active("standard", query) {
                     out.push(tok.text);
                 }
             }
@@ -2587,10 +3689,417 @@ fn build_highlights(
             highlighted = rebuilt;
         }
         if matched {
-            out.insert(field.clone(), vec![highlighted]);
+            let frag = if spec.fragment_size > 0 && highlighted.chars().count() > spec.fragment_size * 2 {
+                highlighted.chars().take(spec.fragment_size * 2).collect()
+            } else {
+                highlighted
+            };
+            out.insert(
+                field.clone(),
+                vec![frag]
+                    .into_iter()
+                    .take(spec.number_of_fragments.max(1))
+                    .collect(),
+            );
+        } else if spec.no_match_size > 0 {
+            let fallback: String = text.chars().take(spec.no_match_size).collect();
+            out.insert(field.clone(), vec![fallback]);
         }
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+fn eval_single_score_fn(seg: &SegmentReader, doc_id: DocId, fspec: &ScoreFunction) -> f64 {
+    let mut val = fspec.weight.unwrap_or(1.0) as f64;
+    if let Some(fvf) = &fspec.field_value_factor {
+        val *= eval_field_value_factor(seg, doc_id, fvf);
+    }
+    if let Some(script) = &fspec.script_score {
+        if let Ok(raw) = seg.doc_source_bytes(doc_id) {
+            if let Ok(doc_v) = serde_json::from_slice::<Value>(&raw) {
+                if let Ok(sv) = eval_numeric_expr(&script.source, &doc_v, &script.params) {
+                    val *= sv;
+                }
+            }
+        }
+    }
+    if let Some(decay) = &fspec.decay {
+        val *= eval_decay_score(seg, doc_id, decay);
+    }
+    if let Some(seed) = fspec.random_seed {
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&seed.to_le_bytes());
+        buf[8..12].copy_from_slice(&doc_id.to_le_bytes());
+        buf[12..16].copy_from_slice(&(seg.segment_id as u32).to_le_bytes());
+        let h = xxh3_64(&buf);
+        let unit = (h as f64) / (u64::MAX as f64);
+        val *= unit;
+    }
+    val
+}
+
+fn eval_decay_score(seg: &SegmentReader, doc_id: DocId, decay: &DecaySpec) -> f64 {
+    let raw = seg
+        .f64_column(&decay.field)
+        .and_then(|c| c.get_first(doc_id))
+        .or_else(|| {
+            seg.i64_column(&decay.field)
+                .and_then(|c| c.get_first(doc_id).map(|v| v as f64))
+        });
+    let Some(v) = raw else {
+        return 1.0;
+    };
+    let dist = ((v - decay.origin).abs() - decay.offset).max(0.0);
+    if dist <= 0.0 {
+        return 1.0;
+    }
+    match decay.kind.as_str() {
+        "gauss" => {
+            let sigma2 = -(decay.scale * decay.scale) / (2.0 * decay.decay.ln());
+            (-(dist * dist) / (2.0 * sigma2.max(1e-12))).exp()
+        }
+        "exp" => {
+            let lambda = decay.decay.ln() / decay.scale;
+            (lambda * dist).exp()
+        }
+        "linear" => {
+            let slope = (1.0 - decay.decay) / decay.scale;
+            (1.0 - slope * dist).max(0.0)
+        }
+        _ => 1.0,
+    }
+}
+
+fn eval_phrase_prefix_docs(
+    field: &str,
+    query: &str,
+    slop: u32,
+    max_expansions: usize,
+    analyzer: Option<&str>,
+    seg: &SegmentReader,
+    mapping: &IndexMapping,
+) -> Vec<(DocId, f32)> {
+    let an = resolve_search_analyzer(field, analyzer, mapping);
+    let tokens = analyze_active(&an, query);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    if tokens.len() == 1 {
+        let mut out = HashMap::new();
+        for (_, off) in seg.terms_with_prefix(field, &tokens[0].text).into_iter().take(max_expansions) {
+            let bm = posting_to_bitmap(seg.postings_at_offset(field, off));
+            for d in bm.iter() {
+                out.insert(d, 1.5f32);
+            }
+        }
+        return out.into_iter().collect();
+    }
+    let last_prefix = &tokens[tokens.len() - 1].text;
+    let prefix_terms = seg.terms_with_prefix(field, last_prefix);
+    let mut matched = HashMap::new();
+    for (expanded_term, _) in prefix_terms.into_iter().take(max_expansions) {
+        let mut expanded_q = tokens[..tokens.len() - 1]
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        expanded_q.push(' ');
+        expanded_q.push_str(&expanded_term);
+        for (d, sc) in eval_phrase_docs(field, &expanded_q, slop, analyzer, seg, mapping) {
+            matched.entry(d).or_insert(sc);
+        }
+    }
+    matched.into_iter().collect()
+}
+
+fn eval_span_near_docs(
+    field: &str,
+    terms: &[String],
+    slop: u32,
+    in_order: bool,
+    seg: &SegmentReader,
+) -> Vec<DocId> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut maps: Vec<HashMap<DocId, Vec<u32>>> = Vec::with_capacity(terms.len());
+    let mut cand: Option<RoaringBitmap> = None;
+    for t in terms {
+        let Some(mut cursor) = seg.term_postings(field, &t.to_lowercase()) else {
+            return Vec::new();
+        };
+        let mut pmap = HashMap::new();
+        let mut bm = RoaringBitmap::new();
+        let mut dbuf = Vec::with_capacity(128);
+        while cursor.next_block().is_some() {
+            cursor.decode_docs(&mut dbuf);
+            let plist = cursor.decode_positions();
+            for (&d, pos) in dbuf.iter().zip(plist.into_iter()) {
+                bm.insert(d);
+                pmap.insert(d, pos);
+            }
+        }
+        cand = Some(match cand {
+            None => bm,
+            Some(prev) => prev & bm,
+        });
+        if cand.as_ref().unwrap().is_empty() {
+            return Vec::new();
+        }
+        maps.push(pmap);
+    }
+    let mut matched = Vec::new();
+    for d in cand.unwrap().iter() {
+        if in_order {
+            if phrase_positions_match(&maps, d, slop) {
+                matched.push(d);
+            }
+        } else {
+            // Unordered proximity check: min span across one position per term <= terms.len() - 1 + slop
+            let max_span = (terms.len().saturating_sub(1) as u32) + slop;
+            if let Some(first_ps) = maps[0].get(&d) {
+                let ok = first_ps.iter().any(|&p0| {
+                    maps[1..].iter().all(|m| {
+                        m.get(&d)
+                            .map(|ps| ps.iter().any(|&p| p.abs_diff(p0) <= max_span))
+                            .unwrap_or(false)
+                    })
+                });
+                if ok {
+                    matched.push(d);
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn find_join_field_name(mapping: &IndexMapping) -> String {
+    for (fname, ftype) in mapping.flattened_field_types() {
+        if ftype == FieldType::Join {
+            return fname;
+        }
+    }
+    "join_field".to_string()
+}
+
+fn eval_join_parent_id(
+    child_type: &str,
+    parent_id: &str,
+    seg: &SegmentReader,
+    mapping: &IndexMapping,
+    live: &RoaringBitmap,
+) -> RoaringBitmap {
+    let jf = find_join_field_name(mapping);
+    let mut out = RoaringBitmap::new();
+    if let (Some(name_col), Some(par_col)) = (
+        seg.keyword_column(&format!("{jf}.__name")),
+        seg.keyword_column(&format!("{jf}.__parent")),
+    ) {
+        for d in live.iter() {
+            let type_ok = name_col
+                .get_first_ord(d)
+                .map(|o| name_col.dict_str(o) == child_type)
+                .unwrap_or(false);
+            let par_ok = par_col
+                .get_first_ord(d)
+                .map(|o| par_col.dict_str(o) == parent_id)
+                .unwrap_or(false);
+            if type_ok && par_ok {
+                out.insert(d);
+            }
+        }
+    }
+    out
+}
+
+fn collect_nested_inner_hits(q: &QueryNode, out: &mut Vec<(String, QueryNode, InnerHitsSpec)>) {
+    match q {
+        QueryNode::Nested {
+            path,
+            query,
+            inner_hits,
+            ..
+        } => {
+            if let Some(ih) = inner_hits {
+                out.push((path.clone(), (**query).clone(), ih.clone()));
+            }
+            collect_nested_inner_hits(query, out);
+        }
+        QueryNode::Bool {
+            must,
+            filter,
+            should,
+            ..
+        } => {
+            for c in must.iter().chain(filter.iter()).chain(should.iter()) {
+                collect_nested_inner_hits(c, out);
+            }
+        }
+        QueryNode::ConstantScore { filter, .. }
+        | QueryNode::FunctionScore { query: filter, .. } => collect_nested_inner_hits(filter, out),
+        _ => {}
+    }
+}
+
+fn collect_matched_nested_elements(
+    doc: &Value,
+    path: &str,
+    query: &QueryNode,
+    now_ms: i64,
+) -> Vec<(usize, Value)> {
+    let Some(cur) = rs_schema::get_dotted(doc, path) else {
+        return Vec::new();
+    };
+    match cur {
+        Value::Array(arr) => arr
+            .iter()
+            .enumerate()
+            .filter(|(_, elem)| eval_query_on_json_element(elem, path, query, now_ms))
+            .map(|(i, elem)| (i, elem.clone()))
+            .collect(),
+        Value::Object(_) => {
+            if eval_query_on_json_element(cur, path, query, now_ms) {
+                vec![(0, cur.clone())]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn fls_allows_field(field: &str, includes: &[String], excludes: &[String]) -> bool {
+    if !includes.is_empty() && !includes.iter().any(|p| wildcard_match(p, field)) {
+        return false;
+    }
+    if excludes.iter().any(|p| wildcard_match(p, field)) {
+        return false;
+    }
+    true
+}
+
+fn execute_suggest(work: &[SegmentWork], req: &SearchRequest) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for (name, spec) in &req.suggest {
+        match &spec.kind {
+            SuggestKind::Completion { field, size } => {
+                let prefix = spec.text.to_lowercase();
+                let mut options: Vec<(f64, String, String, String, Value)> = Vec::new();
+                for w in work {
+                    let suggest_col = w.seg.keyword_column(&format!("{field}.__suggest"));
+                    let weight_col = w.seg.f64_column(&format!("{field}.__weight"));
+                    let del = w.seg.deleted_bitmap_clone();
+                    if let Some(scol) = suggest_col {
+                        for d in 0..w.seg.doc_count {
+                            if del.contains(d) {
+                                continue;
+                            }
+                            let weight = weight_col
+                                .as_ref()
+                                .and_then(|c| c.get_first(d))
+                                .unwrap_or(1.0);
+                            scol.for_each_ord(d, |ord| {
+                                let cand = scol.dict_str(ord);
+                                if cand.to_lowercase().starts_with(&prefix) {
+                                    let id = w.seg.doc_id_str(d).unwrap_or_default().to_string();
+                                    let src = w
+                                        .seg
+                                        .doc_source_bytes(d)
+                                        .ok()
+                                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                                        .unwrap_or(Value::Null);
+                                    options.push((
+                                        weight,
+                                        cand.to_string(),
+                                        w.index_name.clone(),
+                                        id,
+                                        src,
+                                    ));
+                                }
+                            });
+                        }
+                    }
+                }
+                options.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+                options.truncate(*size);
+                let opt_json: Vec<Value> = options
+                    .into_iter()
+                    .map(|(sc, text, idx, id, src)| {
+                        json!({
+                            "text": text,
+                            "_index": idx,
+                            "_id": id,
+                            "_score": sc,
+                            "_source": src
+                        })
+                    })
+                    .collect();
+                out.insert(
+                    name.clone(),
+                    json!([{
+                        "text": spec.text,
+                        "offset": 0,
+                        "length": spec.text.len(),
+                        "options": opt_json
+                    }]),
+                );
+            }
+            SuggestKind::Term { field, size } | SuggestKind::Phrase { field, size } => {
+                let target = spec.text.to_lowercase();
+                let mut candidates: BTreeMap<String, (f64, u32)> = BTreeMap::new();
+                for w in work {
+                    for (term, off) in w.seg.all_terms(field) {
+                        if term == target {
+                            continue;
+                        }
+                        let dist = levenshtein_bounded(&target, &term, 2);
+                        if dist <= 2 {
+                            let df = w
+                                .seg
+                                .postings_at_offset(field, off)
+                                .map(|c| c.doc_freq)
+                                .unwrap_or(1);
+                            let score = 1.0 - (dist as f64 / target.chars().count().max(1) as f64);
+                            candidates
+                                .entry(term)
+                                .and_modify(|(s, f)| {
+                                    *f += df;
+                                    if score > *s {
+                                        *s = score;
+                                    }
+                                })
+                                .or_insert((score.max(0.1), df));
+                        }
+                    }
+                }
+                let mut sorted: Vec<(String, f64, u32)> = candidates
+                    .into_iter()
+                    .map(|(t, (s, f))| (t, s, f))
+                    .collect();
+                sorted.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| b.2.cmp(&a.2))
+                });
+                sorted.truncate(*size);
+                let opt_json: Vec<Value> = sorted
+                    .into_iter()
+                    .map(|(text, score, freq)| json!({ "text": text, "score": score, "freq": freq }))
+                    .collect();
+                out.insert(
+                    name.clone(),
+                    json!([{
+                        "text": spec.text,
+                        "offset": 0,
+                        "length": spec.text.len(),
+                        "options": opt_json
+                    }]),
+                );
+            }
+        }
+    }
+    out
 }
 
 fn get_dotted_str<'a>(val: &'a Value, path: &str) -> Option<&'a str> {
@@ -2755,5 +4264,431 @@ mod tests {
         assert!(agg_resp.hits[0].fields.is_some());
         assert_eq!(agg_resp.aggs["by_cat"]["buckets"].as_array().unwrap().len(), 2);
         assert!((agg_resp.aggs["overall_cat_avg"]["value"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_full_es8_query_and_agg_compat() {
+        use rs_storage::{BulkAction, IndexSettings, ShardWriteRequest, StorageEngine, WriteOpType};
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = NodeConfig::default();
+        cfg.data_dir = tmp.path().to_path_buf();
+        let engine = StorageEngine::open(cfg).unwrap();
+
+        let mapping = IndexMapping::from_es_json(json!({
+            "properties": {
+                "title": { "type": "text" },
+                "category": { "type": "keyword" },
+                "tags": { "type": "keyword" },
+                "required_tags": { "type": "integer" },
+                "price": { "type": "double" },
+                "secret": { "type": "keyword" },
+                "tenant": { "type": "keyword" },
+                "ip": { "type": "ip" },
+                "location": { "type": "geo_point" },
+                "pagerank": { "type": "rank_feature" },
+                "title_alias": { "type": "alias", "path": "title" },
+                "suggest_title": { "type": "completion" },
+                "rel": { "type": "join", "relations": { "question": "answer" } },
+                "comments": {
+                    "type": "nested",
+                    "properties": {
+                        "author": { "type": "keyword" },
+                        "score": { "type": "integer" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        engine
+            .create_index("places", Some(IndexSettings::default()), Some(mapping), None)
+            .unwrap();
+
+        let docs = vec![
+            (
+                "p1",
+                json!({
+                    "title": "Rust search engine architecture",
+                    "category": "tech",
+                    "tags": ["rust", "search", "fast"],
+                    "required_tags": 2,
+                    "price": 100.0,
+                    "secret": "top-secret-1",
+                    "tenant": "acme",
+                    "ip": "10.0.1.5",
+                    "location": { "lat": 31.2304, "lon": 121.4737 },
+                    "pagerank": 8.0,
+                    "suggest_title": "rustsearch engine",
+                    "rel": "question",
+                    "comments": [
+                        { "author": "alice", "score": 9 },
+                        { "author": "bob", "score": 3 }
+                    ]
+                }),
+            ),
+            (
+                "p2",
+                json!({
+                    "title": "Rust distributed cluster replication",
+                    "category": "tech",
+                    "tags": ["rust", "raft"],
+                    "required_tags": 2,
+                    "price": 200.0,
+                    "secret": "top-secret-2",
+                    "tenant": "acme",
+                    "ip": "10.0.2.9",
+                    "location": { "lat": 31.2400, "lon": 121.4800 },
+                    "pagerank": 2.0,
+                    "suggest_title": "rust raft cluster",
+                    "rel": { "name": "answer", "parent": "p1" },
+                    "comments": [{ "author": "alice", "score": 4 }]
+                }),
+            ),
+            (
+                "p3",
+                json!({
+                    "title": "Coffee shop near Beijing",
+                    "category": "food",
+                    "tags": ["coffee"],
+                    "required_tags": 1,
+                    "price": 50.0,
+                    "secret": "top-secret-3",
+                    "tenant": "other",
+                    "ip": "192.168.1.42",
+                    "location": { "lat": 39.9042, "lon": 116.4074 },
+                    "pagerank": 1.0,
+                    "suggest_title": "coffee espresso"
+                }),
+            ),
+        ];
+
+        let actions: Vec<BulkAction> = docs
+            .into_iter()
+            .map(|(id, d)| BulkAction {
+                index: "places".into(),
+                id: id.into(),
+                routing: None,
+                request: ShardWriteRequest::Put {
+                    id: id.into(),
+                    source: serde_json::to_vec(&d).unwrap(),
+                    op_type: WriteOpType::Index,
+                    if_seq_no: None,
+                    if_primary_term: None,
+                },
+            })
+            .collect();
+        let bulk_res = engine.bulk(actions, true).unwrap();
+        for item in &bulk_res {
+            assert!(item.outcome.is_ok(), "bulk item failed: {item:?}");
+        }
+        let indices = engine.resolve_indices("places").unwrap();
+
+        // 1. Geo distance & bounding box & polygon
+        let geo_req = SearchRequest::from_es_json(&json!({
+            "query": {
+                "geo_distance": {
+                    "distance": "5km",
+                    "location": { "lat": 31.2304, "lon": 121.4737 }
+                }
+            }
+        }))
+        .unwrap();
+        let geo_resp = execute_search(&indices, &geo_req).unwrap();
+        assert_eq!(geo_resp.total_hits, 2);
+
+        // 2. CIDR IP term query
+        let ip_req = SearchRequest::from_es_json(&json!({
+            "query": { "term": { "ip": "10.0.0.0/16" } }
+        }))
+        .unwrap();
+        let ip_resp = execute_search(&indices, &ip_req).unwrap();
+        assert_eq!(ip_resp.total_hits, 2);
+
+        // 3. Collapse + inner_hits + post_filter + min_score + explain + runtime_mappings + fields
+        let adv_req = SearchRequest::from_es_json(&json!({
+            "query": { "match_all": {} },
+            "post_filter": { "term": { "category": "tech" } },
+            "collapse": {
+                "field": "category",
+                "inner_hits": { "name": "top_in_cat", "size": 2 }
+            },
+            "runtime_mappings": {
+                "double_price": {
+                    "type": "double",
+                    "script": { "source": "doc['price'].value * 2" }
+                }
+            },
+            "fields": ["double_price", "category"],
+            "explain": true,
+            "aggs": {
+                "all_cats": { "terms": { "field": "category", "order": { "_key": "asc" } } }
+            }
+        }))
+        .unwrap();
+        let adv_resp = execute_search(&indices, &adv_req).unwrap();
+        // post_filter keeps tech only, collapse yields 1 hit, but aggs see all 3 docs!
+        assert_eq!(adv_resp.hits.len(), 1);
+        assert!(adv_resp.hits[0].inner_hits.is_some());
+        assert!(adv_resp.hits[0].explanation.is_some());
+        assert!(adv_resp.hits[0].fields.as_ref().unwrap().get("double_price").is_some());
+        assert_eq!(adv_resp.aggs["all_cats"]["buckets"].as_array().unwrap().len(), 2);
+
+        // 4. Nested inner_hits
+        let ni_req = SearchRequest::from_es_json(&json!({
+            "query": {
+                "nested": {
+                    "path": "comments",
+                    "inner_hits": { "name": "matched_comments", "size": 5 },
+                    "query": {
+                        "bool": {
+                            "must": [
+                                { "term": { "comments.author": "alice" } },
+                                { "range": { "comments.score": { "gte": 8 } } }
+                            ]
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let ni_resp = execute_search(&indices, &ni_req).unwrap();
+        assert_eq!(ni_resp.total_hits, 1);
+        let ih = ni_resp.hits[0].inner_hits.as_ref().unwrap();
+        assert_eq!(ih["matched_comments"]["hits"]["total"]["value"], 1);
+
+        // 5. match_phrase_prefix, match_bool_prefix, span_near, terms_set, script, pinned, rank_feature, join
+        let pp_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "query": { "match_phrase_prefix": { "title": "rust sear" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pp_resp.total_hits, 1);
+        assert_eq!(pp_resp.hits[0].id, "p1");
+
+        let span_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "query": {
+                    "span_near": {
+                        "clauses": [
+                            { "span_term": { "title": "rust" } },
+                            { "span_term": { "title": "engine" } }
+                        ],
+                        "slop": 1,
+                        "in_order": true
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(span_resp.total_hits, 1);
+
+        let ts_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "query": {
+                    "terms_set": {
+                        "tags": {
+                            "terms": ["rust", "search", "coffee"],
+                            "minimum_should_match_field": "required_tags"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // p1 has 2 matching tags (req 2 -> match), p2 has 1 (req 2 -> no), p3 has 1 (req 1 -> match)
+        assert_eq!(ts_resp.total_hits, 2);
+
+        let join_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "query": {
+                    "has_child": {
+                        "type": "answer",
+                        "query": { "match": { "title": "cluster" } }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(join_resp.total_hits, 1);
+        assert_eq!(join_resp.hits[0].id, "p1");
+
+        let pin_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "query": {
+                    "pinned": {
+                        "ids": ["p3"],
+                        "organic": { "match": { "title": "rust" } }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pin_resp.hits[0].id, "p3");
+
+        let rf_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "query": { "rank_feature": { "field": "pagerank", "saturation": { "pivot": 5.0 } } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rf_resp.hits[0].id, "p1");
+
+        // 6. Suggest (completion + term) + Rescore
+        let sug_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "query": { "match": { "title": "rust" } },
+                "rescore": {
+                    "window_size": 10,
+                    "query": {
+                        "rescore_query": { "match_phrase": { "title": "rust distributed" } },
+                        "query_weight": 0.5,
+                        "rescore_query_weight": 2.0
+                    }
+                },
+                "suggest": {
+                    "title-suggest": {
+                        "prefix": "rust",
+                        "completion": { "field": "suggest_title", "size": 5 }
+                    },
+                    "typo-fix": {
+                        "text": "ruts",
+                        "term": { "field": "title" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sug_resp.hits[0].id, "p2");
+        let sug = &sug_resp.suggest;
+        assert!(!sug["title-suggest"][0]["options"].as_array().unwrap().is_empty());
+
+        // 7. Full new Aggregations: bucket_script, stats_bucket, ip_range, geo_distance, geohash_grid, geo_bounds, geo_centroid, global, string_stats, MAD, top_metrics
+        let full_agg_resp = execute_search(
+            &indices,
+            &SearchRequest::from_es_json(&json!({
+                "size": 0,
+                "query": { "term": { "category": "tech" } },
+                "aggs": {
+                    "all_docs_global": { "global": {}, "aggs": { "avg_all": { "avg": { "field": "price" } } } },
+                    "by_cat": {
+                        "terms": { "field": "category", "include": "te.*", "missing": "none" },
+                        "aggs": {
+                            "sum_p": { "sum": { "field": "price" } },
+                            "cnt_p": { "value_count": { "field": "price" } },
+                            "ratio": {
+                                "bucket_script": {
+                                    "buckets_path": { "s": "sum_p", "c": "cnt_p" },
+                                    "script": "params.s / params.c"
+                                }
+                            }
+                        }
+                    },
+                    "cat_stats": { "stats_bucket": { "buckets_path": "by_cat>sum_p" } },
+                    "ips": { "ip_range": { "field": "ip", "ranges": [{ "mask": "10.0.0.0/16" }] } },
+                    "geo_rings": {
+                        "geo_distance": {
+                            "field": "location",
+                            "origin": { "lat": 31.2304, "lon": 121.4737 },
+                            "ranges": [{ "to": 5000 }]
+                        }
+                    },
+                    "geo_grid": { "geohash_grid": { "field": "location", "precision": 4 } },
+                    "bounds": { "geo_bounds": { "field": "location" } },
+                    "centroid": { "geo_centroid": { "field": "location" } },
+                    "str_stats": { "string_stats": { "field": "category" } },
+                    "mad_price": { "median_absolute_deviation": { "field": "price" } },
+                    "top_m": { "top_metrics": { "metrics": { "field": "price" }, "sort": { "price": "desc" } } }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full_agg_resp.aggs["all_docs_global"]["doc_count"], 3);
+        assert!((full_agg_resp.aggs["by_cat"]["buckets"][0]["ratio"]["value"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+        assert!((full_agg_resp.aggs["cat_stats"]["sum"].as_f64().unwrap() - 300.0).abs() < 1e-6);
+        assert_eq!(full_agg_resp.aggs["ips"]["buckets"][0]["doc_count"], 2);
+        assert_eq!(full_agg_resp.aggs["geo_rings"]["buckets"][0]["doc_count"], 2);
+        assert!(!full_agg_resp.aggs["geo_grid"]["buckets"].as_array().unwrap().is_empty());
+        assert!(full_agg_resp.aggs["bounds"]["bounds"]["top_left"].is_object());
+        assert!(full_agg_resp.aggs["centroid"]["location"]["lat"].is_f64());
+        assert_eq!(full_agg_resp.aggs["str_stats"]["count"], 2);
+        assert!(full_agg_resp.aggs["mad_price"]["value"].is_f64());
+        assert_eq!(full_agg_resp.aggs["top_m"]["top"][0]["metrics"]["price"], 200.0);
+
+        // 8. DLS + FLS enforcement
+        let mut sec_req = SearchRequest::from_es_json(&json!({ "query": { "match_all": {} } })).unwrap();
+        sec_req.dls_filter = Some(crate::dsl::parse_query(&json!({ "term": { "tenant": "acme" } })).unwrap());
+        sec_req.fls_excludes = vec!["secret".into()];
+        let sec_resp = execute_search(&indices, &sec_req).unwrap();
+        assert_eq!(sec_resp.total_hits, 2);
+        for h in &sec_resp.hits {
+            let src = h.source.as_ref().unwrap();
+            assert!(src.get("secret").is_none());
+            assert_eq!(src["tenant"], "acme");
+        }
+
+        // 9. Percolator index test
+        let perc_mapping = IndexMapping::from_es_json(json!({
+            "properties": {
+                "query": { "type": "percolator" },
+                "message": { "type": "text" }
+            }
+        }))
+        .unwrap();
+        engine
+            .create_index("alerts", Some(IndexSettings::default()), Some(perc_mapping), None)
+            .unwrap();
+        engine
+            .bulk(
+                vec![BulkAction {
+                    index: "alerts".into(),
+                    id: "rule1".into(),
+                    routing: None,
+                    request: ShardWriteRequest::Put {
+                        id: "rule1".into(),
+                        source: serde_json::to_vec(&json!({
+                            "query": { "match": { "message": "error" } }
+                        }))
+                        .unwrap(),
+                        op_type: WriteOpType::Index,
+                        if_seq_no: None,
+                        if_primary_term: None,
+                    },
+                }],
+                true,
+            )
+            .unwrap();
+        let alert_idx = engine.resolve_indices("alerts").unwrap();
+        let perc_resp = execute_search(
+            &alert_idx,
+            &SearchRequest::from_es_json(&json!({
+                "query": {
+                    "percolate": {
+                        "field": "query",
+                        "document": { "message": "critical error happened" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(perc_resp.total_hits, 1);
+        assert_eq!(perc_resp.hits[0].id, "rule1");
     }
 }

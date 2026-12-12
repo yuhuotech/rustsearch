@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 use rs_common::{PrimaryTerm, SeqNo, ShardId};
 use rs_query::SearchRequest;
@@ -35,6 +35,40 @@ pub enum RpcWriteOp {
         if_seq_no: Option<SeqNo>,
         if_primary_term: Option<PrimaryTerm>,
     },
+    ScriptUpdate {
+        id: String,
+        script: rs_schema::ScriptSpec,
+        upsert: Option<Value>,
+        if_seq_no: Option<SeqNo>,
+        if_primary_term: Option<PrimaryTerm>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardExportSinceReq {
+    pub index: String,
+    pub shard_id: ShardId,
+    pub from_seq_no: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardExportSinceResp {
+    pub primary_term: u64,
+    pub max_seq_no: u64,
+    pub ops: Vec<(u64, String, Option<Vec<u8>>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardSyncAllReq {
+    pub index: String,
+    pub shard_id: ShardId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardSyncAllResp {
+    pub primary_term: u64,
+    pub max_seq_no: u64,
+    pub docs: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,9 +140,12 @@ pub fn transport_router(coord: Arc<ClusterCoordinator>) -> Router {
         .route("/raft/install_snapshot", post(rpc_raft_snapshot))
         .route("/raft/join", post(rpc_raft_join))
         .route("/raft/propose", post(rpc_raft_propose))
-        // Distributed Data & Query RPCs
+        // Distributed Data, Recovery & Query RPCs
+        .route("/rpc/ping", get(rpc_ping))
         .route("/rpc/shard_write", post(rpc_shard_write))
         .route("/rpc/shard_get", post(rpc_shard_get))
+        .route("/rpc/shard_export_since", post(rpc_shard_export_since))
+        .route("/rpc/shard_sync_all", post(rpc_shard_sync_all))
         .route("/rpc/search_partial", post(rpc_search_partial))
         .route("/rpc/count", post(rpc_count))
         .route("/rpc/refresh", post(rpc_refresh))
@@ -155,7 +192,11 @@ async fn rpc_raft_join(State(coord): State<Arc<ClusterCoordinator>>, body: Bytes
     if let Some(leader_id) = metrics.current_leader {
         if leader_id != coord.node_id {
             if let Some(leader_node) = coord.store.state_snapshot().nodes.get(&leader_id) {
-                let url = format!("http://{}/raft/join", leader_node.transport_addr);
+                let url = format!(
+                    "{}://{}/raft/join",
+                    coord.transport_scheme(),
+                    leader_node.transport_addr
+                );
                 if let Ok(r) = coord.rpc_client.post(&url).json(&node).send().await {
                     let st = r.status();
                     let b = r.bytes().await.unwrap_or_default();
@@ -196,6 +237,36 @@ async fn rpc_raft_propose(State(coord): State<Arc<ClusterCoordinator>>, body: By
         return (StatusCode::BAD_REQUEST, "invalid cluster command").into_response();
     };
     match coord.propose_command(cmd).await {
+        Ok(resp) => (StatusCode::OK, serde_json::to_vec(&resp).unwrap_or_default()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn rpc_ping() -> Response {
+    (StatusCode::OK, "pong").into_response()
+}
+
+async fn rpc_shard_export_since(
+    State(coord): State<Arc<ClusterCoordinator>>,
+    body: Bytes,
+) -> Response {
+    let Ok(req) = serde_json::from_slice::<ShardExportSinceReq>(&body) else {
+        return (StatusCode::BAD_REQUEST, "invalid shard_export_since payload").into_response();
+    };
+    match coord.handle_local_shard_export_since(req) {
+        Ok(resp) => (StatusCode::OK, serde_json::to_vec(&resp).unwrap_or_default()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn rpc_shard_sync_all(
+    State(coord): State<Arc<ClusterCoordinator>>,
+    body: Bytes,
+) -> Response {
+    let Ok(req) = serde_json::from_slice::<ShardSyncAllReq>(&body) else {
+        return (StatusCode::BAD_REQUEST, "invalid shard_sync_all payload").into_response();
+    };
+    match coord.handle_local_shard_sync_all(req) {
         Ok(resp) => (StatusCode::OK, serde_json::to_vec(&resp).unwrap_or_default()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }

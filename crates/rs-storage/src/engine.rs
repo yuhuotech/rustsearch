@@ -1,4 +1,7 @@
-use crate::shard::{RetrievedDoc, Shard, ShardStats, ShardWriteRequest, WriteOpType, WriteOutcome};
+use crate::shard::{
+    ColdSegmentFetcher, RetrievedDoc, Shard, ShardStats, ShardWriteRequest, WriteOpType,
+    WriteOutcome,
+};
 use chrono::Utc;
 use dashmap::DashMap;
 use parking_lot::RwLock;
@@ -6,7 +9,7 @@ use rayon::prelude::*;
 use rs_common::{
     NodeConfig, PrimaryTerm, Result, RsError, SeqNo, ShardId, shard_for_routing,
 };
-use rs_schema::{IndexMapping, IngestPipeline, ScriptSpec};
+use rs_schema::{AnalysisSettings, IndexMapping, IngestPipeline, PipelineOutcome, ScriptSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +27,15 @@ pub struct IndexSettings {
     #[serde(default)]
     pub default_pipeline: Option<String>,
     #[serde(default)]
+    pub final_pipeline: Option<String>,
+    #[serde(default)]
     pub ilm_policy: Option<String>,
+    #[serde(default)]
+    pub analysis: AnalysisSettings,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl Default for IndexSettings {
@@ -34,9 +45,22 @@ impl Default for IndexSettings {
             number_of_replicas: 0,
             refresh_interval_ms: 1000,
             default_pipeline: None,
+            final_pipeline: None,
             ilm_policy: None,
+            analysis: AnalysisSettings::default(),
+            closed: false,
+            hidden: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentTemplate {
+    pub name: String,
+    #[serde(default)]
+    pub settings: Option<IndexSettings>,
+    #[serde(default)]
+    pub mappings: Option<IndexMapping>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,9 +70,22 @@ pub struct IndexTemplate {
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
+    pub composed_of: Vec<String>,
+    #[serde(default)]
+    pub data_stream: bool,
+    #[serde(default)]
     pub settings: Option<IndexSettings>,
     #[serde(default)]
     pub mappings: Option<IndexMapping>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataStreamMeta {
+    pub name: String,
+    pub timestamp_field: String,
+    pub generation: u64,
+    pub indices: Vec<String>,
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +105,13 @@ struct EngineCatalog {
     #[serde(default)]
     templates: BTreeMap<String, IndexTemplate>,
     #[serde(default)]
+    component_templates: BTreeMap<String, ComponentTemplate>,
+    #[serde(default)]
+    data_streams: BTreeMap<String, DataStreamMeta>,
+    #[serde(default)]
     pipelines: BTreeMap<String, IngestPipeline>,
+    #[serde(default)]
+    scripts: BTreeMap<String, ScriptSpec>,
 }
 
 pub struct IndexHandle {
@@ -77,11 +120,25 @@ pub struct IndexHandle {
     pub created_at_ms: i64,
     pub settings: RwLock<IndexSettings>,
     pub mapping: Arc<RwLock<IndexMapping>>,
+    pub analysis: Arc<RwLock<AnalysisSettings>>,
     pub aliases: RwLock<BTreeSet<String>>,
     pub shards: Vec<Arc<Shard>>,
 }
 
 impl IndexHandle {
+    pub fn is_closed(&self) -> bool {
+        self.settings.read().closed
+    }
+
+    pub fn ensure_open(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(RsError::IllegalArgument(format!(
+                "index [{}] is closed (index_closed_exception)",
+                self.name
+            )));
+        }
+        Ok(())
+    }
     pub fn shard_for(&self, routing: &str) -> &Arc<Shard> {
         let sid = shard_for_routing(routing, self.shards.len() as u32) as usize;
         &self.shards[sid]
@@ -141,14 +198,19 @@ pub struct BulkItemResult {
     pub outcome: Result<WriteOutcome>,
 }
 
-/// Top-level multi-index storage engine managing shards, mappings, aliases, templates, pipelines, and persistence.
+/// Top-level multi-index storage engine managing shards, mappings, aliases, templates, data streams,
+/// pipelines, stored scripts, and cold-tier fetcher wiring.
 pub struct StorageEngine {
     pub config: NodeConfig,
     pub cluster_uuid: String,
     catalog_path: PathBuf,
     indices: DashMap<String, Arc<IndexHandle>>,
     templates: DashMap<String, IndexTemplate>,
+    component_templates: DashMap<String, ComponentTemplate>,
+    data_streams: DashMap<String, DataStreamMeta>,
     pipelines: DashMap<String, IngestPipeline>,
+    scripts: DashMap<String, ScriptSpec>,
+    cold_fetcher: RwLock<Option<Arc<dyn ColdSegmentFetcher>>>,
     persist_lock: parking_lot::Mutex<()>,
 }
 
@@ -166,7 +228,10 @@ impl StorageEngine {
                 cluster_uuid: Uuid::new_v4().to_string(),
                 indices: BTreeMap::new(),
                 templates: BTreeMap::new(),
+                component_templates: BTreeMap::new(),
+                data_streams: BTreeMap::new(),
                 pipelines: BTreeMap::new(),
+                scripts: BTreeMap::new(),
             }
         };
 
@@ -180,15 +245,28 @@ impl StorageEngine {
             catalog_path,
             indices: DashMap::new(),
             templates: DashMap::new(),
+            component_templates: DashMap::new(),
+            data_streams: DashMap::new(),
             pipelines: DashMap::new(),
+            scripts: DashMap::new(),
+            cold_fetcher: RwLock::new(None),
             persist_lock: parking_lot::Mutex::new(()),
         };
 
+        for (k, c) in catalog.component_templates {
+            engine.component_templates.insert(k, c);
+        }
         for (k, t) in catalog.templates {
             engine.templates.insert(k, t);
         }
+        for (k, ds) in catalog.data_streams {
+            engine.data_streams.insert(k, ds);
+        }
         for (k, p) in catalog.pipelines {
             engine.pipelines.insert(k, p);
+        }
+        for (k, s) in catalog.scripts {
+            engine.scripts.insert(k, s);
         }
         for (_, meta) in catalog.indices {
             let handle = engine.open_index_handle(meta)?;
@@ -199,23 +277,40 @@ impl StorageEngine {
         Ok(engine)
     }
 
+    /// Registers a `ColdSegmentFetcher` on all existing and future shards so cold-archived segments
+    /// are transparently searchable via `ColdSegmentCache` + `ObjectStore`.
+    pub fn set_cold_fetcher(&self, fetcher: Arc<dyn ColdSegmentFetcher>) {
+        *self.cold_fetcher.write() = Some(fetcher.clone());
+        for entry in self.indices.iter() {
+            for shard in &entry.value().shards {
+                shard.set_cold_fetcher(fetcher.clone());
+            }
+        }
+    }
+
     fn open_index_handle(&self, meta: IndexMetadata) -> Result<IndexHandle> {
         let mapping = Arc::new(RwLock::new(meta.mapping));
+        let analysis = Arc::new(RwLock::new(meta.settings.analysis.clone()));
         let num_shards = meta.settings.number_of_shards.max(1);
         let mut shards = Vec::with_capacity(num_shards as usize);
         let idx_dir = self.config.data_dir.join("indices").join(&meta.name);
+        let cold_fetcher = self.cold_fetcher.read().clone();
 
         for sid in 0..num_shards {
             let shard_dir = idx_dir.join(format!("shard_{sid}"));
-            let shard = Shard::open(
+            let shard = Shard::open_with_analysis(
                 meta.name.clone(),
                 sid,
                 shard_dir,
                 mapping.clone(),
+                analysis.clone(),
                 self.config.wal_sync_mode,
                 self.config.memtable_flush_docs,
                 self.config.memtable_flush_bytes,
             )?;
+            if let Some(ref f) = cold_fetcher {
+                shard.set_cold_fetcher(f.clone());
+            }
             shards.push(Arc::new(shard));
         }
 
@@ -225,6 +320,7 @@ impl StorageEngine {
             created_at_ms: meta.created_at_ms,
             settings: RwLock::new(meta.settings),
             mapping,
+            analysis,
             aliases: RwLock::new(meta.aliases),
             shards,
         })
@@ -252,8 +348,23 @@ impl StorageEngine {
             .iter()
             .map(|e| (e.key().clone(), e.value().clone()))
             .collect();
+        let component_templates: BTreeMap<String, ComponentTemplate> = self
+            .component_templates
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let data_streams: BTreeMap<String, DataStreamMeta> = self
+            .data_streams
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
         let pipelines: BTreeMap<String, IngestPipeline> = self
             .pipelines
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let scripts: BTreeMap<String, ScriptSpec> = self
+            .scripts
             .iter()
             .map(|e| (e.key().clone(), e.value().clone()))
             .collect();
@@ -261,7 +372,10 @@ impl StorageEngine {
             cluster_uuid: self.cluster_uuid.clone(),
             indices,
             templates,
+            component_templates,
+            data_streams,
             pipelines,
+            scripts,
         };
         let bytes = serde_json::to_vec_pretty(&catalog)?;
         let tmp = self.catalog_path.with_extension("json.tmp");
@@ -286,28 +400,33 @@ impl StorageEngine {
         aliases: Option<BTreeSet<String>>,
     ) -> Result<Arc<IndexHandle>> {
         validate_index_name(name)?;
+        self.create_index_internal(name, settings, mapping, aliases)
+    }
+
+    fn create_index_internal(
+        &self,
+        name: &str,
+        settings: Option<IndexSettings>,
+        mapping: Option<IndexMapping>,
+        aliases: Option<BTreeSet<String>>,
+    ) -> Result<Arc<IndexHandle>> {
         if self.indices.contains_key(name) {
             return Err(RsError::ResourceAlreadyExists(name.to_string()));
         }
 
-        // Auto-apply highest-priority matching index template when creating a new index.
-        let matched_tpl = self.find_matching_template(name);
-        let mut eff_settings = settings
-            .or_else(|| matched_tpl.as_ref().and_then(|t| t.settings.clone()))
-            .unwrap_or_else(|| IndexSettings {
-                number_of_shards: self.config.default_shards.max(1),
-                number_of_replicas: 0,
-                refresh_interval_ms: self.config.refresh_interval_ms,
-                default_pipeline: None,
-                ilm_policy: None,
-            });
+        // Auto-apply highest-priority matching index template + composed component templates.
+        let (tpl_settings, tpl_mapping) = self.resolve_template_defaults(name);
+        let mut eff_settings = settings.or(tpl_settings).unwrap_or_else(|| IndexSettings {
+            number_of_shards: self.config.default_shards.max(1),
+            number_of_replicas: 0,
+            refresh_interval_ms: self.config.refresh_interval_ms,
+            ..IndexSettings::default()
+        });
         if eff_settings.number_of_shards == 0 {
             eff_settings.number_of_shards = 1;
         }
 
-        let mut eff_mapping = matched_tpl
-            .and_then(|t| t.mappings)
-            .unwrap_or_default();
+        let mut eff_mapping = tpl_mapping.unwrap_or_default();
         if let Some(explicit_m) = mapping {
             eff_mapping.merge_mapping(&explicit_m)?;
         }
@@ -326,10 +445,63 @@ impl StorageEngine {
         Ok(handle)
     }
 
-    /// Auto-creates an index on first write (standard Elasticsearch behavior).
+    fn resolve_template_defaults(
+        &self,
+        index_name: &str,
+    ) -> (Option<IndexSettings>, Option<IndexMapping>) {
+        let Some(tpl) = self.find_matching_template(index_name) else {
+            return (None, None);
+        };
+        let mut merged_settings: Option<IndexSettings> = None;
+        let mut merged_mapping = IndexMapping::default();
+        let mut has_mapping = false;
+
+        for comp_name in &tpl.composed_of {
+            if let Some(comp) = self.component_templates.get(comp_name) {
+                if let Some(cs) = &comp.settings {
+                    merged_settings = Some(cs.clone());
+                }
+                if let Some(cm) = &comp.mappings {
+                    let _ = merged_mapping.merge_mapping(cm);
+                    has_mapping = true;
+                }
+            }
+        }
+        if let Some(ts) = tpl.settings {
+            merged_settings = Some(ts);
+        }
+        if let Some(tm) = tpl.mappings {
+            let _ = merged_mapping.merge_mapping(&tm);
+            has_mapping = true;
+        }
+        (merged_settings, if has_mapping { Some(merged_mapping) } else { None })
+    }
+
+    /// Auto-creates an index (or routes to a Data Stream's write backing index) on first write.
     pub fn get_or_create_index(&self, name: &str) -> Result<Arc<IndexHandle>> {
         if let Some(h) = self.indices.get(name) {
+            h.ensure_open()?;
             return Ok(h.clone());
+        }
+        // Data Stream write routing -> latest backing index
+        if let Some(ds) = self.data_streams.get(name) {
+            if let Some(write_idx) = ds.indices.last() {
+                if let Some(h) = self.indices.get(write_idx) {
+                    h.ensure_open()?;
+                    return Ok(h.clone());
+                }
+            }
+        }
+        // Auto-create Data Stream if a matching index template has `data_stream: true`
+        if let Some(tpl) = self.find_matching_template(name) {
+            if tpl.data_stream {
+                let ds = self.create_data_stream(name)?;
+                if let Some(write_idx) = ds.indices.last() {
+                    if let Some(h) = self.indices.get(write_idx) {
+                        return Ok(h.clone());
+                    }
+                }
+            }
         }
         // Check if `name` is an alias pointing to existing index/indices.
         let alias_targets: Vec<Arc<IndexHandle>> = self
@@ -339,6 +511,7 @@ impl StorageEngine {
             .map(|e| e.value().clone())
             .collect();
         if alias_targets.len() == 1 {
+            alias_targets[0].ensure_open()?;
             return Ok(alias_targets[0].clone());
         } else if alias_targets.len() > 1 {
             return Err(RsError::IllegalArgument(format!(
@@ -360,7 +533,13 @@ impl StorageEngine {
         if let Some(h) = self.indices.get(name) {
             return Ok(h.clone());
         }
-        // Fallback: single-index alias resolution.
+        if let Some(ds) = self.data_streams.get(name) {
+            if let Some(write_idx) = ds.indices.last() {
+                if let Some(h) = self.indices.get(write_idx) {
+                    return Ok(h.clone());
+                }
+            }
+        }
         for entry in self.indices.iter() {
             if entry.value().aliases.read().contains(name) {
                 return Ok(entry.value().clone());
@@ -436,6 +615,376 @@ impl StorageEngine {
         Ok(())
     }
 
+    // ---------- Component Templates ----------
+
+    pub fn put_component_template(&self, tpl: ComponentTemplate) -> Result<()> {
+        self.component_templates.insert(tpl.name.clone(), tpl);
+        self.persist_catalog()?;
+        Ok(())
+    }
+
+    pub fn get_component_template(&self, name: &str) -> Option<ComponentTemplate> {
+        self.component_templates.get(name).map(|e| e.value().clone())
+    }
+
+    pub fn list_component_templates(&self) -> Vec<ComponentTemplate> {
+        let mut out: Vec<ComponentTemplate> = self
+            .component_templates
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn delete_component_template(&self, name: &str) -> Result<bool> {
+        let existed = self.component_templates.remove(name).is_some();
+        if existed {
+            self.persist_catalog()?;
+        }
+        Ok(existed)
+    }
+
+    // ---------- Data Streams ----------
+
+    pub fn create_data_stream(&self, name: &str) -> Result<DataStreamMeta> {
+        validate_index_name(name)?;
+        if self.data_streams.contains_key(name) {
+            return Err(RsError::ResourceAlreadyExists(format!(
+                "data stream [{name}] already exists"
+            )));
+        }
+        let date_str = Utc::now().format("%Y.%m.%d").to_string();
+        let backing_name = format!(".ds-{name}-{date_str}-000001");
+        let (tpl_settings, tpl_mapping) = self.resolve_template_defaults(name);
+        let mut eff_settings = tpl_settings.unwrap_or_else(|| IndexSettings {
+            number_of_shards: self.config.default_shards.max(1),
+            ..IndexSettings::default()
+        });
+        eff_settings.hidden = true;
+        let mut eff_mapping = tpl_mapping.unwrap_or_default();
+        if eff_mapping.resolve_field("@timestamp").is_none() {
+            eff_mapping.properties.insert(
+                "@timestamp".to_string(),
+                rs_schema::FieldMapping::simple(rs_schema::FieldType::Date),
+            );
+        }
+        self.create_index_internal(&backing_name, Some(eff_settings), Some(eff_mapping), None)?;
+        let meta = DataStreamMeta {
+            name: name.to_string(),
+            timestamp_field: "@timestamp".to_string(),
+            generation: 1,
+            indices: vec![backing_name],
+            created_at_ms: Utc::now().timestamp_millis(),
+        };
+        self.data_streams.insert(name.to_string(), meta.clone());
+        self.persist_catalog()?;
+        Ok(meta)
+    }
+
+    pub fn rollover_data_stream(&self, name: &str) -> Result<(String, String)> {
+        let (old_idx, next_gen) = {
+            let ds = self
+                .data_streams
+                .get(name)
+                .ok_or_else(|| RsError::IndexNotFound(format!("data stream [{name}] not found")))?;
+            (
+                ds.indices.last().cloned().unwrap_or_default(),
+                ds.generation + 1,
+            )
+        };
+        let date_str = Utc::now().format("%Y.%m.%d").to_string();
+        let new_idx = format!(".ds-{name}-{date_str}-{:06}", next_gen);
+        let (tpl_settings, tpl_mapping) = self.resolve_template_defaults(name);
+        let mut eff_settings = tpl_settings.unwrap_or_else(|| IndexSettings {
+            number_of_shards: self.config.default_shards.max(1),
+            ..IndexSettings::default()
+        });
+        eff_settings.hidden = true;
+        self.create_index_internal(&new_idx, Some(eff_settings), tpl_mapping, None)?;
+        {
+            let mut ds = self
+                .data_streams
+                .get_mut(name)
+                .ok_or_else(|| RsError::IndexNotFound(format!("data stream [{name}] not found")))?;
+            ds.generation = next_gen;
+            ds.indices.push(new_idx.clone());
+        }
+        self.persist_catalog()?;
+        Ok((old_idx, new_idx))
+    }
+
+    pub fn get_data_streams(&self, pattern: Option<&str>) -> Vec<DataStreamMeta> {
+        let pat = pattern.unwrap_or("*");
+        let mut out: Vec<DataStreamMeta> = self
+            .data_streams
+            .iter()
+            .filter(|e| pat == "*" || pat == "_all" || wildcard_match(pat, e.key()))
+            .map(|e| e.value().clone())
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn delete_data_stream(&self, name: &str) -> Result<bool> {
+        let Some((_, ds)) = self.data_streams.remove(name) else {
+            return Ok(false);
+        };
+        for backing in ds.indices {
+            let _ = self.delete_index(&backing);
+        }
+        self.persist_catalog()?;
+        Ok(true)
+    }
+
+    // ---------- Stored Scripts (/_scripts/{id}) ----------
+
+    pub fn put_script(&self, id: String, spec: ScriptSpec) -> Result<()> {
+        self.scripts.insert(id, spec);
+        self.persist_catalog()?;
+        Ok(())
+    }
+
+    pub fn get_script(&self, id: &str) -> Option<ScriptSpec> {
+        self.scripts.get(id).map(|e| e.value().clone())
+    }
+
+    pub fn delete_script(&self, id: &str) -> Result<bool> {
+        let existed = self.scripts.remove(id).is_some();
+        if existed {
+            self.persist_catalog()?;
+        }
+        Ok(existed)
+    }
+
+    pub fn resolve_script(&self, mut spec: ScriptSpec) -> Result<ScriptSpec> {
+        if spec.source.is_empty() {
+            if let Some(id) = &spec.id {
+                let stored = self.get_script(id).ok_or_else(|| {
+                    RsError::IllegalArgument(format!("stored script [{id}] not found"))
+                })?;
+                spec.source = stored.source;
+                if spec.lang.is_none() {
+                    spec.lang = stored.lang;
+                }
+            }
+        }
+        Ok(spec)
+    }
+
+    // ---------- Index Lifecycle Ops (_close / _open / _clone / _shrink / _split / settings) ----------
+
+    pub fn close_index(&self, pattern: &str) -> Result<Vec<String>> {
+        let targets = self.resolve_indices_including_closed(pattern)?;
+        let mut closed = Vec::new();
+        for h in targets {
+            h.settings.write().closed = true;
+            closed.push(h.name.clone());
+        }
+        self.persist_catalog()?;
+        Ok(closed)
+    }
+
+    pub fn open_index(&self, pattern: &str) -> Result<Vec<String>> {
+        let targets = self.resolve_indices_including_closed(pattern)?;
+        let mut opened = Vec::new();
+        for h in targets {
+            h.settings.write().closed = false;
+            opened.push(h.name.clone());
+        }
+        self.persist_catalog()?;
+        Ok(opened)
+    }
+
+    pub fn update_index_settings(&self, pattern: &str, body: &Value) -> Result<Vec<String>> {
+        let targets = self.resolve_indices_including_closed(pattern)?;
+        let idx_obj = body
+            .get("index")
+            .or_else(|| body.get("settings").and_then(|s| s.get("index")))
+            .or_else(|| body.get("settings"))
+            .unwrap_or(body);
+        let mut updated = Vec::new();
+        for h in targets {
+            {
+                let mut s = h.settings.write();
+                if let Some(r) = idx_obj
+                    .get("number_of_replicas")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|x| x.parse().ok())))
+                {
+                    s.number_of_replicas = r as u32;
+                }
+                if let Some(ri) = idx_obj.get("refresh_interval").and_then(|v| v.as_str()) {
+                    if ri == "-1" {
+                        s.refresh_interval_ms = 0;
+                    } else if let Some(ms) = rs_schema::parse_duration_ms(ri) {
+                        s.refresh_interval_ms = ms as u64;
+                    }
+                }
+                if let Some(dp) = idx_obj.get("default_pipeline") {
+                    s.default_pipeline = dp.as_str().map(|x| x.to_string());
+                }
+                if let Some(fp) = idx_obj.get("final_pipeline") {
+                    s.final_pipeline = fp.as_str().map(|x| x.to_string());
+                }
+                if let Some(ilm) = idx_obj
+                    .get("lifecycle")
+                    .and_then(|l| l.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    s.ilm_policy = Some(ilm.to_string());
+                }
+                if let Some(an) = idx_obj.get("analysis") {
+                    if let Ok(parsed) = AnalysisSettings::from_es_json(an) {
+                        s.analysis = parsed.clone();
+                        *h.analysis.write() = parsed;
+                    }
+                }
+            }
+            updated.push(h.name.clone());
+        }
+        self.persist_catalog()?;
+        Ok(updated)
+    }
+
+    pub fn clone_or_reshard_index(
+        &self,
+        source: &str,
+        target: &str,
+        new_shards: Option<u32>,
+    ) -> Result<u64> {
+        let src_h = self.get_index(source)?;
+        let mut target_settings = src_h.settings.read().clone();
+        target_settings.closed = false;
+        if let Some(ns) = new_shards {
+            target_settings.number_of_shards = ns.max(1);
+        }
+        let target_mapping = src_h.mapping.read().clone();
+        self.create_index(target, Some(target_settings), Some(target_mapping), None)?;
+
+        let mut actions = Vec::new();
+        for shard in &src_h.shards {
+            for (id, raw) in shard.export_all_live_docs()? {
+                actions.push(BulkAction {
+                    index: target.to_string(),
+                    id: id.clone(),
+                    routing: None,
+                    request: ShardWriteRequest::Put {
+                        id,
+                        source: raw,
+                        op_type: WriteOpType::Index,
+                        if_seq_no: None,
+                        if_primary_term: None,
+                    },
+                });
+            }
+        }
+        let count = actions.len() as u64;
+        if !actions.is_empty() {
+            self.bulk(actions, true)?;
+        }
+        Ok(count)
+    }
+
+    pub fn clear_cache(&self, pattern: Option<&str>) -> Result<usize> {
+        let targets = self.resolve_indices_including_closed(pattern.unwrap_or("_all"))?;
+        let mut evicted = 0usize;
+        for h in targets {
+            for s in &h.shards {
+                evicted += s.clear_cold_loaded_segments();
+            }
+        }
+        Ok(evicted)
+    }
+
+    pub fn field_caps(&self, pattern: Option<&str>, field_patterns: &[String]) -> Result<Value> {
+        let targets = self.resolve_indices(pattern.unwrap_or("_all"))?;
+        let mut indices_list = Vec::new();
+        let mut fields_map: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        for h in targets {
+            indices_list.push(h.name.clone());
+            let flat = h.mapping.read().flattened_field_types();
+            for (fname, ftype) in flat {
+                let matches = field_patterns.is_empty()
+                    || field_patterns
+                        .iter()
+                        .any(|p| p == "*" || wildcard_match(p, &fname));
+                if !matches {
+                    continue;
+                }
+                let type_str = serde_json::to_value(ftype)
+                    .ok()
+                    .and_then(|v| v.as_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "keyword".to_string());
+                let aggregatable = !matches!(
+                    ftype,
+                    rs_schema::FieldType::Text
+                        | rs_schema::FieldType::DenseVector
+                        | rs_schema::FieldType::Binary
+                );
+                fields_map
+                    .entry(fname)
+                    .or_default()
+                    .entry(type_str.clone())
+                    .or_insert_with(|| {
+                        json!({
+                            "type": type_str,
+                            "searchable": true,
+                            "aggregatable": aggregatable,
+                            "metadata_field": false
+                        })
+                    });
+            }
+        }
+        Ok(json!({
+            "indices": indices_list,
+            "fields": fields_map
+        }))
+    }
+
+    pub fn segment_details(&self, pattern: Option<&str>) -> Result<Value> {
+        let targets = self.resolve_indices(pattern.unwrap_or("_all"))?;
+        let mut indices_obj = serde_json::Map::new();
+        for h in targets {
+            let mut shards_obj = serde_json::Map::new();
+            for shard in &h.shards {
+                let mut segs_obj = serde_json::Map::new();
+                for seg in shard.segments_snapshot().iter() {
+                    segs_obj.insert(
+                        format!("seg_{:016x}", seg.segment_id),
+                        json!({
+                            "generation": seg.segment_id,
+                            "num_docs": seg.live_docs_count(),
+                            "deleted_docs": seg.deleted_docs_count(),
+                            "size_in_bytes": seg.file_size_bytes,
+                            "committed": true,
+                            "search": true,
+                            "compound": true,
+                            "cold_archived": seg.is_cold_archived.load(std::sync::atomic::Ordering::Relaxed)
+                        }),
+                    );
+                }
+                shards_obj.insert(
+                    shard.shard_id.to_string(),
+                    json!([{
+                        "routing": {
+                            "state": "STARTED",
+                            "primary": true,
+                            "node": self.config.node_name
+                        },
+                        "num_committed_segments": segs_obj.len(),
+                        "num_search_segments": segs_obj.len(),
+                        "segments": segs_obj
+                    }]),
+                );
+            }
+            indices_obj.insert(h.name.clone(), json!({ "shards": shards_obj }));
+        }
+        Ok(json!({
+            "_shards": { "total": indices_obj.len(), "successful": indices_obj.len(), "failed": 0 },
+            "indices": indices_obj
+        }))
+    }
+
     // ---------- Index Templates ----------
 
     pub fn put_index_template(&self, tpl: IndexTemplate) -> Result<()> {
@@ -506,30 +1055,58 @@ impl StorageEngine {
         Ok(existed)
     }
 
-    /// Runs an explicit or index-default Ingest Pipeline on raw JSON document bytes.
+    /// Runs explicit/default and final Ingest Pipelines on raw JSON document bytes.
+    /// Returns `Ok(None)` when a `drop` processor drops the document.
     pub fn apply_ingest_pipeline(
         &self,
         index: &str,
         explicit_pipeline: Option<&str>,
         source: Vec<u8>,
-    ) -> Result<Vec<u8>> {
-        let pipe_name = explicit_pipeline.map(|s| s.to_string()).or_else(|| {
-            self.indices
-                .get(index)
-                .and_then(|h| h.settings.read().default_pipeline.clone())
-        });
-        let Some(name) = pipe_name else {
-            return Ok(source);
-        };
-        if name == "_none" {
-            return Ok(source);
+    ) -> Result<Option<Vec<u8>>> {
+        let (default_pipe, final_pipe) = self
+            .indices
+            .get(index)
+            .map(|h| {
+                let s = h.settings.read();
+                (s.default_pipeline.clone(), s.final_pipeline.clone())
+            })
+            .or_else(|| {
+                self.find_matching_template(index)
+                    .and_then(|t| t.settings)
+                    .map(|s| (s.default_pipeline, s.final_pipeline))
+            })
+            .unwrap_or((None, None));
+
+        let first_pipe = explicit_pipeline
+            .map(|s| s.to_string())
+            .or(default_pipe);
+
+        let mut pipe_chain = Vec::new();
+        if let Some(p) = first_pipe {
+            if p != "_none" {
+                pipe_chain.push(p);
+            }
         }
-        let pipe = self.get_pipeline(&name).ok_or_else(|| {
-            RsError::IllegalArgument(format!("pipeline with id [{name}] does not exist"))
-        })?;
+        if let Some(fp) = final_pipe {
+            if fp != "_none" && !pipe_chain.contains(&fp) {
+                pipe_chain.push(fp);
+            }
+        }
+        if pipe_chain.is_empty() {
+            return Ok(Some(source));
+        }
+
         let mut val: Value = serde_json::from_slice(&source)?;
-        pipe.apply(&mut val)?;
-        Ok(serde_json::to_vec(&val)?)
+        let resolver = |name: &str| self.get_pipeline(name);
+        for name in pipe_chain {
+            let pipe = self.get_pipeline(&name).ok_or_else(|| {
+                RsError::IllegalArgument(format!("pipeline with id [{name}] does not exist"))
+            })?;
+            if pipe.apply_with_resolver(&mut val, &resolver)? == PipelineOutcome::Dropped {
+                return Ok(None);
+            }
+        }
+        Ok(Some(serde_json::to_vec(&val)?))
     }
 
     pub fn script_update_doc(
@@ -543,10 +1120,13 @@ impl StorageEngine {
         if_primary_term: Option<PrimaryTerm>,
         refresh: bool,
     ) -> Result<(String, ShardId, WriteOutcome)> {
+        let script = self.resolve_script(script)?;
         let h = if upsert.is_some() {
             self.get_or_create_index(index)?
         } else {
-            self.get_index(index)?
+            let h = self.get_index(index)?;
+            h.ensure_open()?;
+            h
         };
         let shard = h.shard_for(routing.unwrap_or(&id));
         let (mut outcomes, mapping_changed) =
@@ -567,8 +1147,19 @@ impl StorageEngine {
         Ok((h.name.clone(), shard.shard_id, outcome))
     }
 
-    /// Resolves comma-separated index names, `_all`, `*`, wildcards (`logs-*`), and aliases.
+    /// Resolves comma-separated index names, `_all`, `*`, wildcards (`logs-*`), aliases, and data streams (open indices only).
     pub fn resolve_indices(&self, pattern: &str) -> Result<Vec<Arc<IndexHandle>>> {
+        let list = self.resolve_indices_including_closed(pattern)?;
+        let open: Vec<Arc<IndexHandle>> = list.into_iter().filter(|h| !h.is_closed()).collect();
+        if open.is_empty() && !pattern.trim().is_empty() && pattern.trim() != "_all" && pattern.trim() != "*" && !pattern.contains('*') && !pattern.contains('?') {
+            return Err(RsError::IllegalArgument(format!(
+                "index [{pattern}] is closed (index_closed_exception)"
+            )));
+        }
+        Ok(open)
+    }
+
+    pub fn resolve_indices_including_closed(&self, pattern: &str) -> Result<Vec<Arc<IndexHandle>>> {
         let trimmed = pattern.trim();
         if trimmed.is_empty() || trimmed == "_all" || trimmed == "*" {
             let mut all: Vec<Arc<IndexHandle>> =
@@ -598,11 +1189,28 @@ impl StorageEngine {
                         matched.insert(h.name.clone(), h.clone());
                     }
                 }
+                for ds in self.data_streams.iter() {
+                    if wildcard_match(part, ds.key()) {
+                        for backing in &ds.value().indices {
+                            if let Some(h) = self.indices.get(backing) {
+                                matched.insert(h.name.clone(), h.clone());
+                            }
+                        }
+                    }
+                }
             } else {
                 let mut found = false;
                 if let Some(h) = self.indices.get(part) {
                     matched.insert(h.name.clone(), h.clone());
                     found = true;
+                }
+                if let Some(ds) = self.data_streams.get(part) {
+                    for backing in &ds.value().indices {
+                        if let Some(h) = self.indices.get(backing) {
+                            matched.insert(h.name.clone(), h.clone());
+                            found = true;
+                        }
+                    }
                 }
                 for e in self.indices.iter() {
                     if e.value().aliases.read().contains(part) {
@@ -663,7 +1271,9 @@ impl StorageEngine {
         let h = if doc_as_upsert {
             self.get_or_create_index(index)?
         } else {
-            self.get_index(index)?
+            let h = self.get_index(index)?;
+            h.ensure_open()?;
+            h
         };
         let shard = h.shard_for(routing.unwrap_or(&id));
         let (mut outcomes, mapping_changed) = shard.apply_batch(vec![ShardWriteRequest::Update {
@@ -693,6 +1303,7 @@ impl StorageEngine {
         refresh: bool,
     ) -> Result<(String, ShardId, WriteOutcome)> {
         let h = self.get_index(index)?;
+        h.ensure_open()?;
         let shard = h.shard_for(routing.unwrap_or(&id));
         let (mut outcomes, _) = shard.apply_batch(vec![ShardWriteRequest::Delete {
             id,
@@ -713,6 +1324,7 @@ impl StorageEngine {
         routing: Option<&str>,
     ) -> Result<(String, Option<RetrievedDoc>)> {
         let h = self.get_index(index)?;
+        h.ensure_open()?;
         let shard = h.shard_for(routing.unwrap_or(id));
         let doc = shard.get_doc(id)?;
         Ok((h.name.clone(), doc))
@@ -890,6 +1502,10 @@ impl StorageEngine {
                     "number_of_shards": settings.number_of_shards.to_string(),
                     "number_of_replicas": settings.number_of_replicas.to_string(),
                     "default_pipeline": settings.default_pipeline,
+                    "final_pipeline": settings.final_pipeline,
+                    "analysis": settings.analysis,
+                    "closed": settings.closed,
+                    "hidden": settings.hidden,
                     "lifecycle": { "name": settings.ilm_policy },
                     "uuid": h.uuid,
                     "version": {

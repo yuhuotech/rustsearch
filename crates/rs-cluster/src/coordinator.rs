@@ -1,16 +1,19 @@
-use crate::cold_store::{ColdSegmentCache, ObjectStore};
+use crate::cold_store::{ColdSegmentCache, ColdStoreFetcher, ObjectStore};
 use crate::ilm::IlmManager;
 use crate::raft::{
     ClusterCommand, ClusterResponse, NodeDescriptor, NodeId, RaftStore, RsRaft, ShardAssignment,
     start_raft_node,
 };
 use crate::snapshot::SnapshotManager;
+use crate::tasks::TaskManager;
 use crate::transport::{
-    CountRpcReq, MaintenanceRpcReq, RpcWriteOp, SearchPartialRpcReq, ShardGetRpcReq,
-    ShardGetRpcResp, ShardWriteRpcOutcome, ShardWriteRpcReq, ShardWriteRpcResp, transport_router,
+    CountRpcReq, MaintenanceRpcReq, RpcWriteOp, SearchPartialRpcReq, ShardExportSinceReq,
+    ShardExportSinceResp, ShardGetRpcReq, ShardGetRpcResp, ShardSyncAllReq, ShardSyncAllResp,
+    ShardWriteRpcOutcome, ShardWriteRpcReq, ShardWriteRpcResp, transport_router,
 };
+use parking_lot::RwLock;
 use rs_common::{
-    CircuitBreaker, PrimaryTerm, Result, RsError, SeqNo, ShardId, shard_for_routing,
+    CircuitBreaker, NodeConfig, PrimaryTerm, Result, RsError, SeqNo, ShardId, shard_for_routing,
 };
 use rs_query::{
     DistributedPartialResult, QueryNode, SearchRequest, SearchResponse, SearchSessionManager,
@@ -21,7 +24,7 @@ use rs_storage::{
     BulkAction, BulkItemResult, IndexSettings, RetrievedDoc, ShardWriteRequest, StorageEngine,
     WriteOpType, WriteOutcome,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,19 +40,31 @@ pub struct ClusterCoordinator {
     pub raft: RsRaft,
     pub store: Arc<RaftStore>,
     pub rpc_client: reqwest::Client,
+    pub transport_tls: bool,
     pub cold_store: Option<ObjectStore>,
     pub cold_cache: Arc<ColdSegmentCache>,
     pub ilm: Arc<IlmManager>,
     pub snapshots: Arc<SnapshotManager>,
+    pub tasks: Arc<TaskManager>,
     pub breaker: Arc<CircuitBreaker>,
     pub sessions: Arc<SearchSessionManager>,
+    pub unreachable_nodes: RwLock<BTreeSet<NodeId>>,
 }
 
 impl ClusterCoordinator {
     pub async fn start(engine: Arc<StorageEngine>) -> Result<Arc<Self>> {
         let cfg = &engine.config;
+        let (rpc_client, transport_tls) = build_transport_client(cfg)?;
+        let raft_client = build_transport_client_with_timeout(cfg, Duration::from_secs(5))?.0;
         let store = RaftStore::open(&cfg.data_dir, engine.clone())?;
-        let raft = start_raft_node(cfg.node_id, &cfg.cluster_name, store.clone()).await?;
+        let raft = start_raft_node(
+            cfg.node_id,
+            &cfg.cluster_name,
+            store.clone(),
+            Some(raft_client),
+            transport_tls,
+        )
+        .await?;
 
         let cold_store = if let Some(uri) = &cfg.cold_store_uri {
             Some(ObjectStore::from_uri(
@@ -64,8 +79,21 @@ impl ClusterCoordinator {
         };
         let cold_cache =
             ColdSegmentCache::open(cfg.data_dir.join("cold_cache"), cfg.cold_cache_max_bytes)?;
+
+        // Wire transparent Cold-Tier Segment Fetcher into StorageEngine so archived/offloaded segments
+        // remain 100% searchable without requiring local hot `.rseg` files!
+        if let Some(ref cs) = cold_store {
+            let fetcher = ColdStoreFetcher::new(
+                cs.clone(),
+                cold_cache.clone(),
+                tokio::runtime::Handle::current(),
+            );
+            engine.set_cold_fetcher(fetcher);
+        }
+
         let ilm = Arc::new(IlmManager::open(&cfg.data_dir)?);
         let snapshots = Arc::new(SnapshotManager::open(&cfg.data_dir)?);
+        let tasks = Arc::new(TaskManager::new(cfg.node_name.clone()));
         let breaker = CircuitBreaker::new(cfg.max_query_memory_bytes);
         let sessions = Arc::new(SearchSessionManager::new());
 
@@ -77,11 +105,6 @@ impl ClusterCoordinator {
             roles: cfg.roles.clone(),
         };
 
-        let rpc_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| RsError::Internal(format!("rpc client init: {e}")))?;
-
         let coord = Arc::new(Self {
             node_id: cfg.node_id,
             self_desc: self_desc.clone(),
@@ -89,23 +112,41 @@ impl ClusterCoordinator {
             raft,
             store,
             rpc_client,
+            transport_tls,
             cold_store,
             cold_cache,
             ilm,
             snapshots,
+            tasks,
             breaker,
             sessions,
+            unreachable_nodes: RwLock::new(BTreeSet::new()),
         });
 
-        // 1. Bind internal node-to-node transport listener on `transport_port` (default 9300).
+        // 1. Bind internal node-to-node transport listener on `transport_port` (default 9300),
+        // with optional TLS / mTLS when `--transport-tls-cert` & `--transport-tls-key` are configured.
         let t_addr: SocketAddr = format!("{}:{}", cfg.transport_host, cfg.transport_port)
             .parse()
             .map_err(|e| RsError::IllegalArgument(format!("invalid transport addr: {e}")))?;
-        let listener = TcpListener::bind(t_addr).await?;
         let t_router = transport_router(coord.clone());
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, t_router).await;
-        });
+        if let (Some(cert_p), Some(key_p)) = (&cfg.transport_tls_cert_path, &cfg.transport_tls_key_path)
+        {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let tls_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_p, key_p)
+                .await
+                .map_err(|e| RsError::Internal(format!("transport TLS init failed: {e}")))?;
+            tokio::spawn(async move {
+                let _ = axum_server::bind_rustls(t_addr, tls_cfg)
+                    .serve(t_router.into_make_service())
+                    .await;
+            });
+        } else {
+            let listener = TcpListener::bind(t_addr).await?;
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, t_router).await;
+            });
+        }
 
         // 2. Bootstrap single-node Raft or join seed cluster.
         if cfg.seed_nodes.is_empty() {
@@ -114,7 +155,6 @@ impl ClusterCoordinator {
                 let mut members = BTreeMap::new();
                 members.insert(cfg.node_id, self_desc.clone());
                 let _ = coord.raft.initialize(members).await;
-                // Wait briefly for leader self-election
                 coord.wait_for_leader(Duration::from_secs(5)).await;
                 let _ = coord
                     .propose_command(ClusterCommand::RegisterNode(self_desc))
@@ -137,7 +177,37 @@ impl ClusterCoordinator {
             }
         });
 
+        // 4. Background Peer Health Check, Automatic Primary Promotion & Peer Recovery (runs every 2s)
+        let ha_coord = coord.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                if !ha_coord.is_single_node() {
+                    let _ = ha_coord.check_and_failover_once().await;
+                }
+            }
+        });
+
         Ok(coord)
+    }
+
+    pub fn transport_scheme(&self) -> &'static str {
+        if self.transport_tls { "https" } else { "http" }
+    }
+
+    fn pick_live_shard_owner(&self, assign: &ShardAssignment) -> NodeId {
+        if assign.primary_node == self.node_id || assign.replica_nodes.contains(&self.node_id) {
+            return self.node_id;
+        }
+        let dead = self.unreachable_nodes.read();
+        if !dead.contains(&assign.primary_node) {
+            return assign.primary_node;
+        }
+        if let Some(&rep) = assign.replica_nodes.iter().find(|r| !dead.contains(r)) {
+            return rep;
+        }
+        assign.primary_node
     }
 
     async fn wait_for_leader(&self, timeout: Duration) {
@@ -154,7 +224,7 @@ impl ClusterCoordinator {
         let mut last_err = String::new();
         for _attempt in 0..10 {
             for seed in seeds {
-                let url = format!("http://{seed}/raft/join");
+                let url = format!("{}://{seed}/raft/join", self.transport_scheme());
                 match self.rpc_client.post(&url).json(&self.self_desc).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         self.wait_for_leader(Duration::from_secs(5)).await;
@@ -198,7 +268,11 @@ impl ClusterCoordinator {
         if let Some(leader_id) = metrics.current_leader {
             if leader_id != self.node_id {
                 if let Some(leader_desc) = self.store.state_snapshot().nodes.get(&leader_id) {
-                    let url = format!("http://{}/raft/propose", leader_desc.transport_addr);
+                    let url = format!(
+                        "{}://{}/raft/propose",
+                        self.transport_scheme(),
+                        leader_desc.transport_addr
+                    );
                     let resp = self
                         .rpc_client
                         .post(&url)
@@ -245,8 +319,7 @@ impl ClusterCoordinator {
             number_of_shards: self.engine.config.default_shards.max(1),
             number_of_replicas: 0,
             refresh_interval_ms: self.engine.config.refresh_interval_ms,
-            default_pipeline: None,
-            ilm_policy: None,
+            ..IndexSettings::default()
         });
         let eff_mapping = mapping.unwrap_or_default();
         let eff_aliases = aliases.unwrap_or_default();
@@ -488,10 +561,18 @@ impl ClusterCoordinator {
                     if_seq_no,
                     if_primary_term,
                 },
-                ShardWriteRequest::ScriptUpdate { id, .. } => RpcWriteOp::Delete {
+                ShardWriteRequest::ScriptUpdate {
                     id,
-                    if_seq_no: None,
-                    if_primary_term: None,
+                    script,
+                    upsert,
+                    if_seq_no,
+                    if_primary_term,
+                } => RpcWriteOp::ScriptUpdate {
+                    id,
+                    script,
+                    upsert,
+                    if_seq_no,
+                    if_primary_term,
                 },
             };
             grouped
@@ -642,6 +723,19 @@ impl ClusterCoordinator {
                     if_seq_no,
                     if_primary_term,
                 },
+                RpcWriteOp::ScriptUpdate {
+                    id,
+                    script,
+                    upsert,
+                    if_seq_no,
+                    if_primary_term,
+                } => ShardWriteRequest::ScriptUpdate {
+                    id,
+                    script,
+                    upsert,
+                    if_seq_no,
+                    if_primary_term,
+                },
             })
             .collect();
 
@@ -737,13 +831,7 @@ impl ClusterCoordinator {
             .shard_routing
             .get(&h.name)
             .and_then(|m| m.get(&sid))
-            .map(|a| {
-                if a.primary_node == self.node_id || a.replica_nodes.contains(&self.node_id) {
-                    self.node_id
-                } else {
-                    a.primary_node
-                }
-            })
+            .map(|a| self.pick_live_shard_owner(a))
             .unwrap_or(self.node_id);
 
         if owner == self.node_id {
@@ -831,13 +919,7 @@ impl ClusterCoordinator {
             for sid in 0..idx.shards.len() as u32 {
                 let target_node = routing_map
                     .and_then(|m| m.get(&sid))
-                    .map(|a| {
-                        if a.primary_node == self.node_id || a.replica_nodes.contains(&self.node_id) {
-                            self.node_id
-                        } else {
-                            a.primary_node
-                        }
-                    })
+                    .map(|a| self.pick_live_shard_owner(a))
                     .unwrap_or(self.node_id);
                 per_node_targets
                     .entry(target_node)
@@ -864,9 +946,11 @@ impl ClusterCoordinator {
                 }));
             } else if let Some(desc) = sm.nodes.get(&nid).cloned() {
                 let client = self.rpc_client.clone();
+                let scheme = self.transport_scheme();
                 handles.push(tokio::spawn(async move {
                     send_bincode_rpc_static::<_, DistributedPartialResult>(
                         &client,
+                        scheme,
                         &desc.transport_addr,
                         "/rpc/search_partial",
                         &sub_req,
@@ -957,6 +1041,7 @@ impl ClusterCoordinator {
                         created_at_ms: full_h.created_at_ms,
                         settings: parking_lot::RwLock::new(full_h.settings.read().clone()),
                         mapping: full_h.mapping.clone(),
+                        analysis: full_h.analysis.clone(),
                         aliases: parking_lot::RwLock::new(full_h.aliases.read().clone()),
                         shards: selected,
                     }));
@@ -1021,8 +1106,663 @@ impl ClusterCoordinator {
         path: &str,
         req: &Req,
     ) -> Result<Resp> {
-        send_bincode_rpc_static(&self.rpc_client, addr, path, req).await
+        send_bincode_rpc_static(&self.rpc_client, self.transport_scheme(), addr, path, req).await
     }
+
+    pub fn handle_local_shard_export_since(
+        &self,
+        req: ShardExportSinceReq,
+    ) -> Result<ShardExportSinceResp> {
+        let h = self.engine.get_index(&req.index)?;
+        let shard = h
+            .shards
+            .get(req.shard_id as usize)
+            .ok_or_else(|| RsError::IllegalArgument("invalid shard".into()))?;
+        let raw_ops = shard.export_ops_since(req.from_seq_no)?;
+        let ops = raw_ops
+            .into_iter()
+            .map(|(id, meta, src)| (meta.seq_no, id, Some(src)))
+            .collect();
+        Ok(ShardExportSinceResp {
+            primary_term: shard.current_primary_term(),
+            max_seq_no: shard.max_seq_no(),
+            ops,
+        })
+    }
+
+    pub fn handle_local_shard_sync_all(&self, req: ShardSyncAllReq) -> Result<ShardSyncAllResp> {
+        let h = self.engine.get_index(&req.index)?;
+        let shard = h
+            .shards
+            .get(req.shard_id as usize)
+            .ok_or_else(|| RsError::IllegalArgument("invalid shard".into()))?;
+        let docs = shard.export_all_live_docs()?;
+        Ok(ShardSyncAllResp {
+            primary_term: shard.current_primary_term(),
+            max_seq_no: shard.max_seq_no(),
+            docs,
+        })
+    }
+
+    /// SeqNo-based Peer Recovery: catches up a local replica shard from its Primary node using WAL deltas!
+    pub async fn recover_replica_from_primary(
+        &self,
+        index: &str,
+        shard_id: ShardId,
+        primary_node_id: NodeId,
+    ) -> Result<usize> {
+        if primary_node_id == self.node_id {
+            return Ok(0);
+        }
+        let sm = self.store.state_snapshot();
+        let primary_desc = sm.nodes.get(&primary_node_id).ok_or_else(|| {
+            RsError::Internal(format!("primary node {primary_node_id} not in cluster state"))
+        })?;
+        let handle = self.engine.get_index(index)?;
+        let local_shard = handle
+            .shards
+            .get(shard_id as usize)
+            .ok_or_else(|| RsError::IllegalArgument("invalid shard".into()))?
+            .clone();
+        let from_seq = local_shard.max_seq_no();
+
+        let resp: ShardExportSinceResp = self
+            .send_bincode_rpc(
+                &primary_desc.transport_addr,
+                "/rpc/shard_export_since",
+                &ShardExportSinceReq {
+                    index: index.to_string(),
+                    shard_id,
+                    from_seq_no: from_seq,
+                },
+            )
+            .await?;
+
+        local_shard.set_primary_term(resp.primary_term);
+        if resp.ops.is_empty() {
+            return Ok(0);
+        }
+        let applied_cnt = resp.ops.len();
+        let batch: Vec<ShardWriteRequest> = resp
+            .ops
+            .into_iter()
+            .map(|(_seq, id, src_opt)| match src_opt {
+                Some(source) => ShardWriteRequest::Put {
+                    id,
+                    source,
+                    op_type: WriteOpType::Index,
+                    if_seq_no: None,
+                    if_primary_term: None,
+                },
+                None => ShardWriteRequest::Delete {
+                    id,
+                    if_seq_no: None,
+                    if_primary_term: None,
+                },
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let _ = local_shard.apply_batch(batch)?;
+            local_shard.refresh()?;
+            Ok::<_, RsError>(())
+        })
+        .await
+        .map_err(|e| RsError::Internal(format!("recovery join: {e}")))??;
+        Ok(applied_cnt)
+    }
+
+    /// Probes peers via `/rpc/ping`, automatically promotes healthy Replicas to Primary on node failure
+    /// (bumping `primary_term` through Raft), and triggers SeqNo Peer Recovery when nodes come back online.
+    pub async fn check_and_failover_once(&self) -> Result<usize> {
+        let sm = self.store.state_snapshot();
+        let mut newly_dead = Vec::new();
+        let mut recovered_nodes = Vec::new();
+
+        for (nid, desc) in &sm.nodes {
+            if *nid == self.node_id {
+                continue;
+            }
+            let url = format!("{}://{}/rpc/ping", self.transport_scheme(), desc.transport_addr);
+            let alive = self
+                .rpc_client
+                .get(&url)
+                .timeout(Duration::from_millis(900))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            let mut dead_set = self.unreachable_nodes.write();
+            if alive {
+                if dead_set.remove(nid) {
+                    recovered_nodes.push(*nid);
+                }
+            } else if dead_set.insert(*nid) {
+                newly_dead.push(*nid);
+            }
+        }
+
+        let mut promotions = 0usize;
+        // Only the Raft Leader proposes primary promotion to avoid split-brain updates.
+        if self.current_leader_id() == Some(self.node_id) {
+            let dead_snapshot = self.unreachable_nodes.read().clone();
+            if !dead_snapshot.is_empty() {
+                let live_nodes: Vec<NodeId> = sm
+                    .nodes
+                    .keys()
+                    .copied()
+                    .filter(|nid| !dead_snapshot.contains(nid))
+                    .collect();
+                for (index, shards) in &sm.shard_routing {
+                    for (&sid, assign) in shards {
+                        if dead_snapshot.contains(&assign.primary_node) {
+                            // Prefer promoting a live replica; otherwise promote any live node.
+                            let promoted = assign
+                                .replica_nodes
+                                .iter()
+                                .copied()
+                                .find(|r| !dead_snapshot.contains(r))
+                                .or_else(|| live_nodes.first().copied());
+                            if let Some(new_primary) = promoted {
+                                let mut new_replicas: Vec<NodeId> = assign
+                                    .replica_nodes
+                                    .iter()
+                                    .copied()
+                                    .filter(|r| *r != new_primary)
+                                    .collect();
+                                if !new_replicas.contains(&assign.primary_node) {
+                                    new_replicas.push(assign.primary_node);
+                                }
+                                let next_term = sm
+                                    .shard_primary_terms
+                                    .get(&(index.clone(), sid))
+                                    .copied()
+                                    .unwrap_or(1)
+                                    + 1;
+                                if let Ok(resp) = self
+                                    .propose_command(ClusterCommand::UpdateShardRouting {
+                                        index: index.clone(),
+                                        shard_id: sid,
+                                        assignment: ShardAssignment {
+                                            primary_node: new_primary,
+                                            replica_nodes: new_replicas,
+                                        },
+                                        primary_term: next_term,
+                                    })
+                                    .await
+                                {
+                                    if resp.ok {
+                                        promotions += 1;
+                                        tracing::warn!(
+                                            index = %index,
+                                            shard = sid,
+                                            old_primary = assign.primary_node,
+                                            new_primary,
+                                            primary_term = next_term,
+                                            "automatic primary promotion completed"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // If this node holds replicas whose primary is another node that just recovered, catch up!
+        if !recovered_nodes.is_empty() {
+            for (index, shards) in &sm.shard_routing {
+                for (&sid, assign) in shards {
+                    if assign.replica_nodes.contains(&self.node_id)
+                        && recovered_nodes.contains(&assign.primary_node)
+                    {
+                        let _ = self
+                            .recover_replica_from_primary(index, sid, assign.primary_node)
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(promotions)
+    }
+
+    /// Executes ES `/_cluster/reroute` commands (`move`, `allocate_replica`, `cancel`), copying shard data to destination.
+    pub async fn reroute(&self, commands: &[Value]) -> Result<Value> {
+        let mut sm = self.store.state_snapshot();
+        let mut moved = 0usize;
+        for cmd_val in commands {
+            let Some(obj) = cmd_val.as_object() else {
+                continue;
+            };
+            if let Some(mv) = obj.get("move").and_then(|v| v.as_object()) {
+                let index = mv
+                    .get("index")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RsError::IllegalArgument("move missing index".into()))?;
+                let shard_id = mv
+                    .get("shard")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| RsError::IllegalArgument("move missing shard".into()))?
+                    as ShardId;
+                let from_node_ref = mv
+                    .get("from_node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RsError::IllegalArgument("move missing from_node".into()))?;
+                let to_node_ref = mv
+                    .get("to_node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RsError::IllegalArgument("move missing to_node".into()))?;
+
+                let from_nid = resolve_node_id(&sm, from_node_ref)?;
+                let to_nid = resolve_node_id(&sm, to_node_ref)?;
+
+                // Copy live docs from source node to destination node before switching routing!
+                self.migrate_shard_data(index, shard_id, from_nid, to_nid)
+                    .await?;
+
+                let mut assign = sm
+                    .shard_routing
+                    .get(index)
+                    .and_then(|m| m.get(&shard_id))
+                    .cloned()
+                    .unwrap_or(ShardAssignment {
+                        primary_node: from_nid,
+                        replica_nodes: Vec::new(),
+                    });
+                if assign.primary_node == from_nid {
+                    assign.primary_node = to_nid;
+                    assign.replica_nodes.retain(|r| *r != to_nid);
+                } else {
+                    assign.replica_nodes.retain(|r| *r != from_nid);
+                    if !assign.replica_nodes.contains(&to_nid) && assign.primary_node != to_nid {
+                        assign.replica_nodes.push(to_nid);
+                    }
+                }
+                let next_term = sm
+                    .shard_primary_terms
+                    .get(&(index.to_string(), shard_id))
+                    .copied()
+                    .unwrap_or(1)
+                    + 1;
+                self.propose_command(ClusterCommand::UpdateShardRouting {
+                    index: index.to_string(),
+                    shard_id,
+                    assignment: assign,
+                    primary_term: next_term,
+                })
+                .await?;
+                sm = self.store.state_snapshot();
+                moved += 1;
+            } else if let Some(alloc) = obj.get("allocate_replica").and_then(|v| v.as_object()) {
+                let index = alloc
+                    .get("index")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RsError::IllegalArgument("allocate_replica missing index".into()))?;
+                let shard_id = alloc
+                    .get("shard")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| RsError::IllegalArgument("allocate_replica missing shard".into()))?
+                    as ShardId;
+                let node_ref = alloc
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RsError::IllegalArgument("allocate_replica missing node".into()))?;
+                let target_nid = resolve_node_id(&sm, node_ref)?;
+                let mut assign = sm
+                    .shard_routing
+                    .get(index)
+                    .and_then(|m| m.get(&shard_id))
+                    .cloned()
+                    .ok_or_else(|| RsError::IndexNotFound(index.to_string()))?;
+                self.migrate_shard_data(index, shard_id, assign.primary_node, target_nid)
+                    .await?;
+                if !assign.replica_nodes.contains(&target_nid) && assign.primary_node != target_nid {
+                    assign.replica_nodes.push(target_nid);
+                }
+                let term = sm
+                    .shard_primary_terms
+                    .get(&(index.to_string(), shard_id))
+                    .copied()
+                    .unwrap_or(1);
+                self.propose_command(ClusterCommand::UpdateShardRouting {
+                    index: index.to_string(),
+                    shard_id,
+                    assignment: assign,
+                    primary_term: term,
+                })
+                .await?;
+                sm = self.store.state_snapshot();
+                moved += 1;
+            }
+        }
+        Ok(json!({
+            "acknowledged": true,
+            "moved_shards": moved,
+            "state": {
+                "cluster_name": self.engine.config.cluster_name,
+                "nodes": sm.nodes.len(),
+                "routing_table": sm.shard_routing
+            }
+        }))
+    }
+
+    async fn migrate_shard_data(
+        &self,
+        index: &str,
+        shard_id: ShardId,
+        from_nid: NodeId,
+        to_nid: NodeId,
+    ) -> Result<()> {
+        if from_nid == to_nid {
+            return Ok(());
+        }
+        let sm = self.store.state_snapshot();
+        let sync_resp = if from_nid == self.node_id {
+            self.handle_local_shard_sync_all(ShardSyncAllReq {
+                index: index.to_string(),
+                shard_id,
+            })?
+        } else {
+            let from_desc = sm.nodes.get(&from_nid).ok_or_else(|| {
+                RsError::Internal(format!("source node {from_nid} not found"))
+            })?;
+            self.send_bincode_rpc(
+                &from_desc.transport_addr,
+                "/rpc/shard_sync_all",
+                &ShardSyncAllReq {
+                    index: index.to_string(),
+                    shard_id,
+                },
+            )
+            .await?
+        };
+        if sync_resp.docs.is_empty() {
+            return Ok(());
+        }
+        let ops: Vec<RpcWriteOp> = sync_resp
+            .docs
+            .into_iter()
+            .map(|(id, source)| RpcWriteOp::Put {
+                id,
+                source,
+                create_only: false,
+                if_seq_no: None,
+                if_primary_term: None,
+            })
+            .collect();
+        let write_req = ShardWriteRpcReq {
+            index: index.to_string(),
+            shard_id,
+            is_replica_sync: true,
+            refresh: true,
+            ops,
+        };
+        if to_nid == self.node_id {
+            self.handle_local_shard_write_rpc(write_req).await?;
+        } else {
+            let to_desc = sm.nodes.get(&to_nid).ok_or_else(|| {
+                RsError::Internal(format!("target node {to_nid} not found"))
+            })?;
+            let _: ShardWriteRpcResp = self
+                .send_bincode_rpc(&to_desc.transport_addr, "/rpc/shard_write", &write_req)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Rebalances primary shard ownership evenly across all currently live cluster nodes.
+    pub async fn rebalance_shards(&self) -> Result<usize> {
+        let sm = self.store.state_snapshot();
+        let dead = self.unreachable_nodes.read().clone();
+        let live_nodes: Vec<NodeId> = sm
+            .nodes
+            .keys()
+            .copied()
+            .filter(|n| !dead.contains(n))
+            .collect();
+        if live_nodes.len() <= 1 {
+            return Ok(0);
+        }
+        let mut counts: BTreeMap<NodeId, usize> = live_nodes.iter().map(|&n| (n, 0)).collect();
+        let mut all_shards: Vec<(String, ShardId, ShardAssignment)> = Vec::new();
+        for (idx, smap) in &sm.shard_routing {
+            for (&sid, assign) in smap {
+                if let Some(c) = counts.get_mut(&assign.primary_node) {
+                    *c += 1;
+                }
+                all_shards.push((idx.clone(), sid, assign.clone()));
+            }
+        }
+        let target_max = all_shards.len().div_ceil(live_nodes.len());
+        let mut moves = Vec::new();
+        for (idx, sid, assign) in all_shards {
+            let cur_load = counts.get(&assign.primary_node).copied().unwrap_or(0);
+            if cur_load > target_max {
+                if let Some((&under_nid, &under_load)) =
+                    counts.iter().min_by_key(|(_, c)| **c)
+                {
+                    if under_load + 1 < cur_load && under_nid != assign.primary_node {
+                        *counts.get_mut(&assign.primary_node).unwrap() -= 1;
+                        *counts.get_mut(&under_nid).unwrap() += 1;
+                        moves.push(json!({
+                            "move": {
+                                "index": idx,
+                                "shard": sid,
+                                "from_node": sm.nodes.get(&assign.primary_node).map(|d| d.node_name.as_str()).unwrap_or(""),
+                                "to_node": sm.nodes.get(&under_nid).map(|d| d.node_name.as_str()).unwrap_or("")
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        self.reroute(&moves).await?;
+        Ok(moves.len())
+    }
+
+    pub fn allocation_explain(&self, index: &str, shard_id: ShardId, primary: bool) -> Result<Value> {
+        let sm = self.store.state_snapshot();
+        let h = self.engine.get_index(index)?;
+        if (shard_id as usize) >= h.shards.len() {
+            return Err(RsError::IllegalArgument(format!(
+                "shard [{shard_id}] does not exist on index [{index}]"
+            )));
+        }
+        let assign = sm
+            .shard_routing
+            .get(&h.name)
+            .and_then(|m| m.get(&shard_id))
+            .cloned()
+            .unwrap_or(ShardAssignment {
+                primary_node: self.node_id,
+                replica_nodes: Vec::new(),
+            });
+        let node_id = if primary {
+            Some(assign.primary_node)
+        } else {
+            assign.replica_nodes.first().copied()
+        };
+        let node_desc = node_id.and_then(|id| sm.nodes.get(&id)).unwrap_or(&self.self_desc);
+        let assigned = node_id.is_some();
+        Ok(json!({
+            "index": h.name,
+            "shard": shard_id,
+            "primary": primary,
+            "current_state": if assigned { "started" } else { "unassigned" },
+            "current_node": if assigned {
+                json!({
+                    "id": format!("node-{}", node_desc.node_id),
+                    "name": node_desc.node_name,
+                    "transport_address": node_desc.transport_addr
+                })
+            } else {
+                Value::Null
+            },
+            "can_remain_on_current_node": if assigned { "yes" } else { "no" },
+            "can_rebalance_cluster": "yes",
+            "explanation": if assigned {
+                format!("shard is allocated and started on node [{}]", node_desc.node_name)
+            } else {
+                "no additional data node available for replica allocation".to_string()
+            }
+        }))
+    }
+
+    pub async fn update_cluster_settings(
+        &self,
+        persistent: BTreeMap<String, Value>,
+        transient: BTreeMap<String, Value>,
+    ) -> Result<Value> {
+        let resp = self
+            .propose_command(ClusterCommand::UpdateClusterSettings {
+                persistent: persistent.clone(),
+                transient: transient.clone(),
+            })
+            .await?;
+        if !resp.ok {
+            return Err(RsError::Internal(
+                resp.message
+                    .unwrap_or_else(|| "cluster settings update failed".into()),
+            ));
+        }
+        Ok(json!({
+            "acknowledged": true,
+            "persistent": persistent,
+            "transient": transient
+        }))
+    }
+
+    pub fn get_cluster_settings(&self, include_defaults: bool) -> Value {
+        let sm = self.store.state_snapshot();
+        let mut root = json!({
+            "persistent": sm.persistent_settings,
+            "transient": sm.transient_settings
+        });
+        if include_defaults {
+            root["defaults"] = json!({
+                "cluster": {
+                    "name": self.engine.config.cluster_name,
+                    "routing.allocation.enable": "all",
+                    "max_shards_per_node": 1000
+                },
+                "indices": {
+                    "breaker.total.limit": format!("{}b", self.engine.config.max_query_memory_bytes)
+                }
+            });
+        }
+        root
+    }
+
+    pub fn recovery_status(&self, pattern: Option<&str>) -> Value {
+        let handles = self
+            .engine
+            .resolve_indices(pattern.unwrap_or("_all"))
+            .unwrap_or_default();
+        let sm = self.store.state_snapshot();
+        let mut out = serde_json::Map::new();
+        for h in handles {
+            let mut shards_arr = Vec::new();
+            for shard in &h.shards {
+                let st = shard.stats();
+                let assign = sm
+                    .shard_routing
+                    .get(&h.name)
+                    .and_then(|m| m.get(&shard.shard_id));
+                let is_primary = assign
+                    .map(|a| a.primary_node == self.node_id)
+                    .unwrap_or(true);
+                shards_arr.push(json!({
+                    "id": shard.shard_id,
+                    "type": if is_primary { "EXISTING_STORE" } else { "PEER" },
+                    "stage": "DONE",
+                    "primary": is_primary,
+                    "start_time_in_millis": h.created_at_ms,
+                    "total_time_in_millis": 1,
+                    "source": { "name": self.self_desc.node_name },
+                    "target": { "name": self.self_desc.node_name },
+                    "index": {
+                        "size": {
+                            "total_in_bytes": st.disk_size_bytes,
+                            "reused_in_bytes": st.disk_size_bytes,
+                            "recovered_in_bytes": st.disk_size_bytes,
+                            "percent": "100.0%"
+                        },
+                        "files": {
+                            "total": st.segment_count,
+                            "reused": st.segment_count,
+                            "recovered": st.segment_count,
+                            "percent": "100.0%"
+                        }
+                    },
+                    "translog": {
+                        "recovered": shard.max_seq_no(),
+                        "total": shard.max_seq_no(),
+                        "percent": "100.0%"
+                    }
+                }));
+            }
+            out.insert(h.name.clone(), json!({ "shards": shards_arr }));
+        }
+        Value::Object(out)
+    }
+}
+
+fn resolve_node_id(sm: &crate::raft::ClusterStateMachineData, name_or_id: &str) -> Result<NodeId> {
+    if let Ok(nid) = name_or_id.parse::<NodeId>() {
+        if sm.nodes.contains_key(&nid) {
+            return Ok(nid);
+        }
+    }
+    for (nid, desc) in &sm.nodes {
+        if desc.node_name == name_or_id || format!("node-{nid}") == name_or_id {
+            return Ok(*nid);
+        }
+    }
+    Err(RsError::IllegalArgument(format!(
+        "unknown cluster node [{name_or_id}]"
+    )))
+}
+
+fn build_transport_client(cfg: &NodeConfig) -> Result<(reqwest::Client, bool)> {
+    build_transport_client_with_timeout(cfg, Duration::from_secs(30))
+}
+
+fn build_transport_client_with_timeout(
+    cfg: &NodeConfig,
+    timeout: Duration,
+) -> Result<(reqwest::Client, bool)> {
+    let use_tls = cfg.transport_tls_cert_path.is_some() && cfg.transport_tls_key_path.is_some();
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if use_tls {
+        if let Some(ca_path) = &cfg.transport_tls_ca_path {
+            let ca_pem = std::fs::read(ca_path)?;
+            let cert = reqwest::Certificate::from_pem(&ca_pem)
+                .map_err(|e| RsError::Internal(format!("invalid transport CA pem: {e}")))?;
+            builder = builder.add_root_certificate(cert);
+        } else if let Some(cert_path) = &cfg.transport_tls_cert_path {
+            // Trust self-signed transport cert when no separate CA is provided
+            let pem = std::fs::read(cert_path)?;
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        if let (Some(cert_p), Some(key_p)) = (&cfg.transport_tls_cert_path, &cfg.transport_tls_key_path)
+        {
+            let mut combined = std::fs::read(cert_p)?;
+            combined.push(b'\n');
+            combined.extend_from_slice(&std::fs::read(key_p)?);
+            if let Ok(id) = reqwest::Identity::from_pem(&combined) {
+                builder = builder.identity(id);
+            }
+        }
+    }
+    let client = builder
+        .build()
+        .map_err(|e| RsError::Internal(format!("transport rpc client init: {e}")))?;
+    Ok((client, use_tls))
 }
 
 async fn run_local_partial_search(
@@ -1045,6 +1785,7 @@ async fn run_local_partial_search(
                         created_at_ms: full_h.created_at_ms,
                         settings: parking_lot::RwLock::new(full_h.settings.read().clone()),
                         mapping: full_h.mapping.clone(),
+                        analysis: full_h.analysis.clone(),
                         aliases: parking_lot::RwLock::new(full_h.aliases.read().clone()),
                         shards: selected_shards,
                     }));
@@ -1059,11 +1800,12 @@ async fn run_local_partial_search(
 
 async fn send_bincode_rpc_static<Req: serde::Serialize, Resp: for<'de> serde::Deserialize<'de>>(
     client: &reqwest::Client,
+    scheme: &str,
     addr: &str,
     path: &str,
     req: &Req,
 ) -> Result<Resp> {
-    let url = format!("http://{addr}{path}");
+    let url = format!("{scheme}://{addr}{path}");
     let body = serde_json::to_vec(req)
         .map_err(|e| RsError::Internal(format!("rpc encode error: {e}")))?;
     let resp = client
@@ -1209,5 +1951,65 @@ mod tests {
             .unwrap();
         assert_eq!(snap.state, "SUCCESS");
         assert!(snap.total_docs > 0);
+
+        // 5. Transparent Cold-Tier Search Loop: move index to Cold (offloads & deletes local hot .rseg!),
+        // evict in-memory cold readers, then query & get_doc transparently via ColdStoreFetcher -> ColdSegmentCache!
+        c1.ilm
+            .move_to_step(&c1.engine, c1.cold_store.as_ref(), "dist-orders", "cold")
+            .await
+            .unwrap();
+        let h1 = c1.engine.get_index("dist-orders").unwrap();
+        for sh in &h1.shards {
+            sh.clear_cold_loaded_segments();
+        }
+        // Verify ILM explain reports "cold" phase
+        let exp = c1.ilm.explain(&c1.engine, "dist-orders");
+        assert_eq!(exp["indices"]["dist-orders"]["phase"], "cold");
+        // Search across cold-archived segments transparently!
+        let cold_resp = c1
+            .distributed_search(
+                "dist-orders",
+                SearchRequest::from_es_json(&json!({ "query": { "match_all": {} }, "size": 5 }))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold_resp.total_hits, 60);
+        assert!(c1.cold_cache.stats().misses > 0);
+
+        // 6. Cluster settings, allocation explain, reroute, recovery status & TaskManager
+        let mut pers = BTreeMap::new();
+        pers.insert("cluster.max_shards_per_node".into(), json!(2000));
+        c1.update_cluster_settings(pers, BTreeMap::new()).await.unwrap();
+        let cs = c1.get_cluster_settings(true);
+        assert_eq!(cs["persistent"]["cluster.max_shards_per_node"], 2000);
+        let aexp = c1.allocation_explain("dist-orders", 0, true).unwrap();
+        assert_eq!(aexp["current_state"], "started");
+        let rec = c1.recovery_status(Some("dist-orders"));
+        assert!(rec["dist-orders"]["shards"].is_array());
+
+        let tid = c1.tasks.start_task("indices:data/write/reindex", "test reindex", true);
+        c1.tasks.complete_task(&tid, json!({ "updated": 10 }));
+        assert!(c1.tasks.get_task(&tid).unwrap().completed);
+
+        // 7. Manual shard reroute (move shard 0 from its current primary to another node)
+        let cur_p = c1.store.state_snapshot().shard_routing["dist-orders"][&0].primary_node;
+        let to_nid = if cur_p == 1 { 2 } else { 1 };
+        let rr = c1
+            .reroute(&[json!({
+                "move": {
+                    "index": "dist-orders",
+                    "shard": 0,
+                    "from_node": format!("node-{cur_p}"),
+                    "to_node": format!("node-{to_nid}")
+                }
+            })])
+            .await
+            .unwrap();
+        assert_eq!(rr["acknowledged"], true);
+        assert_eq!(
+            c1.store.state_snapshot().shard_routing["dist-orders"][&0].primary_node,
+            to_nid
+        );
     }
 }

@@ -4,7 +4,7 @@ use hashbrown::HashMap;
 use rs_common::{
     BloomFilter, DocId, Result, RsError, SegmentId, encode_u32_bitpack, encode_u32_delta_block,
 };
-use rs_schema::{AnalyzerRegistry, ExtractedDoc};
+use rs_schema::{AnalysisSettings, AnalyzerRegistry, ExtractedDoc};
 use rs_vector::{HnswIndex, SimilarityMetric};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -33,6 +33,16 @@ pub fn build_segment(
     segment_id: SegmentId,
     docs: &[StagedDoc],
     out_path: &Path,
+) -> Result<()> {
+    build_segment_with_analysis(segment_id, docs, out_path, None)
+}
+
+/// Builds a compound `.rseg` segment file applying optional per-index custom `AnalysisSettings`.
+pub fn build_segment_with_analysis(
+    segment_id: SegmentId,
+    docs: &[StagedDoc],
+    out_path: &Path,
+    analysis: Option<&AnalysisSettings>,
 ) -> Result<()> {
     let doc_count = docs.len() as u32;
     let mut zonemap = SegmentZoneMap::default();
@@ -78,7 +88,7 @@ pub fn build_segment(
 
         for (field, text, analyzer) in &doc.extracted.text_fields {
             let base_pos = *per_doc_field_lens.get(field.as_str()).unwrap_or(&0);
-            let tokens = AnalyzerRegistry::analyze(analyzer, text);
+            let tokens = AnalyzerRegistry::analyze_with_settings(analyzer, text, analysis);
             let tok_len = tokens.len() as u32;
             *per_doc_field_lens.entry(field.as_str()).or_insert(0) += tok_len;
             for tok in tokens {

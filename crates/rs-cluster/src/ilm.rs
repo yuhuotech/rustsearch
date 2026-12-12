@@ -1,4 +1,4 @@
-use crate::cold_store::{ObjectStore, archive_shard_segments_to_cold};
+use crate::cold_store::{ObjectStore, archive_and_offload_shard_segments};
 use chrono::Utc;
 use parking_lot::RwLock;
 use rs_common::{Result, RsError};
@@ -30,12 +30,34 @@ pub struct IlmIndexState {
     pub phase: String,
     pub cold_archived_segments: usize,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub failed_step: Option<String>,
+    #[serde(default)]
+    pub step_info: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct IlmCatalog {
+    #[serde(default = "default_true")]
+    running: bool,
+    #[serde(default)]
     policies: BTreeMap<String, IlmPolicy>,
+    #[serde(default)]
     states: BTreeMap<String, IlmIndexState>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for IlmCatalog {
+    fn default() -> Self {
+        Self {
+            running: true,
+            policies: BTreeMap::new(),
+            states: BTreeMap::new(),
+        }
+    }
 }
 
 /// Manages Elasticsearch-compatible ILM policies (`/_ilm/policy/{name}`) and executes
@@ -93,6 +115,137 @@ impl IlmManager {
 
     pub fn index_states(&self) -> Vec<IlmIndexState> {
         self.data.read().states.values().cloned().collect()
+    }
+
+    pub fn start(&self) -> Result<()> {
+        self.data.write().running = true;
+        self.persist()
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        self.data.write().running = false;
+        self.persist()
+    }
+
+    pub fn operation_mode(&self) -> &'static str {
+        if self.data.read().running {
+            "RUNNING"
+        } else {
+            "STOPPED"
+        }
+    }
+
+    pub fn explain(&self, engine: &StorageEngine, pattern: &str) -> Value {
+        let handles = engine.resolve_indices(pattern).unwrap_or_default();
+        let cat = self.data.read();
+        let now = Utc::now().timestamp_millis();
+        let mut indices_map = serde_json::Map::new();
+        for h in handles {
+            let st = cat.states.get(&h.name);
+            let policy_name = h
+                .settings
+                .read()
+                .ilm_policy
+                .clone()
+                .or_else(|| st.map(|s| s.policy.clone()));
+            let age_s = (now.saturating_sub(h.created_at_ms) / 1000).max(0);
+            if let Some(pol) = policy_name {
+                let phase = st.map(|s| s.phase.as_str()).unwrap_or("hot");
+                let mut entry = serde_json::Map::new();
+                entry.insert("index".into(), json!(h.name));
+                entry.insert("managed".into(), json!(true));
+                entry.insert("policy".into(), json!(pol));
+                entry.insert("lifecycle_date_millis".into(), json!(h.created_at_ms));
+                entry.insert("age".into(), json!(format!("{age_s}s")));
+                entry.insert("phase".into(), json!(phase));
+                entry.insert("phase_time_millis".into(), json!(st.map(|s| s.updated_at_ms).unwrap_or(h.created_at_ms)));
+                entry.insert("action".into(), json!("complete"));
+                entry.insert("step".into(), json!(st.and_then(|s| s.failed_step.clone()).unwrap_or_else(|| "complete".into())));
+                if let Some(err) = st.and_then(|s| s.step_info.clone()) {
+                    entry.insert("step_info".into(), json!({ "reason": err }));
+                }
+                if let Some(s) = st {
+                    entry.insert("cold_archived_segments".into(), json!(s.cold_archived_segments));
+                }
+                indices_map.insert(h.name.clone(), Value::Object(entry));
+            } else {
+                indices_map.insert(
+                    h.name.clone(),
+                    json!({
+                        "index": h.name,
+                        "managed": false
+                    }),
+                );
+            }
+        }
+        json!({ "indices": indices_map })
+    }
+
+    pub async fn move_to_step(
+        &self,
+        engine: &StorageEngine,
+        cold_store: Option<&ObjectStore>,
+        index: &str,
+        target_phase: &str,
+    ) -> Result<()> {
+        let h = engine.get_index(index)?;
+        let now = Utc::now().timestamp_millis();
+        let policy_name = h
+            .settings
+            .read()
+            .ilm_policy
+            .clone()
+            .unwrap_or_else(|| "manual".to_string());
+        let mut archived = 0usize;
+        match target_phase {
+            "warm" => {
+                for shard in &h.shards {
+                    let _ = shard.force_merge(1)?;
+                }
+            }
+            "cold" => {
+                let store = cold_store.ok_or_else(|| {
+                    RsError::IllegalArgument("cold_store_uri is not configured on this node".into())
+                })?;
+                for shard in &h.shards {
+                    archived += archive_and_offload_shard_segments(store, &h.name, shard).await?;
+                }
+            }
+            "delete" => {
+                engine.delete_index(&h.name)?;
+                self.data.write().states.remove(&h.name);
+                return self.persist();
+            }
+            "hot" => {}
+            other => {
+                return Err(RsError::IllegalArgument(format!(
+                    "unsupported ILM target phase [{other}]"
+                )));
+            }
+        }
+        self.data.write().states.insert(
+            h.name.clone(),
+            IlmIndexState {
+                index: h.name.clone(),
+                policy: policy_name,
+                phase: target_phase.to_string(),
+                cold_archived_segments: archived,
+                updated_at_ms: now,
+                failed_step: None,
+                step_info: None,
+            },
+        );
+        self.persist()
+    }
+
+    pub fn retry(&self, index: &str) -> Result<()> {
+        let mut cat = self.data.write();
+        if let Some(st) = cat.states.get_mut(index) {
+            st.failed_step = None;
+            st.step_info = None;
+        }
+        drop(cat);
+        self.persist()
     }
 
     /// Executes an ES-compatible alias rollover (`POST /{alias}/_rollover`), creating the next numbered index
@@ -165,6 +318,9 @@ impl IlmManager {
         engine: &StorageEngine,
         cold_store: Option<&ObjectStore>,
     ) -> Result<usize> {
+        if !self.data.read().running {
+            return Ok(0);
+        }
         let now = Utc::now().timestamp_millis();
         let policies = self.list_policies();
         if policies.is_empty() {
@@ -199,7 +355,7 @@ impl IlmManager {
                 }
             }
 
-            // 2. Cold phase check (archive immutable segments to S3/FS cold object store!)
+            // 2. Cold phase check (archive & offload local segments to S3/FS cold object store!)
             if let Some(cold_phase) = policy.phases.get("cold") {
                 let min_ms = cold_phase
                     .min_age
@@ -208,27 +364,35 @@ impl IlmManager {
                     .unwrap_or(0);
                 if age_ms >= min_ms {
                     let mut archived = 0usize;
+                    let mut err_msg = None;
                     if let Some(store) = cold_store {
                         for shard in &h.shards {
-                            let _ = shard.refresh();
-                            let snap = shard.segments_snapshot();
-                            archived += archive_shard_segments_to_cold(
-                                store,
-                                &h.name,
-                                shard.shard_id,
-                                &snap,
-                            )
-                            .await?;
+                            match archive_and_offload_shard_segments(store, &h.name, shard).await {
+                                Ok(n) => archived += n,
+                                Err(e) => {
+                                    err_msg = Some(e.to_string());
+                                    break;
+                                }
+                            }
                         }
                     }
+                    let prev_archived = self
+                        .data
+                        .read()
+                        .states
+                        .get(&h.name)
+                        .map(|s| s.cold_archived_segments)
+                        .unwrap_or(0);
                     self.data.write().states.insert(
                         h.name.clone(),
                         IlmIndexState {
                             index: h.name.clone(),
                             policy: policy_name.clone(),
                             phase: "cold".into(),
-                            cold_archived_segments: archived,
+                            cold_archived_segments: prev_archived + archived,
                             updated_at_ms: now,
+                            failed_step: err_msg.as_ref().map(|_| "cold_archive".to_string()),
+                            step_info: err_msg,
                         },
                     );
                     if archived > 0 {
@@ -258,6 +422,8 @@ impl IlmManager {
                             phase: "warm".into(),
                             cold_archived_segments: 0,
                             updated_at_ms: now,
+                            failed_step: None,
+                            step_info: None,
                         },
                     );
                     if merged > 0 {
@@ -276,6 +442,8 @@ impl IlmManager {
                     phase: "hot".into(),
                     cold_archived_segments: 0,
                     updated_at_ms: now,
+                    failed_step: None,
+                    step_info: None,
                 },
             );
         }

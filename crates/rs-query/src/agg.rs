@@ -1,10 +1,16 @@
-use crate::dsl::{AggRangeDef, AggSpec, CompositeSource, PipelineAggSpec, SortOrder, SortSpec};
+use crate::dsl::{
+    AggRangeDef, AggSpec, CompositeSource, IpRangeDef, PipelineAggSpec, SortOrder, SortSpec,
+};
 use crate::sketches::{HllSketch, QuantileDigest};
 use chrono::DateTime;
 use hashbrown::HashMap;
+use regex::Regex;
 use roaring::RoaringBitmap;
 use rs_common::{DocId, simd_stats_f64};
-use rs_schema::{IndexMapping, eval_bool_expr};
+use rs_schema::{
+    GeoPoint, IndexMapping, eval_bool_expr, eval_numeric_expr, eval_script_value, ip_in_cidr,
+    parse_ipv4_u32,
+};
 use rs_storage::SegmentReader;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -17,6 +23,8 @@ const BATCH_SIZE: usize = 4096;
 pub enum AggState {
     Terms {
         size: usize,
+        #[serde(default)]
+        order: Option<(String, SortOrder)>,
         buckets: HashMap<String, (u64, BTreeMap<String, AggState>)>,
     },
     MultiTerms {
@@ -85,6 +93,52 @@ pub enum AggState {
         values: Vec<f64>,
         digest: QuantileDigest,
     },
+    IpRange {
+        defs: Vec<IpRangeDef>,
+        buckets: Vec<(u64, BTreeMap<String, AggState>)>,
+    },
+    GeohashGrid {
+        size: usize,
+        buckets: HashMap<String, (u64, BTreeMap<String, AggState>)>,
+    },
+    SignificantTerms {
+        size: usize,
+        fg_total: u64,
+        bg_total: u64,
+        buckets: HashMap<String, (u64, u64, BTreeMap<String, AggState>)>,
+    },
+    GeoBounds {
+        top: f64,
+        bottom: f64,
+        left: f64,
+        right: f64,
+        count: u64,
+    },
+    GeoCentroid {
+        sum_lat: f64,
+        sum_lon: f64,
+        count: u64,
+    },
+    MedianAbsoluteDeviation {
+        values: Vec<f64>,
+    },
+    StringStats {
+        count: u64,
+        min_len: usize,
+        max_len: usize,
+        sum_len: usize,
+        char_counts: BTreeMap<char, u64>,
+        total_chars: u64,
+    },
+    TopMetrics {
+        size: usize,
+        sort: Vec<SortSpec>,
+        /// `(sort_key, sort_json, metrics_map)`
+        rows: Vec<(f64, Vec<Value>, Map<String, Value>)>,
+    },
+    ScriptedMetric {
+        values: Vec<Value>,
+    },
     TopHits {
         size: usize,
         sort: Vec<SortSpec>,
@@ -109,8 +163,9 @@ pub enum MetricKind {
 impl AggState {
     pub fn empty_from_spec(spec: &AggSpec) -> Self {
         match spec {
-            AggSpec::Terms { size, .. } => AggState::Terms {
+            AggSpec::Terms { size, order, .. } => AggState::Terms {
                 size: *size,
+                order: order.clone(),
                 buckets: HashMap::new(),
             },
             AggSpec::MultiTerms { size, .. } => AggState::MultiTerms {
@@ -204,6 +259,65 @@ impl AggState {
                 values: values.clone(),
                 digest: QuantileDigest::new(),
             },
+            AggSpec::IpRange {
+                ranges, sub_aggs, ..
+            } => AggState::IpRange {
+                defs: ranges.clone(),
+                buckets: ranges.iter().map(|_| (0, empty_agg_map(sub_aggs))).collect(),
+            },
+            AggSpec::GeoDistance {
+                ranges, sub_aggs, ..
+            } => AggState::Range {
+                is_date: false,
+                defs: ranges.clone(),
+                buckets: ranges.iter().map(|_| (0, empty_agg_map(sub_aggs))).collect(),
+            },
+            AggSpec::GeohashGrid { size, .. } => AggState::GeohashGrid {
+                size: *size,
+                buckets: HashMap::new(),
+            },
+            AggSpec::Global { sub_aggs }
+            | AggSpec::Nested { sub_aggs, .. }
+            | AggSpec::ReverseNested { sub_aggs }
+            | AggSpec::Sampler { sub_aggs, .. } => AggState::Filter {
+                doc_count: 0,
+                sub_aggs: empty_agg_map(sub_aggs),
+            },
+            AggSpec::SignificantTerms { size, .. } => AggState::SignificantTerms {
+                size: *size,
+                fg_total: 0,
+                bg_total: 0,
+                buckets: HashMap::new(),
+            },
+            AggSpec::GeoBounds { .. } => AggState::GeoBounds {
+                top: f64::NEG_INFINITY,
+                bottom: f64::INFINITY,
+                left: f64::INFINITY,
+                right: f64::NEG_INFINITY,
+                count: 0,
+            },
+            AggSpec::GeoCentroid { .. } => AggState::GeoCentroid {
+                sum_lat: 0.0,
+                sum_lon: 0.0,
+                count: 0,
+            },
+            AggSpec::MedianAbsoluteDeviation { .. } => AggState::MedianAbsoluteDeviation {
+                values: Vec::new(),
+            },
+            AggSpec::StringStats { .. } => AggState::StringStats {
+                count: 0,
+                min_len: usize::MAX,
+                max_len: 0,
+                sum_len: 0,
+                char_counts: BTreeMap::new(),
+                total_chars: 0,
+            },
+            AggSpec::TopMetrics { size, sort, .. } => AggState::TopMetrics {
+                size: *size,
+                sort: sort.clone(),
+                rows: Vec::new(),
+            },
+            AggSpec::ScriptedMetric { .. } => AggState::ScriptedMetric { values: Vec::new() },
             AggSpec::TopHits { size, sort } => AggState::TopHits {
                 size: *size,
                 sort: sort.clone(),
@@ -402,6 +516,159 @@ impl AggState {
             ) => {
                 a.merge_from(&b);
             }
+            (AggState::IpRange { buckets: a, .. }, AggState::IpRange { buckets: b, .. }) => {
+                for ((ca, sa), (cb, sb)) in a.iter_mut().zip(b.into_iter()) {
+                    *ca += cb;
+                    merge_agg_maps(sa, sb);
+                }
+            }
+            (
+                AggState::GeohashGrid { buckets: a, .. },
+                AggState::GeohashGrid { buckets: b, .. },
+            ) => {
+                for (k, (cnt, sub_b)) in b {
+                    match a.get_mut(&k) {
+                        Some((cnt_a, sub_a)) => {
+                            *cnt_a += cnt;
+                            merge_agg_maps(sub_a, sub_b);
+                        }
+                        None => {
+                            a.insert(k, (cnt, sub_b));
+                        }
+                    }
+                }
+            }
+            (
+                AggState::SignificantTerms {
+                    fg_total: fga,
+                    bg_total: bga,
+                    buckets: a,
+                    ..
+                },
+                AggState::SignificantTerms {
+                    fg_total: fgb,
+                    bg_total: bgb,
+                    buckets: b,
+                    ..
+                },
+            ) => {
+                *fga += fgb;
+                *bga += bgb;
+                for (k, (fg, bg, sub_b)) in b {
+                    match a.get_mut(&k) {
+                        Some((f1, b1, sub_a)) => {
+                            *f1 += fg;
+                            *b1 += bg;
+                            merge_agg_maps(sub_a, sub_b);
+                        }
+                        None => {
+                            a.insert(k, (fg, bg, sub_b));
+                        }
+                    }
+                }
+            }
+            (
+                AggState::GeoBounds {
+                    top: ta,
+                    bottom: ba,
+                    left: la,
+                    right: ra,
+                    count: ca,
+                },
+                AggState::GeoBounds {
+                    top: tb,
+                    bottom: bb,
+                    left: lb,
+                    right: rb,
+                    count: cb,
+                },
+            ) => {
+                if cb > 0 {
+                    *ca += cb;
+                    if tb > *ta { *ta = tb; }
+                    if bb < *ba { *ba = bb; }
+                    if lb < *la { *la = lb; }
+                    if rb > *ra { *ra = rb; }
+                }
+            }
+            (
+                AggState::GeoCentroid {
+                    sum_lat: la,
+                    sum_lon: loa,
+                    count: ca,
+                },
+                AggState::GeoCentroid {
+                    sum_lat: lb,
+                    sum_lon: lob,
+                    count: cb,
+                },
+            ) => {
+                *la += lb;
+                *loa += lob;
+                *ca += cb;
+            }
+            (
+                AggState::MedianAbsoluteDeviation { values: a },
+                AggState::MedianAbsoluteDeviation { values: b },
+            ) => {
+                if a.len() < 100_000 {
+                    a.extend(b.into_iter().take(100_000 - a.len()));
+                }
+            }
+            (
+                AggState::StringStats {
+                    count: ca,
+                    min_len: mina,
+                    max_len: maxa,
+                    sum_len: sa,
+                    char_counts: cca,
+                    total_chars: tca,
+                },
+                AggState::StringStats {
+                    count: cb,
+                    min_len: minb,
+                    max_len: maxb,
+                    sum_len: sb,
+                    char_counts: ccb,
+                    total_chars: tcb,
+                },
+            ) => {
+                if cb > 0 {
+                    *ca += cb;
+                    if minb < *mina { *mina = minb; }
+                    if maxb > *maxa { *maxa = maxb; }
+                    *sa += sb;
+                    *tca += tcb;
+                    for (ch, cnt) in ccb {
+                        *cca.entry(ch).or_insert(0) += cnt;
+                    }
+                }
+            }
+            (
+                AggState::TopMetrics {
+                    size,
+                    sort,
+                    rows: ra,
+                },
+                AggState::TopMetrics { rows: rb, .. },
+            ) => {
+                ra.extend(rb);
+                let desc = sort
+                    .first()
+                    .map(|s| s.order == SortOrder::Desc)
+                    .unwrap_or(true);
+                ra.sort_by(|x, y| {
+                    let o = x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal);
+                    if desc { o.reverse() } else { o }
+                });
+                ra.truncate(*size);
+            }
+            (
+                AggState::ScriptedMetric { values: a },
+                AggState::ScriptedMetric { values: b },
+            ) => {
+                a.extend(b);
+            }
             (
                 AggState::TopHits {
                     size,
@@ -433,15 +700,13 @@ impl AggState {
 
     pub fn to_es_json(&self) -> Value {
         match self {
-            AggState::Terms { size, buckets } => {
-                let mut sorted: Vec<(&String, &(u64, BTreeMap<String, AggState>))> =
-                    buckets.iter().collect();
-                sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
-
-                let total_docs: u64 = sorted.iter().map(|(_, (c, _))| *c).sum();
-                let mut out_buckets: Vec<Map<String, Value>> = sorted
+            AggState::Terms {
+                size,
+                order,
+                buckets,
+            } => {
+                let mut out_buckets: Vec<Map<String, Value>> = buckets
                     .iter()
-                    .take(*size)
                     .map(|(k, (cnt, sub))| {
                         let mut m = Map::new();
                         m.insert("key".into(), json!(k));
@@ -455,7 +720,44 @@ impl AggState {
                     })
                     .collect();
 
-                if let Some((_, (_, first_sub))) = sorted.first() {
+                let total_docs: u64 = buckets.values().map(|(c, _)| *c).sum();
+
+                if let Some((ord_field, ord_dir)) = order {
+                    out_buckets.sort_by(|a, b| {
+                        let cmp = if ord_field == "_key" {
+                            let ka = a.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            let kb = b.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            ka.cmp(kb)
+                        } else if ord_field == "_count" {
+                            let ca = a.get("doc_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let cb = b.get("doc_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                            ca.cmp(&cb)
+                        } else {
+                            let va = extract_bucket_metric(&Value::Object(a.clone()), ord_field)
+                                .unwrap_or(f64::NEG_INFINITY);
+                            let vb = extract_bucket_metric(&Value::Object(b.clone()), ord_field)
+                                .unwrap_or(f64::NEG_INFINITY);
+                            va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+                        };
+                        match ord_dir {
+                            SortOrder::Asc => cmp,
+                            SortOrder::Desc => cmp.reverse(),
+                        }
+                    });
+                } else {
+                    out_buckets.sort_by(|a, b| {
+                        let ca = a.get("doc_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let cb = b.get("doc_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        cb.cmp(&ca).then_with(|| {
+                            let ka = a.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            let kb = b.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            ka.cmp(kb)
+                        })
+                    });
+                }
+
+                out_buckets.truncate(*size);
+                if let Some((_, (_, first_sub))) = buckets.iter().next() {
                     apply_bucket_pipelines(&mut out_buckets, first_sub);
                 }
 
@@ -841,6 +1143,202 @@ impl AggState {
                 }
                 json!({ "values": Value::Object(out) })
             }
+            AggState::IpRange { defs, buckets } => {
+                let out: Vec<Value> = defs
+                    .iter()
+                    .zip(buckets.iter())
+                    .map(|(def, (cnt, sub))| {
+                        let key = def.key.clone().or_else(|| def.mask.clone()).unwrap_or_else(|| {
+                            format!(
+                                "{}-{}",
+                                def.from.as_deref().unwrap_or("*"),
+                                def.to.as_deref().unwrap_or("*")
+                            )
+                        });
+                        let mut m = Map::new();
+                        m.insert("key".into(), json!(key));
+                        if let Some(f) = &def.from {
+                            m.insert("from".into(), json!(f));
+                        }
+                        if let Some(t) = &def.to {
+                            m.insert("to".into(), json!(t));
+                        }
+                        m.insert("doc_count".into(), json!(cnt));
+                        for (sn, sv) in sub {
+                            if !matches!(sv, AggState::Pipeline(_)) {
+                                m.insert(sn.clone(), sv.to_es_json());
+                            }
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                json!({ "buckets": out })
+            }
+            AggState::GeohashGrid { size, buckets } => {
+                let mut sorted: Vec<(&String, &(u64, BTreeMap<String, AggState>))> =
+                    buckets.iter().collect();
+                sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
+                let out: Vec<Value> = sorted
+                    .into_iter()
+                    .take(*size)
+                    .map(|(k, (cnt, sub))| {
+                        let mut m = Map::new();
+                        m.insert("key".into(), json!(k));
+                        m.insert("doc_count".into(), json!(cnt));
+                        for (sn, sv) in sub {
+                            if !matches!(sv, AggState::Pipeline(_)) {
+                                m.insert(sn.clone(), sv.to_es_json());
+                            }
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                json!({ "buckets": out })
+            }
+            AggState::SignificantTerms {
+                size,
+                fg_total,
+                bg_total,
+                buckets,
+            } => {
+                let fgt = (*fg_total).max(1) as f64;
+                let bgt = (*bg_total).max(1) as f64;
+                let mut scored: Vec<(f64, &String, u64, u64, &BTreeMap<String, AggState>)> = buckets
+                    .iter()
+                    .filter_map(|(k, (fg, bg, sub))| {
+                        let fg_rate = *fg as f64 / fgt;
+                        let bg_rate = (*bg).max(1) as f64 / bgt;
+                        let jlh = (fg_rate - bg_rate) * (fg_rate / bg_rate);
+                        if jlh > 0.0 {
+                            Some((jlh, k, *fg, *bg, sub))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                let out: Vec<Value> = scored
+                    .into_iter()
+                    .take(*size)
+                    .map(|(score, k, fg, bg, sub)| {
+                        let mut m = Map::new();
+                        m.insert("key".into(), json!(k));
+                        m.insert("doc_count".into(), json!(fg));
+                        m.insert("score".into(), json!(score));
+                        m.insert("bg_count".into(), json!(bg));
+                        for (sn, sv) in sub {
+                            if !matches!(sv, AggState::Pipeline(_)) {
+                                m.insert(sn.clone(), sv.to_es_json());
+                            }
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                json!({ "doc_count": fg_total, "bg_count": bg_total, "buckets": out })
+            }
+            AggState::GeoBounds {
+                top,
+                bottom,
+                left,
+                right,
+                count,
+            } => {
+                if *count == 0 {
+                    json!({})
+                } else {
+                    json!({
+                        "bounds": {
+                            "top_left": { "lat": top, "lon": left },
+                            "bottom_right": { "lat": bottom, "lon": right }
+                        }
+                    })
+                }
+            }
+            AggState::GeoCentroid {
+                sum_lat,
+                sum_lon,
+                count,
+            } => {
+                if *count == 0 {
+                    json!({ "count": 0 })
+                } else {
+                    json!({
+                        "location": {
+                            "lat": sum_lat / *count as f64,
+                            "lon": sum_lon / *count as f64
+                        },
+                        "count": count
+                    })
+                }
+            }
+            AggState::MedianAbsoluteDeviation { values } => {
+                if values.is_empty() {
+                    json!({ "value": Value::Null })
+                } else {
+                    let mut v = values.clone();
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let med = median_sorted(&v);
+                    let mut devs: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
+                    devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    json!({ "value": median_sorted(&devs) })
+                }
+            }
+            AggState::StringStats {
+                count,
+                min_len,
+                max_len,
+                sum_len,
+                char_counts,
+                total_chars,
+            } => {
+                if *count == 0 {
+                    json!({
+                        "count": 0,
+                        "min_length": Value::Null,
+                        "max_length": Value::Null,
+                        "avg_length": Value::Null,
+                        "entropy": 0.0
+                    })
+                } else {
+                    let tc = (*total_chars).max(1) as f64;
+                    let mut entropy = 0.0f64;
+                    let mut dist = Map::new();
+                    for (ch, &cnt) in char_counts {
+                        let p = cnt as f64 / tc;
+                        if p > 0.0 {
+                            entropy -= p * p.log2();
+                        }
+                        dist.insert(ch.to_string(), json!(p));
+                    }
+                    json!({
+                        "count": count,
+                        "min_length": min_len,
+                        "max_length": max_len,
+                        "avg_length": *sum_len as f64 / *count as f64,
+                        "entropy": entropy,
+                        "distribution": Value::Object(dist)
+                    })
+                }
+            }
+            AggState::TopMetrics { rows, .. } => {
+                let top: Vec<Value> = rows
+                    .iter()
+                    .map(|(_, sort_vals, metrics)| {
+                        json!({
+                            "sort": sort_vals,
+                            "metrics": Value::Object(metrics.clone())
+                        })
+                    })
+                    .collect();
+                json!({ "top": top })
+            }
+            AggState::ScriptedMetric { values } => {
+                if values.len() == 1 {
+                    json!({ "value": values[0] })
+                } else {
+                    json!({ "value": values })
+                }
+            }
             AggState::TopHits { total, hits, .. } => {
                 let hit_vals: Vec<Value> = hits
                     .iter()
@@ -884,17 +1382,60 @@ pub fn finalize_aggs_with_pipelines(states: &BTreeMap<String, AggState>) -> BTre
             PipelineAggSpec::AvgBucket { buckets_path } => (buckets_path.as_str(), "avg"),
             PipelineAggSpec::MinBucket { buckets_path } => (buckets_path.as_str(), "min"),
             PipelineAggSpec::MaxBucket { buckets_path } => (buckets_path.as_str(), "max"),
+            PipelineAggSpec::StatsBucket { buckets_path } => (buckets_path.as_str(), "stats"),
+            PipelineAggSpec::ExtendedStatsBucket { buckets_path } => {
+                (buckets_path.as_str(), "extended_stats")
+            }
+            PipelineAggSpec::PercentilesBucket {
+                buckets_path,
+                percents,
+            } => {
+                let vals = resolve_sibling_bucket_values(&out, buckets_path);
+                let mut d = QuantileDigest::new();
+                for v in vals {
+                    d.add(v);
+                }
+                let mut map = Map::new();
+                for &p in percents {
+                    map.insert(
+                        format!("{p:.1}"),
+                        d.percentile(p).map(|x| json!(x)).unwrap_or(Value::Null),
+                    );
+                }
+                out.insert(name.clone(), json!({ "values": Value::Object(map) }));
+                continue;
+            }
             _ => continue,
         };
         let vals = resolve_sibling_bucket_values(&out, path);
         let result = if vals.is_empty() {
-            json!({ "value": Value::Null })
+            if mode == "stats" || mode == "extended_stats" {
+                json!({ "count": 0, "min": Value::Null, "max": Value::Null, "avg": Value::Null, "sum": 0.0 })
+            } else {
+                json!({ "value": Value::Null })
+            }
         } else {
+            let sum: f64 = vals.iter().sum();
+            let count = vals.len();
+            let avg = sum / count as f64;
+            let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             match mode {
-                "sum" => json!({ "value": vals.iter().sum::<f64>() }),
-                "avg" => json!({ "value": vals.iter().sum::<f64>() / vals.len() as f64 }),
-                "min" => json!({ "value": vals.iter().copied().fold(f64::INFINITY, f64::min) }),
-                "max" => json!({ "value": vals.iter().copied().fold(f64::NEG_INFINITY, f64::max) }),
+                "sum" => json!({ "value": sum }),
+                "avg" => json!({ "value": avg }),
+                "min" => json!({ "value": min }),
+                "max" => json!({ "value": max }),
+                "stats" => json!({ "count": count, "min": min, "max": max, "avg": avg, "sum": sum }),
+                "extended_stats" => {
+                    let ssq: f64 = vals.iter().map(|v| v * v).sum();
+                    let var = ((ssq / count as f64) - avg * avg).max(0.0);
+                    let sd = var.sqrt();
+                    json!({
+                        "count": count, "min": min, "max": max, "avg": avg, "sum": sum,
+                        "sum_of_squares": ssq, "variance": var, "std_deviation": sd,
+                        "std_deviation_bounds": { "upper": avg + 2.0 * sd, "lower": avg - 2.0 * sd }
+                    })
+                }
                 _ => json!({ "value": Value::Null }),
             }
         };
@@ -936,7 +1477,7 @@ fn apply_bucket_pipelines(
     buckets: &mut Vec<Map<String, Value>>,
     sub_specs: &BTreeMap<String, AggState>,
 ) {
-    // 1. cumulative_sum & derivative
+    // 1. cumulative_sum, derivative, serial_diff, moving_fn, bucket_script
     for (name, st) in sub_specs {
         match st {
             AggState::Pipeline(PipelineAggSpec::CumulativeSum { buckets_path }) => {
@@ -956,6 +1497,61 @@ fn apply_bucket_pipelines(
                         b.insert(name.clone(), json!({ "value": c - p }));
                     }
                     prev = cur;
+                }
+            }
+            AggState::Pipeline(PipelineAggSpec::SerialDiff { buckets_path, lag }) => {
+                let series: Vec<Option<f64>> = buckets
+                    .iter()
+                    .map(|b| extract_bucket_metric(&Value::Object(b.clone()), buckets_path))
+                    .collect();
+                for (i, b) in buckets.iter_mut().enumerate() {
+                    if i >= *lag {
+                        if let (Some(cur), Some(prev)) = (series[i], series[i - *lag]) {
+                            b.insert(name.clone(), json!({ "value": cur - prev }));
+                        }
+                    }
+                }
+            }
+            AggState::Pipeline(PipelineAggSpec::MovingFn {
+                buckets_path,
+                window,
+                ..
+            }) => {
+                let series: Vec<Option<f64>> = buckets
+                    .iter()
+                    .map(|b| extract_bucket_metric(&Value::Object(b.clone()), buckets_path))
+                    .collect();
+                for (i, b) in buckets.iter_mut().enumerate() {
+                    let start = i.saturating_sub(*window);
+                    let vals: Vec<f64> = series[start..i].iter().filter_map(|v| *v).collect();
+                    let val = if vals.is_empty() {
+                        series[i].unwrap_or(0.0)
+                    } else {
+                        vals.iter().sum::<f64>() / vals.len() as f64
+                    };
+                    b.insert(name.clone(), json!({ "value": val }));
+                }
+            }
+            AggState::Pipeline(PipelineAggSpec::BucketScript {
+                buckets_path,
+                script,
+            }) => {
+                for b in buckets.iter_mut() {
+                    let mut params = script.params.clone();
+                    let b_val = Value::Object(b.clone());
+                    let mut all_present = true;
+                    for (var, path) in buckets_path {
+                        if let Some(num) = extract_bucket_metric(&b_val, path) {
+                            params.insert(var.clone(), json!(num));
+                        } else {
+                            all_present = false;
+                        }
+                    }
+                    if all_present {
+                        if let Ok(num) = eval_numeric_expr(&script.source, &b_val, &params) {
+                            b.insert(name.clone(), json!({ "value": num }));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1087,19 +1683,24 @@ where
     F: Fn(&crate::dsl::QueryNode, &SegmentReader, &IndexMapping, i64) -> RoaringBitmap,
 {
     let mut results = BTreeMap::new();
-    if matched_docs.is_empty() {
+    let has_global = specs.values().any(|s| matches!(s, AggSpec::Global { .. }));
+    if matched_docs.is_empty() && !has_global {
         return empty_agg_map(specs);
     }
     for (name, spec) in specs {
-        let state = eval_single_agg(
-            index_name,
-            spec,
-            seg,
-            matched_docs,
-            mapping,
-            now_ms,
-            eval_filter,
-        );
+        let state = if matched_docs.is_empty() && !matches!(spec, AggSpec::Global { .. }) {
+            AggState::empty_from_spec(spec)
+        } else {
+            eval_single_agg(
+                index_name,
+                spec,
+                seg,
+                matched_docs,
+                mapping,
+                now_ms,
+                eval_filter,
+            )
+        };
         results.insert(name.clone(), state);
     }
     results
@@ -1122,11 +1723,33 @@ where
         AggSpec::Terms {
             field,
             size,
+            order,
+            include,
+            exclude,
+            missing,
             sub_aggs,
         } => {
+            let eff_field = mapping.resolve_alias(field);
+            let inc_re = include.as_deref().and_then(|p| Regex::new(p).ok());
+            let exc_re = exclude.as_deref().and_then(|p| Regex::new(p).ok());
+            let key_allowed = |k: &str| -> bool {
+                if let Some(ref re) = inc_re {
+                    if !re.is_match(k) {
+                        return false;
+                    }
+                }
+                if let Some(ref re) = exc_re {
+                    if re.is_match(k) {
+                        return false;
+                    }
+                }
+                true
+            };
+
             let has_non_pipe_subs = sub_aggs.values().any(|s| !matches!(s, AggSpec::Pipeline(_)));
-            if let Some(kw_col) = seg.keyword_column(field) {
-                if !has_non_pipe_subs {
+            if let Some(kw_col) = seg.keyword_column(eff_field) {
+                let mut missing_docs = Vec::new();
+                if !has_non_pipe_subs && missing.is_none() {
                     let mut counts = vec![0u64; kw_col.dict_count];
                     for batch in docs.chunks(BATCH_SIZE) {
                         for &doc_id in batch {
@@ -1138,26 +1761,36 @@ where
                     let mut buckets = HashMap::new();
                     for (ord, cnt) in counts.into_iter().enumerate() {
                         if cnt > 0 {
-                            buckets.insert(
-                                kw_col.dict_str(ord as u32).to_string(),
-                                (cnt, empty_agg_map(sub_aggs)),
-                            );
+                            let k = kw_col.dict_str(ord as u32);
+                            if key_allowed(k) {
+                                buckets.insert(k.to_string(), (cnt, empty_agg_map(sub_aggs)));
+                            }
                         }
                     }
                     return AggState::Terms {
                         size: *size,
+                        order: order.clone(),
                         buckets,
                     };
                 } else {
                     let mut ord_docs: Vec<Vec<DocId>> = vec![Vec::new(); kw_col.dict_count];
                     for &doc_id in docs {
+                        let mut hit = false;
                         kw_col.for_each_ord(doc_id, |ord| {
+                            hit = true;
                             ord_docs[ord as usize].push(doc_id);
                         });
+                        if !hit && missing.is_some() {
+                            missing_docs.push(doc_id);
+                        }
                     }
                     let mut buckets = HashMap::new();
                     for (ord, dlist) in ord_docs.into_iter().enumerate() {
                         if !dlist.is_empty() {
+                            let k = kw_col.dict_str(ord as u32);
+                            if !key_allowed(k) {
+                                continue;
+                            }
                             let cnt = dlist.len() as u64;
                             let sub = execute_segment_aggs(
                                 index_name,
@@ -1168,25 +1801,51 @@ where
                                 now_ms,
                                 eval_filter,
                             );
-                            buckets.insert(kw_col.dict_str(ord as u32).to_string(), (cnt, sub));
+                            buckets.insert(k.to_string(), (cnt, sub));
+                        }
+                    }
+                    if let Some(miss_key) = missing {
+                        if !missing_docs.is_empty() && key_allowed(miss_key) {
+                            let cnt = missing_docs.len() as u64;
+                            let sub = execute_segment_aggs(
+                                index_name,
+                                sub_aggs,
+                                seg,
+                                &missing_docs,
+                                mapping,
+                                now_ms,
+                                eval_filter,
+                            );
+                            buckets.insert(miss_key.clone(), (cnt, sub));
                         }
                     }
                     return AggState::Terms {
                         size: *size,
+                        order: order.clone(),
                         buckets,
                     };
                 }
             }
 
-            if let Some(i_col) = seg.i64_column(field) {
+            if let Some(i_col) = seg.i64_column(eff_field) {
                 let mut grouped: HashMap<i64, Vec<DocId>> = HashMap::new();
+                let mut missing_docs = Vec::new();
                 for &doc_id in docs {
+                    let mut hit = false;
                     i_col.for_each_value(doc_id, |v| {
+                        hit = true;
                         grouped.entry(v).or_default().push(doc_id);
                     });
+                    if !hit && missing.is_some() {
+                        missing_docs.push(doc_id);
+                    }
                 }
                 let mut buckets = HashMap::with_capacity(grouped.len());
                 for (k, dlist) in grouped {
+                    let ks = k.to_string();
+                    if !key_allowed(&ks) {
+                        continue;
+                    }
                     let cnt = dlist.len() as u64;
                     let sub = execute_segment_aggs(
                         index_name,
@@ -1197,15 +1856,31 @@ where
                         now_ms,
                         eval_filter,
                     );
-                    buckets.insert(k.to_string(), (cnt, sub));
+                    buckets.insert(ks, (cnt, sub));
+                }
+                if let Some(miss_key) = missing {
+                    if !missing_docs.is_empty() {
+                        let cnt = missing_docs.len() as u64;
+                        let sub = execute_segment_aggs(
+                            index_name,
+                            sub_aggs,
+                            seg,
+                            &missing_docs,
+                            mapping,
+                            now_ms,
+                            eval_filter,
+                        );
+                        buckets.insert(miss_key.clone(), (cnt, sub));
+                    }
                 }
                 return AggState::Terms {
                     size: *size,
+                    order: order.clone(),
                     buckets,
                 };
             }
 
-            if let Some(b_col) = seg.bool_column(field) {
+            if let Some(b_col) = seg.bool_column(eff_field) {
                 let mut t_docs = Vec::new();
                 let mut f_docs = Vec::new();
                 for &doc_id in docs {
@@ -1219,7 +1894,7 @@ where
                 }
                 let mut buckets = HashMap::new();
                 for (label, dlist) in [("true", t_docs), ("false", f_docs)] {
-                    if !dlist.is_empty() {
+                    if !dlist.is_empty() && key_allowed(label) {
                         let cnt = dlist.len() as u64;
                         let sub = execute_segment_aggs(
                             index_name,
@@ -1235,13 +1910,30 @@ where
                 }
                 return AggState::Terms {
                     size: *size,
+                    order: order.clone(),
                     buckets,
                 };
             }
 
+            let mut buckets = HashMap::new();
+            if let Some(miss_key) = missing {
+                if !docs.is_empty() {
+                    let sub = execute_segment_aggs(
+                        index_name,
+                        sub_aggs,
+                        seg,
+                        docs,
+                        mapping,
+                        now_ms,
+                        eval_filter,
+                    );
+                    buckets.insert(miss_key.clone(), (docs.len() as u64, sub));
+                }
+            }
             AggState::Terms {
                 size: *size,
-                buckets: HashMap::new(),
+                order: order.clone(),
+                buckets,
             }
         }
         AggSpec::MultiTerms {
@@ -1662,6 +2354,454 @@ where
                 digest,
             }
         }
+        AggSpec::IpRange {
+            field,
+            ranges,
+            sub_aggs,
+        } => {
+            let mut per_range: Vec<Vec<DocId>> = vec![Vec::new(); ranges.len()];
+            if let Some(kw) = seg.keyword_column(field) {
+                for &d in docs {
+                    kw.for_each_ord(d, |ord| {
+                        let ip_s = kw.dict_str(ord);
+                        let ip_u = parse_ipv4_u32(ip_s);
+                        for (idx, r) in ranges.iter().enumerate() {
+                            let matched = if let Some(mask) = &r.mask {
+                                ip_in_cidr(ip_s, mask)
+                            } else if let Some(val) = ip_u {
+                                let lo_ok = r
+                                    .from
+                                    .as_deref()
+                                    .and_then(parse_ipv4_u32)
+                                    .map(|f| val >= f)
+                                    .unwrap_or(true);
+                                let hi_ok = r
+                                    .to
+                                    .as_deref()
+                                    .and_then(parse_ipv4_u32)
+                                    .map(|t| val < t)
+                                    .unwrap_or(true);
+                                lo_ok && hi_ok
+                            } else {
+                                false
+                            };
+                            if matched {
+                                per_range[idx].push(d);
+                            }
+                        }
+                    });
+                }
+            }
+            let buckets = per_range
+                .into_iter()
+                .map(|dlist| {
+                    let cnt = dlist.len() as u64;
+                    let sub = if dlist.is_empty() {
+                        empty_agg_map(sub_aggs)
+                    } else {
+                        execute_segment_aggs(
+                            index_name,
+                            sub_aggs,
+                            seg,
+                            &dlist,
+                            mapping,
+                            now_ms,
+                            eval_filter,
+                        )
+                    };
+                    (cnt, sub)
+                })
+                .collect();
+            AggState::IpRange {
+                defs: ranges.clone(),
+                buckets,
+            }
+        }
+        AggSpec::GeoDistance {
+            field,
+            origin,
+            unit,
+            ranges,
+            sub_aggs,
+        } => {
+            let unit_div = match unit.to_ascii_lowercase().as_str() {
+                "km" | "kilometers" => 1_000.0,
+                "mi" | "miles" => 1_609.344,
+                _ => 1.0,
+            };
+            let mut per_range: Vec<Vec<DocId>> = vec![Vec::new(); ranges.len()];
+            let lat_col = seg.f64_column(&format!("{field}.__lat"));
+            let lon_col = seg.f64_column(&format!("{field}.__lon"));
+            if let (Some(lats), Some(lons)) = (lat_col, lon_col) {
+                for &d in docs {
+                    if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
+                        if let Ok(pt) = GeoPoint::new(lat, lon) {
+                            let dist = origin.distance_meters(pt) / unit_div;
+                            for (idx, r) in ranges.iter().enumerate() {
+                                let lo_ok = r.from.map(|f| dist >= f).unwrap_or(true);
+                                let hi_ok = r.to.map(|t| dist < t).unwrap_or(true);
+                                if lo_ok && hi_ok {
+                                    per_range[idx].push(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let buckets = per_range
+                .into_iter()
+                .map(|dlist| {
+                    let cnt = dlist.len() as u64;
+                    let sub = if dlist.is_empty() {
+                        empty_agg_map(sub_aggs)
+                    } else {
+                        execute_segment_aggs(
+                            index_name,
+                            sub_aggs,
+                            seg,
+                            &dlist,
+                            mapping,
+                            now_ms,
+                            eval_filter,
+                        )
+                    };
+                    (cnt, sub)
+                })
+                .collect();
+            AggState::Range {
+                is_date: false,
+                defs: ranges.clone(),
+                buckets,
+            }
+        }
+        AggSpec::GeohashGrid {
+            field,
+            precision,
+            size,
+            sub_aggs,
+        } => {
+            let mut grouped: HashMap<String, Vec<DocId>> = HashMap::new();
+            let lat_col = seg.f64_column(&format!("{field}.__lat"));
+            let lon_col = seg.f64_column(&format!("{field}.__lon"));
+            if let (Some(lats), Some(lons)) = (lat_col, lon_col) {
+                for &d in docs {
+                    if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
+                        if let Ok(pt) = GeoPoint::new(lat, lon) {
+                            grouped.entry(pt.geohash(*precision)).or_default().push(d);
+                        }
+                    }
+                }
+            }
+            let mut buckets = HashMap::new();
+            for (gh, dlist) in grouped {
+                let cnt = dlist.len() as u64;
+                let sub = execute_segment_aggs(
+                    index_name,
+                    sub_aggs,
+                    seg,
+                    &dlist,
+                    mapping,
+                    now_ms,
+                    eval_filter,
+                );
+                buckets.insert(gh, (cnt, sub));
+            }
+            AggState::GeohashGrid {
+                size: *size,
+                buckets,
+            }
+        }
+        AggSpec::Global { sub_aggs } => {
+            let del = seg.deleted_bitmap_clone();
+            let all_live: Vec<DocId> = (0..seg.doc_count).filter(|d| !del.contains(*d)).collect();
+            let doc_count = all_live.len() as u64;
+            let sub = if all_live.is_empty() {
+                empty_agg_map(sub_aggs)
+            } else {
+                execute_segment_aggs(
+                    index_name,
+                    sub_aggs,
+                    seg,
+                    &all_live,
+                    mapping,
+                    now_ms,
+                    eval_filter,
+                )
+            };
+            AggState::Filter {
+                doc_count,
+                sub_aggs: sub,
+            }
+        }
+        AggSpec::Nested { path, sub_aggs } => {
+            let mut nested_count = 0u64;
+            let mut with_nested = Vec::new();
+            for &d in docs {
+                if let Ok(bytes) = seg.doc_source_bytes(d) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(arr) =
+                            rs_schema::get_dotted(&val, path).and_then(|v| v.as_array())
+                        {
+                            if !arr.is_empty() {
+                                nested_count += arr.len() as u64;
+                                with_nested.push(d);
+                            }
+                        }
+                    }
+                }
+            }
+            let sub = if with_nested.is_empty() {
+                empty_agg_map(sub_aggs)
+            } else {
+                execute_segment_aggs(
+                    index_name,
+                    sub_aggs,
+                    seg,
+                    &with_nested,
+                    mapping,
+                    now_ms,
+                    eval_filter,
+                )
+            };
+            AggState::Filter {
+                doc_count: nested_count,
+                sub_aggs: sub,
+            }
+        }
+        AggSpec::ReverseNested { sub_aggs } => {
+            let doc_count = docs.len() as u64;
+            let sub = execute_segment_aggs(
+                index_name,
+                sub_aggs,
+                seg,
+                docs,
+                mapping,
+                now_ms,
+                eval_filter,
+            );
+            AggState::Filter {
+                doc_count,
+                sub_aggs: sub,
+            }
+        }
+        AggSpec::SignificantTerms {
+            field,
+            size,
+            sub_aggs,
+        } => {
+            let del = seg.deleted_bitmap_clone();
+            let bg_total = seg.doc_count.saturating_sub(del.len() as u32) as u64;
+            let fg_total = docs.len() as u64;
+            let mut buckets = HashMap::new();
+            if let Some(kw) = seg.keyword_column(field) {
+                let mut bg_counts = vec![0u64; kw.dict_count];
+                for d in 0..seg.doc_count {
+                    if !del.contains(d) {
+                        kw.for_each_ord(d, |o| bg_counts[o as usize] += 1);
+                    }
+                }
+                let mut fg_docs: Vec<Vec<DocId>> = vec![Vec::new(); kw.dict_count];
+                for &d in docs {
+                    kw.for_each_ord(d, |o| fg_docs[o as usize].push(d));
+                }
+                for (ord, dlist) in fg_docs.into_iter().enumerate() {
+                    if !dlist.is_empty() {
+                        let fg = dlist.len() as u64;
+                        let bg = bg_counts[ord];
+                        let sub = execute_segment_aggs(
+                            index_name,
+                            sub_aggs,
+                            seg,
+                            &dlist,
+                            mapping,
+                            now_ms,
+                            eval_filter,
+                        );
+                        buckets.insert(kw.dict_str(ord as u32).to_string(), (fg, bg, sub));
+                    }
+                }
+            }
+            AggState::SignificantTerms {
+                size: *size,
+                fg_total,
+                bg_total,
+                buckets,
+            }
+        }
+        AggSpec::Sampler {
+            shard_size,
+            sub_aggs,
+        } => {
+            let sampled = &docs[..docs.len().min(*shard_size)];
+            let sub = execute_segment_aggs(
+                index_name,
+                sub_aggs,
+                seg,
+                sampled,
+                mapping,
+                now_ms,
+                eval_filter,
+            );
+            AggState::Filter {
+                doc_count: sampled.len() as u64,
+                sub_aggs: sub,
+            }
+        }
+        AggSpec::GeoBounds { field } => {
+            let mut top = f64::NEG_INFINITY;
+            let mut bottom = f64::INFINITY;
+            let mut left = f64::INFINITY;
+            let mut right = f64::NEG_INFINITY;
+            let mut count = 0u64;
+            if let (Some(lats), Some(lons)) = (
+                seg.f64_column(&format!("{field}.__lat")),
+                seg.f64_column(&format!("{field}.__lon")),
+            ) {
+                for &d in docs {
+                    if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
+                        count += 1;
+                        if lat > top { top = lat; }
+                        if lat < bottom { bottom = lat; }
+                        if lon < left { left = lon; }
+                        if lon > right { right = lon; }
+                    }
+                }
+            }
+            AggState::GeoBounds {
+                top,
+                bottom,
+                left,
+                right,
+                count,
+            }
+        }
+        AggSpec::GeoCentroid { field } => {
+            let mut sum_lat = 0.0;
+            let mut sum_lon = 0.0;
+            let mut count = 0u64;
+            if let (Some(lats), Some(lons)) = (
+                seg.f64_column(&format!("{field}.__lat")),
+                seg.f64_column(&format!("{field}.__lon")),
+            ) {
+                for &d in docs {
+                    if let (Some(lat), Some(lon)) = (lats.get_first(d), lons.get_first(d)) {
+                        sum_lat += lat;
+                        sum_lon += lon;
+                        count += 1;
+                    }
+                }
+            }
+            AggState::GeoCentroid {
+                sum_lat,
+                sum_lon,
+                count,
+            }
+        }
+        AggSpec::MedianAbsoluteDeviation { field } => {
+            let mut vals = Vec::new();
+            for_each_numeric(seg, field, docs, |_, v| {
+                if vals.len() < 100_000 {
+                    vals.push(v);
+                }
+            });
+            AggState::MedianAbsoluteDeviation { values: vals }
+        }
+        AggSpec::StringStats { field } => {
+            let mut count = 0u64;
+            let mut min_len = usize::MAX;
+            let mut max_len = 0usize;
+            let mut sum_len = 0usize;
+            let mut char_counts: BTreeMap<char, u64> = BTreeMap::new();
+            let mut total_chars = 0u64;
+            if let Some(kw) = seg.keyword_column(field) {
+                for &d in docs {
+                    kw.for_each_ord(d, |ord| {
+                        let s = kw.dict_str(ord);
+                        let clen = s.chars().count();
+                        count += 1;
+                        if clen < min_len { min_len = clen; }
+                        if clen > max_len { max_len = clen; }
+                        sum_len += clen;
+                        for ch in s.chars() {
+                            *char_counts.entry(ch).or_insert(0) += 1;
+                            total_chars += 1;
+                        }
+                    });
+                }
+            }
+            AggState::StringStats {
+                count,
+                min_len,
+                max_len,
+                sum_len,
+                char_counts,
+                total_chars,
+            }
+        }
+        AggSpec::TopMetrics {
+            size,
+            sort,
+            metrics,
+        } => {
+            let sort_field = sort.first().map(|s| s.field.as_str());
+            let desc = sort
+                .first()
+                .map(|s| s.order == SortOrder::Desc)
+                .unwrap_or(true);
+            let mut scored: Vec<(f64, DocId)> = docs
+                .iter()
+                .map(|&d| {
+                    let k = match sort_field {
+                        Some(f) if f != "_score" && f != "_doc" => {
+                            read_numeric_first(seg, f, d).unwrap_or(0.0)
+                        }
+                        _ => d as f64,
+                    };
+                    (k, d)
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                let o = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+                if desc { o.reverse() } else { o }
+            });
+            scored.truncate(*size);
+            let rows = scored
+                .into_iter()
+                .map(|(sc, d)| {
+                    let mut m = Map::new();
+                    for mf in metrics {
+                        if let Some(num) = read_numeric_first(seg, mf, d) {
+                            m.insert(mf.clone(), json!(num));
+                        } else if let Some(sv) = read_column_string_val(seg, mf, d) {
+                            m.insert(mf.clone(), json!(sv));
+                        } else {
+                            m.insert(mf.clone(), Value::Null);
+                        }
+                    }
+                    (sc, vec![json!(sc)], m)
+                })
+                .collect();
+            AggState::TopMetrics {
+                size: *size,
+                sort: sort.clone(),
+                rows,
+            }
+        }
+        AggSpec::ScriptedMetric { map_script, .. } => {
+            let mut vals = Vec::new();
+            for &d in docs {
+                if let Ok(bytes) = seg.doc_source_bytes(d) {
+                    if let Ok(doc_v) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Ok(res) = eval_script_value(map_script, &doc_v) {
+                            if !res.is_null() {
+                                vals.push(res);
+                            }
+                        }
+                    }
+                }
+            }
+            AggState::ScriptedMetric { values: vals }
+        }
         AggSpec::TopHits { size, sort } => {
             let sort_field = sort.first().map(|s| s.field.as_str());
             let desc = sort
@@ -1833,5 +2973,17 @@ fn compute_numeric_metric(
         sum_of_squares,
         min,
         max,
+    }
+}
+
+fn median_sorted(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
     }
 }

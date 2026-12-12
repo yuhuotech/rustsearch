@@ -45,6 +45,13 @@ pub struct NodeConfig {
     pub bootstrap_password: Option<String>,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
+    /// Optional inter-node transport TLS / mTLS certificate, key, and CA bundle (port 9300).
+    #[serde(default)]
+    pub transport_tls_cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub transport_tls_key_path: Option<PathBuf>,
+    #[serde(default)]
+    pub transport_tls_ca_path: Option<PathBuf>,
 }
 
 impl Default for NodeConfig {
@@ -85,6 +92,9 @@ impl Default for NodeConfig {
             bootstrap_password: None,
             tls_cert_path: None,
             tls_key_path: None,
+            transport_tls_cert_path: None,
+            transport_tls_key_path: None,
+            transport_tls_ca_path: None,
         }
     }
 }

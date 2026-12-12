@@ -284,6 +284,44 @@ impl ColdSegmentCache {
         }))
     }
 
+    /// Synchronous cache lookup/fetch helper for `ObjectStoreBackend::Fs` (avoids nested runtime blocking).
+    pub fn fetch_or_get_fs_sync(&self, root: &std::path::Path, key: &str) -> Result<PathBuf> {
+        {
+            let mut st = self.state.lock();
+            if let Some(p) = st.entries.get(key).cloned() {
+                if p.exists() {
+                    st.hits += 1;
+                    return Ok(p);
+                }
+            }
+            st.misses += 1;
+        }
+        let data = std::fs::read(root.join(key))?;
+        self.insert_cached_bytes(key, &data)
+    }
+
+    fn insert_cached_bytes(&self, key: &str, data: &[u8]) -> Result<PathBuf> {
+        let sz = data.len() as u64;
+        let safe_name = key.replace('/', "_");
+        let local_path = self.cache_dir.join(safe_name);
+        std::fs::write(&local_path, data)?;
+
+        let mut st = self.state.lock();
+        while st.used_bytes + sz > self.max_bytes {
+            let Some((old_k, old_sz)) = st.order.pop_front() else {
+                break;
+            };
+            if let Some(old_p) = st.entries.remove(&old_k) {
+                let _ = std::fs::remove_file(old_p);
+            }
+            st.used_bytes = st.used_bytes.saturating_sub(old_sz);
+        }
+        st.used_bytes += sz;
+        st.order.push_back((key.to_string(), sz));
+        st.entries.insert(key.to_string(), local_path.clone());
+        Ok(local_path)
+    }
+
     /// Fetches a cold object (or byte range) from `ObjectStore`, caching locally up to `max_bytes`.
     pub async fn fetch_or_get(
         &self,
@@ -302,25 +340,7 @@ impl ColdSegmentCache {
         }
 
         let data = store.get(key).await?;
-        let sz = data.len() as u64;
-        let safe_name = key.replace('/', "_");
-        let local_path = self.cache_dir.join(safe_name);
-        std::fs::write(&local_path, &data)?;
-
-        let mut st = self.state.lock();
-        while st.used_bytes + sz > self.max_bytes {
-            let Some((old_k, old_sz)) = st.order.pop_front() else {
-                break;
-            };
-            if let Some(old_p) = st.entries.remove(&old_k) {
-                let _ = std::fs::remove_file(old_p);
-            }
-            st.used_bytes = st.used_bytes.saturating_sub(old_sz);
-        }
-        st.used_bytes += sz;
-        st.order.push_back((key.to_string(), sz));
-        st.entries.insert(key.to_string(), local_path.clone());
-        Ok(local_path)
+        self.insert_cached_bytes(key, &data)
     }
 
     pub fn stats(&self) -> ColdCacheStats {
@@ -333,6 +353,77 @@ impl ColdSegmentCache {
             misses: st.misses,
         }
     }
+}
+
+/// Transparent cold-tier segment fetcher bridging `rs-storage::Shard` with `ObjectStore` + `ColdSegmentCache`.
+pub struct ColdStoreFetcher {
+    store: ObjectStore,
+    cache: Arc<ColdSegmentCache>,
+    rt: tokio::runtime::Handle,
+}
+
+impl ColdStoreFetcher {
+    pub fn new(store: ObjectStore, cache: Arc<ColdSegmentCache>, rt: tokio::runtime::Handle) -> Arc<Self> {
+        Arc::new(Self { store, cache, rt })
+    }
+}
+
+impl rs_storage::ColdSegmentFetcher for ColdStoreFetcher {
+    fn fetch_segment(&self, object_key: &str) -> Result<Vec<u8>> {
+        match &self.store.backend {
+            ObjectStoreBackend::Fs { root } => {
+                let p = self.cache.fetch_or_get_fs_sync(root, object_key)?;
+                std::fs::read(&p).map_err(RsError::from)
+            }
+            ObjectStoreBackend::S3 { .. } => {
+                let p = if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::task::block_in_place(|| {
+                        self.rt.block_on(self.cache.fetch_or_get(&self.store, object_key))
+                    })?
+                } else {
+                    self.rt.block_on(self.cache.fetch_or_get(&self.store, object_key))?
+                };
+                std::fs::read(&p).map_err(RsError::from)
+            }
+        }
+    }
+}
+
+/// Archives immutable local `.rseg` segments of a shard into Cold Object Storage AND offloads them
+/// from local hot disk (`Shard::offload_segment_to_cold`), keeping them 100% transparently searchable!
+pub async fn archive_and_offload_shard_segments(
+    store: &ObjectStore,
+    index_name: &str,
+    shard: &Arc<rs_storage::Shard>,
+) -> Result<usize> {
+    let _ = shard.refresh();
+    let segments = shard.segments_snapshot();
+    let mut offloaded = 0usize;
+    for seg in segments.iter() {
+        if seg
+            .is_cold_archived
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            continue;
+        }
+        if !seg.path.exists() {
+            continue;
+        }
+        let raw = std::fs::read(&seg.path)?;
+        let key = format!(
+            "cold/{index_name}/shard_{}/seg_{:016x}.rseg",
+            shard.shard_id, seg.segment_id
+        );
+        store.put(&key, raw).await?;
+        let zm_key = format!(
+            "cold/{index_name}/shard_{}/seg_{:016x}.zonemap.json",
+            shard.shard_id, seg.segment_id
+        );
+        store.put(&zm_key, serde_json::to_vec(&seg.zonemap)?).await?;
+        shard.offload_segment_to_cold(seg.segment_id, key)?;
+        offloaded += 1;
+    }
+    Ok(offloaded)
 }
 
 /// Archives all immutable `.rseg` segments of a shard into Cold Object Storage, keeping local ZoneMap summaries.

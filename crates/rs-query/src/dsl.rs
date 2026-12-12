@@ -1,6 +1,9 @@
 use chrono::Utc;
 use rs_common::{Result, RsError};
-use rs_schema::{ScriptSpec, parse_date_math, parse_date_to_millis, parse_duration_ms};
+use rs_schema::{
+    GeoPoint, ScriptSpec, parse_date_math, parse_date_to_millis, parse_distance_meters,
+    parse_duration_ms,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -52,6 +55,75 @@ pub struct FieldValueFactor {
     pub factor: f64,
     pub modifier: String, // "none" | "log" | "log1p" | "sqrt" | "square" | "reciprocal"
     pub missing: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecaySpec {
+    pub kind: String, // "gauss" | "exp" | "linear"
+    pub field: String,
+    pub origin: f64,
+    pub scale: f64,
+    pub offset: f64,
+    pub decay: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoreFunction {
+    pub filter: Option<QueryNode>,
+    pub weight: Option<f32>,
+    pub field_value_factor: Option<FieldValueFactor>,
+    pub script_score: Option<ScriptSpec>,
+    pub decay: Option<DecaySpec>,
+    pub random_seed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InnerHitsSpec {
+    pub name: Option<String>,
+    pub size: usize,
+    pub sort: Vec<SortSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollapseSpec {
+    pub field: String,
+    #[serde(default)]
+    pub inner_hits: Vec<InnerHitsSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RescoreSpec {
+    pub window_size: usize,
+    pub rescore_query: QueryNode,
+    pub query_weight: f32,
+    pub rescore_query_weight: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeFieldDef {
+    pub field_type: String,
+    pub script: ScriptSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SuggestKind {
+    Term { field: String, size: usize },
+    Phrase { field: String, size: usize },
+    Completion { field: String, size: usize },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestSpec {
+    pub text: String,
+    pub kind: SuggestKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpRangeDef {
+    pub key: Option<String>,
+    pub mask: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,11 +208,30 @@ pub enum QueryNode {
         analyzer: Option<String>,
         boost: f32,
     },
+    MatchPhrasePrefix {
+        field: String,
+        query: String,
+        slop: u32,
+        max_expansions: usize,
+        analyzer: Option<String>,
+        boost: f32,
+    },
+    MatchBoolPrefix {
+        field: String,
+        query: String,
+        operator: MatchOperator,
+        analyzer: Option<String>,
+        boost: f32,
+    },
     MultiMatch {
         query: String,
         fields: Vec<(String, f32)>,
         operator: MatchOperator,
         is_phrase: bool,
+        #[serde(default)]
+        match_type: String,
+        #[serde(default)]
+        tie_breaker: f32,
         boost: f32,
     },
     QueryString {
@@ -177,11 +268,96 @@ pub enum QueryNode {
         field_value_factor: Option<FieldValueFactor>,
         script_score: Option<ScriptSpec>,
         weight: Option<f32>,
+        #[serde(default)]
+        functions: Vec<ScoreFunction>,
+        #[serde(default)]
+        score_mode: String,
         boost_mode: String, // "multiply" | "replace" | "sum" | "avg" | "max" | "min"
     },
     Nested {
         path: String,
         query: Box<QueryNode>,
+        #[serde(default)]
+        inner_hits: Option<InnerHitsSpec>,
+        boost: f32,
+    },
+    Script {
+        script: ScriptSpec,
+    },
+    TermsSet {
+        field: String,
+        terms: Vec<Value>,
+        minimum_should_match_field: Option<String>,
+        minimum_should_match_script: Option<ScriptSpec>,
+        boost: f32,
+    },
+    GeoDistance {
+        field: String,
+        origin: GeoPoint,
+        distance_m: f64,
+        boost: f32,
+    },
+    GeoBoundingBox {
+        field: String,
+        top_left: GeoPoint,
+        bottom_right: GeoPoint,
+        boost: f32,
+    },
+    GeoPolygon {
+        field: String,
+        points: Vec<GeoPoint>,
+        boost: f32,
+    },
+    GeoShape {
+        field: String,
+        top_left: Option<GeoPoint>,
+        bottom_right: Option<GeoPoint>,
+        polygon: Vec<GeoPoint>,
+        relation: String,
+        boost: f32,
+    },
+    SpanNear {
+        field: String,
+        terms: Vec<String>,
+        slop: u32,
+        in_order: bool,
+        boost: f32,
+    },
+    MoreLikeThis {
+        fields: Vec<String>,
+        like_texts: Vec<String>,
+        min_term_freq: usize,
+        boost: f32,
+    },
+    HasChild {
+        child_type: String,
+        query: Box<QueryNode>,
+        boost: f32,
+    },
+    HasParent {
+        parent_type: String,
+        query: Box<QueryNode>,
+        boost: f32,
+    },
+    ParentId {
+        child_type: String,
+        id: String,
+        boost: f32,
+    },
+    Pinned {
+        organic: Box<QueryNode>,
+        ids: Vec<String>,
+        boost: f32,
+    },
+    Percolate {
+        field: String,
+        document: Value,
+        boost: f32,
+    },
+    RankFeature {
+        field: String,
+        saturation_pivot: Option<f64>,
+        log_scaling: Option<f64>,
         boost: f32,
     },
     Knn(KnnRequest),
@@ -215,6 +391,16 @@ pub struct HighlightSpec {
     pub pre_tag: String,
     pub post_tag: String,
     pub fragment_size: usize,
+    #[serde(default = "default_num_frags")]
+    pub number_of_fragments: usize,
+    #[serde(default)]
+    pub no_match_size: usize,
+    #[serde(default)]
+    pub highlight_query: Option<Box<QueryNode>>,
+}
+
+fn default_num_frags() -> usize {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +428,10 @@ pub enum PipelineAggSpec {
         buckets_path: BTreeMap<String, String>,
         script: ScriptSpec,
     },
+    BucketScript {
+        buckets_path: BTreeMap<String, String>,
+        script: ScriptSpec,
+    },
     SumBucket {
         buckets_path: String,
     },
@@ -254,11 +444,30 @@ pub enum PipelineAggSpec {
     MaxBucket {
         buckets_path: String,
     },
+    StatsBucket {
+        buckets_path: String,
+    },
+    ExtendedStatsBucket {
+        buckets_path: String,
+    },
+    PercentilesBucket {
+        buckets_path: String,
+        percents: Vec<f64>,
+    },
     CumulativeSum {
         buckets_path: String,
     },
     Derivative {
         buckets_path: String,
+    },
+    SerialDiff {
+        buckets_path: String,
+        lag: usize,
+    },
+    MovingFn {
+        buckets_path: String,
+        window: usize,
+        script: Option<String>,
     },
 }
 
@@ -267,6 +476,14 @@ pub enum AggSpec {
     Terms {
         field: String,
         size: usize,
+        #[serde(default)]
+        order: Option<(String, SortOrder)>,
+        #[serde(default)]
+        include: Option<String>,
+        #[serde(default)]
+        exclude: Option<String>,
+        #[serde(default)]
+        missing: Option<String>,
         sub_aggs: BTreeMap<String, AggSpec>,
     },
     MultiTerms {
@@ -299,6 +516,43 @@ pub enum AggSpec {
     DateRange {
         field: String,
         ranges: Vec<AggRangeDef>,
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    IpRange {
+        field: String,
+        ranges: Vec<IpRangeDef>,
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    GeoDistance {
+        field: String,
+        origin: GeoPoint,
+        unit: String,
+        ranges: Vec<AggRangeDef>,
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    GeohashGrid {
+        field: String,
+        precision: usize,
+        size: usize,
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    Global {
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    Nested {
+        path: String,
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    ReverseNested {
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    SignificantTerms {
+        field: String,
+        size: usize,
+        sub_aggs: BTreeMap<String, AggSpec>,
+    },
+    Sampler {
+        shard_size: usize,
         sub_aggs: BTreeMap<String, AggSpec>,
     },
     Filter {
@@ -355,9 +609,32 @@ pub enum AggSpec {
         value_field: String,
         weight_field: String,
     },
+    MedianAbsoluteDeviation {
+        field: String,
+    },
+    StringStats {
+        field: String,
+    },
+    GeoBounds {
+        field: String,
+    },
+    GeoCentroid {
+        field: String,
+    },
     TopHits {
         size: usize,
         sort: Vec<SortSpec>,
+    },
+    TopMetrics {
+        size: usize,
+        sort: Vec<SortSpec>,
+        metrics: Vec<String>,
+    },
+    ScriptedMetric {
+        init_script: Option<ScriptSpec>,
+        map_script: ScriptSpec,
+        combine_script: Option<ScriptSpec>,
+        reduce_script: Option<ScriptSpec>,
     },
     Pipeline(PipelineAggSpec),
 }
@@ -367,7 +644,41 @@ pub struct SearchRequest {
     pub query: QueryNode,
     pub has_explicit_query: bool,
     pub knn: Option<KnnRequest>,
+    #[serde(default)]
+    pub knns: Vec<KnnRequest>,
     pub rank_rrf: Option<RrfSpec>,
+    #[serde(default)]
+    pub post_filter: Option<QueryNode>,
+    #[serde(default)]
+    pub collapse: Option<CollapseSpec>,
+    #[serde(default)]
+    pub rescore: Vec<RescoreSpec>,
+    #[serde(default)]
+    pub suggest: BTreeMap<String, SuggestSpec>,
+    #[serde(default)]
+    pub runtime_mappings: BTreeMap<String, RuntimeFieldDef>,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub stored_fields: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub explain: bool,
+    #[serde(default)]
+    pub routing: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub terminate_after: Option<u64>,
+    #[serde(default)]
+    pub dfs_query_then_fetch: bool,
+    #[serde(default)]
+    pub dls_filter: Option<QueryNode>,
+    #[serde(default)]
+    pub fls_includes: Vec<String>,
+    #[serde(default)]
+    pub fls_excludes: Vec<String>,
     pub from: usize,
     pub size: usize,
     pub sort: Vec<SortSpec>,
@@ -388,7 +699,24 @@ impl Default for SearchRequest {
             query: QueryNode::MatchAll { boost: 1.0 },
             has_explicit_query: false,
             knn: None,
+            knns: Vec::new(),
             rank_rrf: None,
+            post_filter: None,
+            collapse: None,
+            rescore: Vec::new(),
+            suggest: BTreeMap::new(),
+            runtime_mappings: BTreeMap::new(),
+            fields: Vec::new(),
+            stored_fields: Vec::new(),
+            min_score: None,
+            explain: false,
+            routing: None,
+            timeout_ms: None,
+            terminate_after: None,
+            dfs_query_then_fetch: false,
+            dls_filter: None,
+            fls_includes: Vec::new(),
+            fls_excludes: Vec::new(),
             from: 0,
             size: 10,
             sort: Vec::new(),
@@ -433,14 +761,161 @@ impl SearchRequest {
             req.has_explicit_query = true;
         }
         if let Some(knn_v) = obj.get("knn") {
-            let knn_obj = if let Some(arr) = knn_v.as_array() {
-                arr.first()
+            if let Some(arr) = knn_v.as_array() {
+                for kv in arr {
+                    req.knns.push(parse_knn(kv)?);
+                }
+                req.knn = req.knns.first().cloned();
             } else {
-                Some(knn_v)
-            };
-            if let Some(kv) = knn_obj {
-                req.knn = Some(parse_knn(kv)?);
+                let k = parse_knn(knn_v)?;
+                req.knn = Some(k.clone());
+                req.knns.push(k);
             }
+        }
+        if let Some(pf) = obj.get("post_filter") {
+            req.post_filter = Some(parse_query(pf)?);
+        }
+        if let Some(col_v) = obj.get("collapse").and_then(|v| v.as_object()) {
+            let field = req_str(col_v, "field", "collapse")?;
+            let mut inner_hits = Vec::new();
+            if let Some(ih_v) = col_v.get("inner_hits") {
+                match ih_v {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            inner_hits.push(parse_inner_hits(item)?);
+                        }
+                    }
+                    Value::Object(_) => inner_hits.push(parse_inner_hits(ih_v)?),
+                    _ => {}
+                }
+            }
+            req.collapse = Some(CollapseSpec { field, inner_hits });
+        }
+        if let Some(res_v) = obj.get("rescore") {
+            let items: Vec<&Value> = match res_v {
+                Value::Array(arr) => arr.iter().collect(),
+                single => vec![single],
+            };
+            for item in items {
+                let m = as_obj(item, "rescore")?;
+                let window_size = m.get("window_size").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                let qobj = as_obj(
+                    m.get("query")
+                        .ok_or_else(|| RsError::ParsingException("rescore missing 'query'".into()))?,
+                    "rescore.query",
+                )?;
+                let rq = parse_query(
+                    qobj.get("rescore_query").ok_or_else(|| {
+                        RsError::ParsingException("rescore.query missing 'rescore_query'".into())
+                    })?,
+                )?;
+                let qw = qobj.get("query_weight").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                let rqw = qobj
+                    .get("rescore_query_weight")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as f32;
+                req.rescore.push(RescoreSpec {
+                    window_size,
+                    rescore_query: rq,
+                    query_weight: qw,
+                    rescore_query_weight: rqw,
+                });
+            }
+        }
+        if let Some(sug_obj) = obj.get("suggest").and_then(|v| v.as_object()) {
+            let global_text = sug_obj
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            for (sname, sdef) in sug_obj {
+                if sname == "text" {
+                    continue;
+                }
+                if let Some(sm) = sdef.as_object() {
+                    let text = sm
+                        .get("text")
+                        .or_else(|| sm.get("prefix"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| global_text.clone())
+                        .unwrap_or_default();
+                    if let Some(c) = sm.get("completion").and_then(|v| v.as_object()) {
+                        let field = req_str(c, "field", "suggest.completion")?;
+                        let size = c.get("size").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                        req.suggest.insert(
+                            sname.clone(),
+                            SuggestSpec {
+                                text,
+                                kind: SuggestKind::Completion { field, size },
+                            },
+                        );
+                    } else if let Some(t) = sm.get("term").and_then(|v| v.as_object()) {
+                        let field = req_str(t, "field", "suggest.term")?;
+                        let size = t.get("size").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                        req.suggest.insert(
+                            sname.clone(),
+                            SuggestSpec {
+                                text,
+                                kind: SuggestKind::Term { field, size },
+                            },
+                        );
+                    } else if let Some(p) = sm.get("phrase").and_then(|v| v.as_object()) {
+                        let field = req_str(p, "field", "suggest.phrase")?;
+                        let size = p.get("size").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                        req.suggest.insert(
+                            sname.clone(),
+                            SuggestSpec {
+                                text,
+                                kind: SuggestKind::Phrase { field, size },
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(rm_obj) = obj.get("runtime_mappings").and_then(|v| v.as_object()) {
+            for (fname, fdef) in rm_obj {
+                if let Some(fm) = fdef.as_object() {
+                    let field_type = fm
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("keyword")
+                        .to_string();
+                    if let Some(sv) = fm.get("script") {
+                        req.runtime_mappings.insert(
+                            fname.clone(),
+                            RuntimeFieldDef {
+                                field_type,
+                                script: ScriptSpec::from_es_json(sv)?,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(fields_arr) = obj.get("fields").and_then(|v| v.as_array()) {
+            for fv in fields_arr {
+                if let Some(s) = fv.as_str() {
+                    req.fields.push(s.to_string());
+                } else if let Some(s) = fv.get("field").and_then(|x| x.as_str()) {
+                    req.fields.push(s.to_string());
+                }
+            }
+        }
+        if let Some(sf_v) = obj.get("stored_fields") {
+            req.stored_fields = extract_str_list(Some(sf_v));
+        }
+        if let Some(ms) = obj.get("min_score").and_then(|v| v.as_f64()) {
+            req.min_score = Some(ms as f32);
+        }
+        if let Some(ex) = obj.get("explain").and_then(|v| v.as_bool()) {
+            req.explain = ex;
+        }
+        if let Some(ta) = obj.get("terminate_after").and_then(|v| v.as_u64()) {
+            req.terminate_after = Some(ta);
+        }
+        if let Some(to) = obj.get("timeout").and_then(|v| v.as_str()) {
+            req.timeout_ms = parse_duration_ms(to).map(|m| m as u64);
         }
         if let Some(rank_v) = obj.get("rank").and_then(|r| r.get("rrf")) {
             req.rank_rrf = Some(RrfSpec {
@@ -744,6 +1219,78 @@ pub fn parse_query(val: &Value) -> Result<QueryNode> {
                 })
             }
         }
+        "match_phrase_prefix" => {
+            let map = as_obj(body, "match_phrase_prefix")?;
+            let (field, spec) = single_entry(map, "match_phrase_prefix")?;
+            if let Some(inner) = spec.as_object() {
+                let query = inner
+                    .get("query")
+                    .map(value_as_string)
+                    .ok_or_else(|| {
+                        RsError::ParsingException("match_phrase_prefix missing 'query'".into())
+                    })?;
+                let slop = inner.get("slop").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let max_expansions = inner
+                    .get("max_expansions")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50) as usize;
+                let analyzer = inner
+                    .get("analyzer")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let boost = inner.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                Ok(QueryNode::MatchPhrasePrefix {
+                    field: field.clone(),
+                    query,
+                    slop,
+                    max_expansions,
+                    analyzer,
+                    boost,
+                })
+            } else {
+                Ok(QueryNode::MatchPhrasePrefix {
+                    field: field.clone(),
+                    query: value_as_string(spec),
+                    slop: 0,
+                    max_expansions: 50,
+                    analyzer: None,
+                    boost: 1.0,
+                })
+            }
+        }
+        "match_bool_prefix" => {
+            let map = as_obj(body, "match_bool_prefix")?;
+            let (field, spec) = single_entry(map, "match_bool_prefix")?;
+            if let Some(inner) = spec.as_object() {
+                let query = inner
+                    .get("query")
+                    .map(value_as_string)
+                    .ok_or_else(|| {
+                        RsError::ParsingException("match_bool_prefix missing 'query'".into())
+                    })?;
+                let operator = parse_operator(inner.get("operator"));
+                let analyzer = inner
+                    .get("analyzer")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let boost = inner.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                Ok(QueryNode::MatchBoolPrefix {
+                    field: field.clone(),
+                    query,
+                    operator,
+                    analyzer,
+                    boost,
+                })
+            } else {
+                Ok(QueryNode::MatchBoolPrefix {
+                    field: field.clone(),
+                    query: value_as_string(spec),
+                    operator: MatchOperator::Or,
+                    analyzer: None,
+                    boost: 1.0,
+                })
+            }
+        }
         "multi_match" => {
             let map = as_obj(body, "multi_match")?;
             let query = map
@@ -761,16 +1308,24 @@ pub fn parse_query(val: &Value) -> Result<QueryNode> {
                 })
                 .unwrap_or_default();
             let operator = parse_operator(map.get("operator"));
-            let is_phrase = matches!(
-                map.get("type").and_then(|v| v.as_str()),
-                Some("phrase") | Some("phrase_prefix")
-            );
+            let match_type = map
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("best_fields")
+                .to_string();
+            let is_phrase = matches!(match_type.as_str(), "phrase" | "phrase_prefix");
+            let tie_breaker = map
+                .get("tie_breaker")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
             let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
             Ok(QueryNode::MultiMatch {
                 query,
                 fields,
                 operator,
                 is_phrase,
+                match_type,
+                tie_breaker,
                 boost,
             })
         }
@@ -871,20 +1426,7 @@ pub fn parse_query(val: &Value) -> Result<QueryNode> {
                 Some(q) => parse_query(q)?,
                 None => QueryNode::MatchAll { boost: 1.0 },
             };
-            let field_value_factor = if let Some(fvf) = map.get("field_value_factor").and_then(|v| v.as_object()) {
-                Some(FieldValueFactor {
-                    field: req_str(fvf, "field", "field_value_factor")?,
-                    factor: fvf.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0),
-                    modifier: fvf
-                        .get("modifier")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("none")
-                        .to_string(),
-                    missing: fvf.get("missing").and_then(|v| v.as_f64()).unwrap_or(1.0),
-                })
-            } else {
-                None
-            };
+            let field_value_factor = parse_fvf(map.get("field_value_factor"))?;
             let script_score = if let Some(ss) = map.get("script_score") {
                 let s = ss.get("script").unwrap_or(ss);
                 Some(ScriptSpec::from_es_json(s)?)
@@ -892,6 +1434,38 @@ pub fn parse_query(val: &Value) -> Result<QueryNode> {
                 None
             };
             let weight = map.get("weight").and_then(|v| v.as_f64()).map(|f| f as f32);
+            let mut functions = Vec::new();
+            if let Some(arr) = map.get("functions").and_then(|v| v.as_array()) {
+                for fitem in arr {
+                    functions.push(parse_score_function(fitem)?);
+                }
+            }
+            if let Some(top_decay) = parse_decay_from_map(map)? {
+                functions.push(ScoreFunction {
+                    filter: None,
+                    weight: None,
+                    field_value_factor: None,
+                    script_score: None,
+                    decay: Some(top_decay),
+                    random_seed: None,
+                });
+            }
+            if let Some(rs) = map.get("random_score") {
+                let seed = rs.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+                functions.push(ScoreFunction {
+                    filter: None,
+                    weight: None,
+                    field_value_factor: None,
+                    script_score: None,
+                    decay: None,
+                    random_seed: Some(seed),
+                });
+            }
+            let score_mode = map
+                .get("score_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("multiply")
+                .to_string();
             let boost_mode = map
                 .get("boost_mode")
                 .and_then(|v| v.as_str())
@@ -902,6 +1476,8 @@ pub fn parse_query(val: &Value) -> Result<QueryNode> {
                 field_value_factor,
                 script_score,
                 weight,
+                functions,
+                score_mode,
                 boost_mode,
             })
         }
@@ -911,10 +1487,328 @@ pub fn parse_query(val: &Value) -> Result<QueryNode> {
             let q = map
                 .get("query")
                 .ok_or_else(|| RsError::ParsingException("nested query missing 'query'".into()))?;
+            let inner_hits = match map.get("inner_hits") {
+                Some(ih) if !ih.is_null() => Some(parse_inner_hits(ih)?),
+                _ => None,
+            };
             let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
             Ok(QueryNode::Nested {
                 path,
                 query: Box::new(parse_query(q)?),
+                inner_hits,
+                boost,
+            })
+        }
+        "script" => {
+            let map = as_obj(body, "script")?;
+            let s = map.get("script").unwrap_or(body);
+            Ok(QueryNode::Script {
+                script: ScriptSpec::from_es_json(s)?,
+            })
+        }
+        "terms_set" => {
+            let map = as_obj(body, "terms_set")?;
+            let (field, spec) = single_entry(map, "terms_set")?;
+            let sm = as_obj(spec, "terms_set field")?;
+            let terms = sm
+                .get("terms")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .ok_or_else(|| RsError::ParsingException("terms_set missing 'terms'".into()))?;
+            let minimum_should_match_field = sm
+                .get("minimum_should_match_field")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let minimum_should_match_script = match sm.get("minimum_should_match_script") {
+                Some(s) => Some(ScriptSpec::from_es_json(s)?),
+                None => None,
+            };
+            let boost = sm.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::TermsSet {
+                field: field.clone(),
+                terms,
+                minimum_should_match_field,
+                minimum_should_match_script,
+                boost,
+            })
+        }
+        "geo_distance" => {
+            let map = as_obj(body, "geo_distance")?;
+            let dist_str = req_str(map, "distance", "geo_distance")?;
+            let distance_m = parse_distance_meters(&dist_str)?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let (field, origin_v) = map
+                .iter()
+                .find(|(k, _)| !matches!(k.as_str(), "distance" | "distance_type" | "boost" | "_name"))
+                .ok_or_else(|| RsError::ParsingException("geo_distance missing field".into()))?;
+            let origin = GeoPoint::from_es_value(origin_v)?;
+            Ok(QueryNode::GeoDistance {
+                field: field.clone(),
+                origin,
+                distance_m,
+                boost,
+            })
+        }
+        "geo_bounding_box" => {
+            let map = as_obj(body, "geo_bounding_box")?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let (field, box_v) = map
+                .iter()
+                .find(|(k, _)| !matches!(k.as_str(), "boost" | "type" | "_name"))
+                .ok_or_else(|| RsError::ParsingException("geo_bounding_box missing field".into()))?;
+            let bm = as_obj(box_v, "geo_bounding_box")?;
+            let (top_left, bottom_right) = if let (Some(tl), Some(br)) =
+                (bm.get("top_left"), bm.get("bottom_right"))
+            {
+                (GeoPoint::from_es_value(tl)?, GeoPoint::from_es_value(br)?)
+            } else if let (Some(top), Some(left), Some(bottom), Some(right)) = (
+                bm.get("top").and_then(|v| v.as_f64()),
+                bm.get("left").and_then(|v| v.as_f64()),
+                bm.get("bottom").and_then(|v| v.as_f64()),
+                bm.get("right").and_then(|v| v.as_f64()),
+            ) {
+                (GeoPoint::new(top, left)?, GeoPoint::new(bottom, right)?)
+            } else {
+                return Err(RsError::ParsingException(
+                    "geo_bounding_box requires top_left/bottom_right or top/left/bottom/right".into(),
+                ));
+            };
+            Ok(QueryNode::GeoBoundingBox {
+                field: field.clone(),
+                top_left,
+                bottom_right,
+                boost,
+            })
+        }
+        "geo_polygon" => {
+            let map = as_obj(body, "geo_polygon")?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let (field, poly_v) = map
+                .iter()
+                .find(|(k, _)| !matches!(k.as_str(), "boost" | "_name"))
+                .ok_or_else(|| RsError::ParsingException("geo_polygon missing field".into()))?;
+            let pm = as_obj(poly_v, "geo_polygon")?;
+            let pts_arr = pm
+                .get("points")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| RsError::ParsingException("geo_polygon missing 'points'".into()))?;
+            let mut points = Vec::with_capacity(pts_arr.len());
+            for pv in pts_arr {
+                points.push(GeoPoint::from_es_value(pv)?);
+            }
+            Ok(QueryNode::GeoPolygon {
+                field: field.clone(),
+                points,
+                boost,
+            })
+        }
+        "geo_shape" => {
+            let map = as_obj(body, "geo_shape")?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let (field, spec_v) = map
+                .iter()
+                .find(|(k, _)| !matches!(k.as_str(), "boost" | "_name"))
+                .ok_or_else(|| RsError::ParsingException("geo_shape missing field".into()))?;
+            let sm = as_obj(spec_v, "geo_shape")?;
+            let shape = sm
+                .get("shape")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| RsError::ParsingException("geo_shape missing 'shape'".into()))?;
+            let stype = shape
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("envelope")
+                .to_ascii_lowercase();
+            let relation = shape
+                .get("relation")
+                .or_else(|| sm.get("relation"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("intersects")
+                .to_ascii_lowercase();
+            let mut top_left = None;
+            let mut bottom_right = None;
+            let mut polygon = Vec::new();
+            if stype == "envelope" {
+                if let Some(coords) = shape.get("coordinates").and_then(|v| v.as_array()) {
+                    if coords.len() >= 2 {
+                        top_left = Some(GeoPoint::from_es_value(&coords[0])?);
+                        bottom_right = Some(GeoPoint::from_es_value(&coords[1])?);
+                    }
+                }
+            } else if stype == "polygon" {
+                if let Some(rings) = shape.get("coordinates").and_then(|v| v.as_array()) {
+                    if let Some(outer) = rings.first().and_then(|v| v.as_array()) {
+                        for pt in outer {
+                            polygon.push(GeoPoint::from_es_value(pt)?);
+                        }
+                    }
+                }
+            }
+            Ok(QueryNode::GeoShape {
+                field: field.clone(),
+                top_left,
+                bottom_right,
+                polygon,
+                relation,
+                boost,
+            })
+        }
+        "span_term" => {
+            let map = as_obj(body, "span_term")?;
+            let (field, spec) = single_entry(map, "span_term")?;
+            let (val, boost) = extract_str_and_boost(spec, "value")?;
+            Ok(QueryNode::Term {
+                field: field.clone(),
+                value: Value::String(val),
+                boost,
+            })
+        }
+        "span_near" => {
+            let map = as_obj(body, "span_near")?;
+            let clauses = map
+                .get("clauses")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| RsError::ParsingException("span_near missing 'clauses'".into()))?;
+            let slop = map.get("slop").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let in_order = map.get("in_order").and_then(|v| v.as_bool()).unwrap_or(true);
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let mut field = String::new();
+            let mut terms = Vec::new();
+            for c in clauses {
+                if let Some(st) = c.get("span_term").and_then(|v| v.as_object()) {
+                    if let Some((f, sv)) = st.iter().next() {
+                        if field.is_empty() {
+                            field = f.clone();
+                        }
+                        let (t, _) = extract_str_and_boost(sv, "value")?;
+                        terms.push(t);
+                    }
+                }
+            }
+            Ok(QueryNode::SpanNear {
+                field,
+                terms,
+                slop,
+                in_order,
+                boost,
+            })
+        }
+        "more_like_this" => {
+            let map = as_obj(body, "more_like_this")?;
+            let fields = extract_str_list(map.get("fields"));
+            let mut like_texts = Vec::new();
+            if let Some(like_v) = map.get("like") {
+                match like_v {
+                    Value::String(s) => like_texts.push(s.clone()),
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                like_texts.push(s.to_string());
+                            } else if let Some(doc_obj) = item.get("doc").and_then(|v| v.as_object()) {
+                                for v in doc_obj.values() {
+                                    if let Some(s) = v.as_str() {
+                                        like_texts.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let min_term_freq = map
+                .get("min_term_freq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as usize;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::MoreLikeThis {
+                fields,
+                like_texts,
+                min_term_freq,
+                boost,
+            })
+        }
+        "has_child" => {
+            let map = as_obj(body, "has_child")?;
+            let child_type = req_str(map, "type", "has_child")?;
+            let q = map
+                .get("query")
+                .ok_or_else(|| RsError::ParsingException("has_child missing 'query'".into()))?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::HasChild {
+                child_type,
+                query: Box::new(parse_query(q)?),
+                boost,
+            })
+        }
+        "has_parent" => {
+            let map = as_obj(body, "has_parent")?;
+            let parent_type = req_str(map, "parent_type", "has_parent")?;
+            let q = map
+                .get("query")
+                .ok_or_else(|| RsError::ParsingException("has_parent missing 'query'".into()))?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::HasParent {
+                parent_type,
+                query: Box::new(parse_query(q)?),
+                boost,
+            })
+        }
+        "parent_id" => {
+            let map = as_obj(body, "parent_id")?;
+            let child_type = req_str(map, "type", "parent_id")?;
+            let id = req_str(map, "id", "parent_id")?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::ParentId {
+                child_type,
+                id,
+                boost,
+            })
+        }
+        "pinned" => {
+            let map = as_obj(body, "pinned")?;
+            let ids = extract_str_list(map.get("ids"));
+            let organic = match map.get("organic") {
+                Some(q) => parse_query(q)?,
+                None => QueryNode::MatchAll { boost: 1.0 },
+            };
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::Pinned {
+                organic: Box::new(organic),
+                ids,
+                boost,
+            })
+        }
+        "percolate" => {
+            let map = as_obj(body, "percolate")?;
+            let field = req_str(map, "field", "percolate")?;
+            let document = map
+                .get("document")
+                .cloned()
+                .ok_or_else(|| RsError::ParsingException("percolate missing 'document'".into()))?;
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::Percolate {
+                field,
+                document,
+                boost,
+            })
+        }
+        "rank_feature" => {
+            let map = as_obj(body, "rank_feature")?;
+            let field = req_str(map, "field", "rank_feature")?;
+            let saturation_pivot = map
+                .get("saturation")
+                .and_then(|s| s.get("pivot"))
+                .and_then(|v| v.as_f64());
+            let log_scaling = map
+                .get("log")
+                .and_then(|l| l.get("scaling_factor"))
+                .and_then(|v| v.as_f64());
+            let boost = map.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            Ok(QueryNode::RankFeature {
+                field,
+                saturation_pivot,
+                log_scaling,
                 boost,
             })
         }
@@ -1106,11 +2000,122 @@ fn parse_highlight(val: &Value) -> Option<HighlightSpec> {
         .get("fragment_size")
         .and_then(|v| v.as_u64())
         .unwrap_or(150) as usize;
+    let number_of_fragments = obj
+        .get("number_of_fragments")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5) as usize;
+    let no_match_size = obj
+        .get("no_match_size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let highlight_query = obj
+        .get("highlight_query")
+        .and_then(|q| parse_query(q).ok())
+        .map(Box::new);
     Some(HighlightSpec {
         fields,
         pre_tag,
         post_tag,
         fragment_size,
+        number_of_fragments,
+        no_match_size,
+        highlight_query,
+    })
+}
+
+fn parse_inner_hits(val: &Value) -> Result<InnerHitsSpec> {
+    let m = as_obj(val, "inner_hits")?;
+    let name = m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+    let sort = match m.get("sort") {
+        Some(sv) => parse_sort(sv)?,
+        None => Vec::new(),
+    };
+    Ok(InnerHitsSpec { name, size, sort })
+}
+
+fn parse_fvf(val: Option<&Value>) -> Result<Option<FieldValueFactor>> {
+    let Some(fvf) = val.and_then(|v| v.as_object()) else {
+        return Ok(None);
+    };
+    Ok(Some(FieldValueFactor {
+        field: req_str(fvf, "field", "field_value_factor")?,
+        factor: fvf.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        modifier: fvf
+            .get("modifier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            .to_string(),
+        missing: fvf.get("missing").and_then(|v| v.as_f64()).unwrap_or(1.0),
+    }))
+}
+
+fn parse_decay_from_map(map: &serde_json::Map<String, Value>) -> Result<Option<DecaySpec>> {
+    for kind in ["gauss", "exp", "linear"] {
+        if let Some(d_obj) = map.get(kind).and_then(|v| v.as_object()) {
+            if let Some((field, cfg_v)) = d_obj.iter().next() {
+                let cfg = as_obj(cfg_v, kind)?;
+                let parse_num_or_date = |v: &Value| -> f64 {
+                    v.as_f64()
+                        .or_else(|| {
+                            v.as_str().and_then(|s| {
+                                s.parse::<f64>()
+                                    .ok()
+                                    .or_else(|| parse_date_to_millis(s).map(|m| m as f64))
+                                    .or_else(|| parse_duration_ms(s).map(|m| m as f64))
+                            })
+                        })
+                        .unwrap_or(0.0)
+                };
+                let origin = cfg.get("origin").map(parse_num_or_date).unwrap_or(0.0);
+                let scale = cfg
+                    .get("scale")
+                    .map(parse_num_or_date)
+                    .unwrap_or(1.0)
+                    .max(1e-9);
+                let offset = cfg.get("offset").map(parse_num_or_date).unwrap_or(0.0);
+                let decay = cfg
+                    .get("decay")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5)
+                    .clamp(1e-6, 0.999999);
+                return Ok(Some(DecaySpec {
+                    kind: kind.to_string(),
+                    field: field.clone(),
+                    origin,
+                    scale,
+                    offset,
+                    decay,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn parse_score_function(val: &Value) -> Result<ScoreFunction> {
+    let map = as_obj(val, "function_score.function")?;
+    let filter = match map.get("filter") {
+        Some(f) => Some(parse_query(f)?),
+        None => None,
+    };
+    let weight = map.get("weight").and_then(|v| v.as_f64()).map(|f| f as f32);
+    let field_value_factor = parse_fvf(map.get("field_value_factor"))?;
+    let script_score = match map.get("script_score") {
+        Some(ss) => Some(ScriptSpec::from_es_json(ss.get("script").unwrap_or(ss))?),
+        None => None,
+    };
+    let decay = parse_decay_from_map(map)?;
+    let random_seed = map
+        .get("random_score")
+        .map(|rs| rs.get("seed").and_then(|v| v.as_u64()).unwrap_or(42));
+    Ok(ScoreFunction {
+        filter,
+        weight,
+        field_value_factor,
+        script_score,
+        decay,
+        random_seed,
     })
 }
 
@@ -1137,9 +2142,38 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
                 let p = as_obj(params, "terms")?;
                 let field = req_str(p, "field", "terms")?;
                 let size = p.get("size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                let order = p
+                    .get("order")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.iter().next())
+                    .map(|(k, v)| {
+                        let ord = if v
+                            .as_str()
+                            .map(|s| s.eq_ignore_ascii_case("asc"))
+                            .unwrap_or(false)
+                        {
+                            SortOrder::Asc
+                        } else {
+                            SortOrder::Desc
+                        };
+                        (k.clone(), ord)
+                    });
+                let include = p
+                    .get("include")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let exclude = p
+                    .get("exclude")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let missing = p.get("missing").map(value_as_string);
                 AggSpec::Terms {
                     field,
                     size,
+                    order,
+                    include,
+                    exclude,
+                    missing,
                     sub_aggs,
                 }
             }
@@ -1388,6 +2422,224 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
                     value_field: vf,
                     weight_field: wf,
                 }
+            }
+            "ip_range" => {
+                let p = as_obj(params, "ip_range")?;
+                let field = req_str(p, "field", "ip_range")?;
+                let arr = p
+                    .get("ranges")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| RsError::ParsingException("ip_range missing 'ranges'".into()))?;
+                let mut ranges = Vec::with_capacity(arr.len());
+                for r in arr {
+                    let ro = as_obj(r, "ip_range item")?;
+                    ranges.push(IpRangeDef {
+                        key: ro.get("key").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        mask: ro.get("mask").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        from: ro.get("from").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        to: ro.get("to").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    });
+                }
+                AggSpec::IpRange {
+                    field,
+                    ranges,
+                    sub_aggs,
+                }
+            }
+            "geo_distance" => {
+                let p = as_obj(params, "geo_distance")?;
+                let field = req_str(p, "field", "geo_distance")?;
+                let origin = GeoPoint::from_es_value(
+                    p.get("origin")
+                        .ok_or_else(|| RsError::ParsingException("geo_distance agg missing 'origin'".into()))?,
+                )?;
+                let unit = p
+                    .get("unit")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("m")
+                    .to_string();
+                let arr = p
+                    .get("ranges")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| RsError::ParsingException("geo_distance agg missing 'ranges'".into()))?;
+                let mut ranges = Vec::with_capacity(arr.len());
+                for r in arr {
+                    let ro = as_obj(r, "geo_distance range")?;
+                    ranges.push(AggRangeDef {
+                        key: ro.get("key").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        from: ro.get("from").and_then(|v| v.as_f64()),
+                        to: ro.get("to").and_then(|v| v.as_f64()),
+                    });
+                }
+                AggSpec::GeoDistance {
+                    field,
+                    origin,
+                    unit,
+                    ranges,
+                    sub_aggs,
+                }
+            }
+            "geohash_grid" | "geotile_grid" => {
+                let p = as_obj(params, agg_type)?;
+                let field = req_str(p, "field", agg_type)?;
+                let precision = p.get("precision").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                let size = p.get("size").and_then(|v| v.as_u64()).unwrap_or(10_000) as usize;
+                AggSpec::GeohashGrid {
+                    field,
+                    precision,
+                    size,
+                    sub_aggs,
+                }
+            }
+            "global" => AggSpec::Global { sub_aggs },
+            "nested" => {
+                let p = as_obj(params, "nested agg")?;
+                let path = req_str(p, "path", "nested agg")?;
+                AggSpec::Nested { path, sub_aggs }
+            }
+            "reverse_nested" => AggSpec::ReverseNested { sub_aggs },
+            "significant_terms" | "significant_text" => {
+                let p = as_obj(params, agg_type)?;
+                let field = req_str(p, "field", agg_type)?;
+                let size = p.get("size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                AggSpec::SignificantTerms {
+                    field,
+                    size,
+                    sub_aggs,
+                }
+            }
+            "sampler" | "diversified_sampler" => {
+                let p = as_obj(params, agg_type)?;
+                let shard_size = p
+                    .get("shard_size")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(100) as usize;
+                AggSpec::Sampler {
+                    shard_size,
+                    sub_aggs,
+                }
+            }
+            "median_absolute_deviation" => AggSpec::MedianAbsoluteDeviation {
+                field: req_str(as_obj(params, "median_absolute_deviation")?, "field", "median_absolute_deviation")?,
+            },
+            "string_stats" => AggSpec::StringStats {
+                field: req_str(as_obj(params, "string_stats")?, "field", "string_stats")?,
+            },
+            "geo_bounds" => AggSpec::GeoBounds {
+                field: req_str(as_obj(params, "geo_bounds")?, "field", "geo_bounds")?,
+            },
+            "geo_centroid" => AggSpec::GeoCentroid {
+                field: req_str(as_obj(params, "geo_centroid")?, "field", "geo_centroid")?,
+            },
+            "top_metrics" => {
+                let p = as_obj(params, "top_metrics")?;
+                let size = p.get("size").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                let sort = match p.get("sort") {
+                    Some(sv) => parse_sort(sv)?,
+                    None => Vec::new(),
+                };
+                let metrics = match p.get("metrics") {
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|m| m.get("field").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                        .collect(),
+                    Some(Value::Object(m)) => m
+                        .get("field")
+                        .and_then(|v| v.as_str())
+                        .map(|s| vec![s.to_string()])
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                AggSpec::TopMetrics {
+                    size,
+                    sort,
+                    metrics,
+                }
+            }
+            "scripted_metric" => {
+                let p = as_obj(params, "scripted_metric")?;
+                let init_script = p
+                    .get("init_script")
+                    .and_then(|v| ScriptSpec::from_es_json(v).ok());
+                let map_script = ScriptSpec::from_es_json(
+                    p.get("map_script")
+                        .ok_or_else(|| RsError::ParsingException("scripted_metric missing 'map_script'".into()))?,
+                )?;
+                let combine_script = p
+                    .get("combine_script")
+                    .and_then(|v| ScriptSpec::from_es_json(v).ok());
+                let reduce_script = p
+                    .get("reduce_script")
+                    .and_then(|v| ScriptSpec::from_es_json(v).ok());
+                AggSpec::ScriptedMetric {
+                    init_script,
+                    map_script,
+                    combine_script,
+                    reduce_script,
+                }
+            }
+            "bucket_script" => {
+                let p = as_obj(params, "bucket_script")?;
+                let bp = as_obj(
+                    p.get("buckets_path")
+                        .ok_or_else(|| RsError::ParsingException("bucket_script missing 'buckets_path'".into()))?,
+                    "buckets_path",
+                )?;
+                let buckets_path: BTreeMap<String, String> = bp
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect();
+                let script = ScriptSpec::from_es_json(
+                    p.get("script")
+                        .ok_or_else(|| RsError::ParsingException("bucket_script missing 'script'".into()))?,
+                )?;
+                AggSpec::Pipeline(PipelineAggSpec::BucketScript {
+                    buckets_path,
+                    script,
+                })
+            }
+            "stats_bucket" => AggSpec::Pipeline(PipelineAggSpec::StatsBucket {
+                buckets_path: req_str(as_obj(params, "stats_bucket")?, "buckets_path", "stats_bucket")?,
+            }),
+            "extended_stats_bucket" => AggSpec::Pipeline(PipelineAggSpec::ExtendedStatsBucket {
+                buckets_path: req_str(
+                    as_obj(params, "extended_stats_bucket")?,
+                    "buckets_path",
+                    "extended_stats_bucket",
+                )?,
+            }),
+            "percentiles_bucket" => {
+                let p = as_obj(params, "percentiles_bucket")?;
+                let buckets_path = req_str(p, "buckets_path", "percentiles_bucket")?;
+                let percents = p
+                    .get("percents")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())
+                    .unwrap_or_else(|| vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0]);
+                AggSpec::Pipeline(PipelineAggSpec::PercentilesBucket {
+                    buckets_path,
+                    percents,
+                })
+            }
+            "serial_diff" => {
+                let p = as_obj(params, "serial_diff")?;
+                let buckets_path = req_str(p, "buckets_path", "serial_diff")?;
+                let lag = p.get("lag").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+                AggSpec::Pipeline(PipelineAggSpec::SerialDiff { buckets_path, lag })
+            }
+            "moving_fn" | "moving_avg" => {
+                let p = as_obj(params, agg_type)?;
+                let buckets_path = req_str(p, "buckets_path", agg_type)?;
+                let window = p.get("window").and_then(|v| v.as_u64()).unwrap_or(5).max(1) as usize;
+                let script = p
+                    .get("script")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                AggSpec::Pipeline(PipelineAggSpec::MovingFn {
+                    buckets_path,
+                    window,
+                    script,
+                })
             }
             "top_hits" => {
                 let p = as_obj(params, "top_hits")?;

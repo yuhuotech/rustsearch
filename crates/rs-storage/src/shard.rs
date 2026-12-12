@@ -1,4 +1,6 @@
-use crate::segment::{DocMeta, SegmentReader, StagedDoc, build_segment};
+use crate::segment::{
+    DocMeta, SegmentReader, StagedDoc, build_segment_with_analysis,
+};
 use crate::wal::{Wal, WalOp};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -7,14 +9,23 @@ use parking_lot::{Mutex, RwLock};
 use rs_common::{
     DocId, PrimaryTerm, Result, RsError, SegmentId, SeqNo, ShardId, WalSyncMode,
 };
-use rs_schema::{IndexMapping, ScriptSpec, execute_doc_script};
+use rs_schema::{
+    AnalysisSettings, IndexMapping, ScriptOp, ScriptSpec, execute_doc_script_with_op,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Abstraction allowing `rs-storage` shards to transparently hydrate cold-archived `.rseg` segments
+/// through `rs-cluster`'s `ColdSegmentCache` + `ObjectStore` without cyclic crate dependencies.
+pub trait ColdSegmentFetcher: Send + Sync {
+    fn fetch_segment(&self, remote_key: &str) -> Result<Vec<u8>>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOpType {
@@ -96,6 +107,8 @@ struct ShardManifest {
     next_segment_id: SegmentId,
     next_wal_gen: u64,
     active_segments: Vec<SegmentId>,
+    #[serde(default)]
+    cold_segments: BTreeMap<SegmentId, String>,
 }
 
 struct WriteState {
@@ -125,6 +138,7 @@ pub struct Shard {
     pub shard_id: ShardId,
     dir: PathBuf,
     mapping: Arc<RwLock<IndexMapping>>,
+    analysis: Arc<RwLock<AnalysisSettings>>,
     sync_mode: WalSyncMode,
     flush_docs_threshold: usize,
     flush_bytes_threshold: usize,
@@ -132,6 +146,8 @@ pub struct Shard {
     flushing_docs: RwLock<Option<(u64, HashMap<String, StagedDoc>)>>,
     flush_lock: Mutex<()>,
     segments: ArcSwap<Vec<Arc<SegmentReader>>>,
+    cold_segments: RwLock<BTreeMap<SegmentId, String>>,
+    cold_fetcher: RwLock<Option<Arc<dyn ColdSegmentFetcher>>>,
     primary_index: DashMap<String, DocLocation>,
     next_seq_no: AtomicU64,
     primary_term: AtomicU64,
@@ -149,6 +165,29 @@ impl Shard {
         flush_docs_threshold: usize,
         flush_bytes_threshold: usize,
     ) -> Result<Self> {
+        Self::open_with_analysis(
+            index_name,
+            shard_id,
+            dir,
+            mapping,
+            Arc::new(RwLock::new(AnalysisSettings::default())),
+            sync_mode,
+            flush_docs_threshold,
+            flush_bytes_threshold,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_analysis(
+        index_name: String,
+        shard_id: ShardId,
+        dir: PathBuf,
+        mapping: Arc<RwLock<IndexMapping>>,
+        analysis: Arc<RwLock<AnalysisSettings>>,
+        sync_mode: WalSyncMode,
+        flush_docs_threshold: usize,
+        flush_bytes_threshold: usize,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let manifest_path = dir.join("manifest.json");
         let manifest = if manifest_path.exists() {
@@ -161,6 +200,7 @@ impl Shard {
                 next_segment_id: 1,
                 next_wal_gen: 1,
                 active_segments: Vec::new(),
+                cold_segments: BTreeMap::new(),
             }
         };
 
@@ -172,6 +212,10 @@ impl Shard {
         for &seg_id in &manifest.active_segments {
             let seg_path = segment_file_path(&dir, seg_id);
             if !seg_path.exists() {
+                if manifest.cold_segments.contains_key(&seg_id) {
+                    // Cold-archived segment: will be hydrated lazily via `cold_fetcher` on query/get.
+                    continue;
+                }
                 return Err(RsError::CorruptData(format!(
                     "manifest references missing segment {}",
                     seg_path.display()
@@ -238,6 +282,7 @@ impl Shard {
             shard_id,
             dir,
             mapping,
+            analysis,
             sync_mode,
             flush_docs_threshold,
             flush_bytes_threshold,
@@ -252,6 +297,8 @@ impl Shard {
             flushing_docs: RwLock::new(None),
             flush_lock: Mutex::new(()),
             segments: ArcSwap::from_pointee(loaded_segments),
+            cold_segments: RwLock::new(manifest.cold_segments),
+            cold_fetcher: RwLock::new(None),
             primary_index,
             next_seq_no: AtomicU64::new(max_seq + 1),
             primary_term: AtomicU64::new(manifest.primary_term.max(1)),
@@ -297,7 +344,8 @@ impl Shard {
                     let val: Value = serde_json::from_slice(&source)?;
                     let (extracted, patch) = {
                         let m = self.mapping.read();
-                        m.extract_document(&val)?
+                        let a = self.analysis.read();
+                        m.extract_document_with_analysis(&val, Some(&a))?
                     };
                     if let Some(p) = patch {
                         let _ = self.mapping.write().merge_mapping(&p);
@@ -406,7 +454,8 @@ impl Shard {
                         };
                         let extracted = {
                             let m = self.mapping.read();
-                            match m.extract_document(&val) {
+                            let a = self.analysis.read();
+                            match m.extract_document_with_analysis(&val, Some(&a)) {
                                 Ok((ext, patch)) => {
                                     drop(m);
                                     if let Some(p) = patch {
@@ -530,7 +579,8 @@ impl Shard {
 
                         let extracted = {
                             let m = self.mapping.read();
-                            match m.extract_document(&merged_val) {
+                            let a = self.analysis.read();
+                            match m.extract_document_with_analysis(&merged_val, Some(&a)) {
                                 Ok((ext, patch)) => {
                                     drop(m);
                                     if let Some(p) = patch {
@@ -600,11 +650,17 @@ impl Shard {
                             outcomes.push(Err(e));
                             continue;
                         }
+                        let mut script_op = ScriptOp::Index;
                         let mut target_val = if let Some((_, raw)) = existing {
                             let mut v = serde_json::from_slice::<Value>(&raw)?;
-                            if let Err(e) = execute_doc_script(&mut v, &script) {
-                                outcomes.push(Err(e));
-                                continue;
+                            match execute_doc_script_with_op(&mut v, &script) {
+                                Ok(out) => {
+                                    script_op = out.op;
+                                }
+                                Err(e) => {
+                                    outcomes.push(Err(e));
+                                    continue;
+                                }
                             }
                             v
                         } else if let Some(u) = upsert {
@@ -616,10 +672,46 @@ impl Shard {
                             }));
                             continue;
                         };
+                        if script_op == ScriptOp::Noop {
+                            let meta = existing_meta.unwrap_or(DocMeta {
+                                seq_no: self.next_seq_no.load(Ordering::Relaxed).saturating_sub(1),
+                                primary_term: term,
+                                version: 1,
+                            });
+                            outcomes.push(Ok(WriteOutcome {
+                                id,
+                                version: meta.version,
+                                seq_no: meta.seq_no,
+                                primary_term: meta.primary_term,
+                                result: "noop",
+                            }));
+                            continue;
+                        }
+                        if script_op == ScriptOp::Delete {
+                            let seq_no = self.next_seq_no.fetch_add(1, Ordering::Relaxed);
+                            let version = existing_meta.map(|m| m.version + 1).unwrap_or(1);
+                            wal_ops.push(WalOp::Delete {
+                                id: id.clone(),
+                                seq_no,
+                                primary_term: term,
+                                version,
+                            });
+                            batch_latest.insert(id.clone(), None);
+                            pending_deletes.push(id.clone());
+                            outcomes.push(Ok(WriteOutcome {
+                                id,
+                                version,
+                                seq_no,
+                                primary_term: term,
+                                result: "deleted",
+                            }));
+                            continue;
+                        }
                         let source = serde_json::to_vec(&target_val)?;
                         let extracted = {
                             let m = self.mapping.read();
-                            match m.extract_document(&target_val) {
+                            let a = self.analysis.read();
+                            match m.extract_document_with_analysis(&target_val, Some(&a)) {
                                 Ok((ext, patch)) => {
                                     drop(m);
                                     if let Some(p) = patch {
@@ -777,8 +869,9 @@ impl Shard {
         }
     }
 
-    /// Real-time GET by document `_id` (reads MemTable, Flushing buffer, or Immutable Segment).
+    /// Real-time GET by document `_id` (reads MemTable, Flushing buffer, or Immutable/Cold Segment).
     pub fn get_doc(&self, id: &str) -> Result<Option<RetrievedDoc>> {
+        self.ensure_cold_segments_loaded();
         let Some(loc) = self.primary_index.get(id).map(|v| *v) else {
             return Ok(None);
         };
@@ -919,7 +1012,8 @@ impl Shard {
         if !staged_docs.is_empty() {
             let seg_id = self.next_segment_id.fetch_add(1, Ordering::Relaxed);
             let seg_path = segment_file_path(&self.dir, seg_id);
-            build_segment(seg_id, &staged_docs, &seg_path)?;
+            let analysis_snap = self.analysis.read().clone();
+            build_segment_with_analysis(seg_id, &staged_docs, &seg_path, Some(&analysis_snap))?;
             let reader = Arc::new(SegmentReader::open(&seg_path)?);
             new_reader_opt = Some(reader);
         }
@@ -984,6 +1078,7 @@ impl Shard {
         let segs_to_merge: Vec<Arc<SegmentReader>> = (**current).clone();
         let merged_count = segs_to_merge.len();
         let mapping_snapshot = self.mapping.read().clone();
+        let analysis_snapshot = self.analysis.read().clone();
 
         // Collect all live documents across segments to merge.
         let mut live_staged: Vec<(SegmentId, DocId, StagedDoc)> = Vec::new();
@@ -997,7 +1092,8 @@ impl Shard {
                 let Some(meta) = seg.doc_meta(doc_id) else { continue };
                 let source = seg.doc_source_bytes(doc_id)?;
                 let val: Value = serde_json::from_slice(&source)?;
-                let (extracted, _) = mapping_snapshot.extract_document(&val)?;
+                let (extracted, _) =
+                    mapping_snapshot.extract_document_with_analysis(&val, Some(&analysis_snapshot))?;
                 live_staged.push((
                     seg.segment_id,
                     doc_id,
@@ -1016,7 +1112,12 @@ impl Shard {
             let new_path = segment_file_path(&self.dir, new_seg_id);
             let staged_only: Vec<StagedDoc> =
                 live_staged.iter().map(|(_, _, d)| d.clone()).collect();
-            build_segment(new_seg_id, &staged_only, &new_path)?;
+            build_segment_with_analysis(
+                new_seg_id,
+                &staged_only,
+                &new_path,
+                Some(&analysis_snapshot),
+            )?;
             Some(Arc::new(SegmentReader::open(&new_path)?))
         } else {
             None
@@ -1085,12 +1186,20 @@ impl Shard {
 
     fn write_manifest(&self, segs: &[Arc<SegmentReader>]) -> Result<()> {
         let ws_gen = self.write_state.lock().wal_gen;
+        let cold_map = self.cold_segments.read().clone();
+        let mut active: Vec<SegmentId> = segs.iter().map(|s| s.segment_id).collect();
+        for &cid in cold_map.keys() {
+            if !active.contains(&cid) {
+                active.push(cid);
+            }
+        }
         let manifest = ShardManifest {
             checkpoint_seq_no: self.checkpoint_seq_no.load(Ordering::SeqCst),
             primary_term: self.primary_term.load(Ordering::Relaxed),
             next_segment_id: self.next_segment_id.load(Ordering::Relaxed),
             next_wal_gen: ws_gen,
-            active_segments: segs.iter().map(|s| s.segment_id).collect(),
+            active_segments: active,
+            cold_segments: cold_map,
         };
         let bytes = serde_json::to_vec_pretty(&manifest)?;
         let path = self.dir.join("manifest.json");
@@ -1108,8 +1217,223 @@ impl Shard {
         Ok(())
     }
 
-    /// Lock-free immutable snapshot of all readable segments for query execution.
+    pub fn set_cold_fetcher(&self, fetcher: Arc<dyn ColdSegmentFetcher>) {
+        *self.cold_fetcher.write() = Some(fetcher);
+    }
+
+    /// Marks a local hot segment as archived in cold object storage, frees its local `.rseg` file,
+    /// and evicts its hot mmap. Subsequent searches transparently hydrate it via `ColdSegmentFetcher`.
+    pub fn offload_segment_to_cold(&self, seg_id: SegmentId, remote_key: String) -> Result<bool> {
+        let _flush_guard = self.flush_lock.lock();
+        let seg_path = segment_file_path(&self.dir, seg_id);
+        {
+            let mut cold = self.cold_segments.write();
+            cold.insert(seg_id, remote_key);
+        }
+        let current = self.segments.load();
+        let remaining: Vec<Arc<SegmentReader>> = current
+            .iter()
+            .filter(|s| s.segment_id != seg_id)
+            .cloned()
+            .collect();
+        self.segments.store(Arc::new(remaining.clone()));
+        self.write_manifest(&remaining)?;
+        if seg_path.exists() {
+            let _ = std::fs::remove_file(&seg_path);
+        }
+        Ok(true)
+    }
+
+    /// Evicts in-memory cold-hydrated segment buffers (used by `/_cache/clear`) while keeping cold references intact.
+    pub fn clear_cold_loaded_segments(&self) -> usize {
+        let cold_ids: hashbrown::HashSet<SegmentId> =
+            self.cold_segments.read().keys().copied().collect();
+        if cold_ids.is_empty() {
+            return 0;
+        }
+        let current = self.segments.load();
+        let before = current.len();
+        let kept: Vec<Arc<SegmentReader>> = current
+            .iter()
+            .filter(|s| !cold_ids.contains(&s.segment_id))
+            .cloned()
+            .collect();
+        let evicted = before.saturating_sub(kept.len());
+        self.segments.store(Arc::new(kept));
+        evicted
+    }
+
+    /// Lazily hydrates any cold-archived segments missing from the live ArcSwap snapshot using `ColdSegmentFetcher`.
+    pub fn ensure_cold_segments_loaded(&self) {
+        let missing: Vec<(SegmentId, String)> = {
+            let cold = self.cold_segments.read();
+            if cold.is_empty() {
+                return;
+            }
+            let current = self.segments.load();
+            cold.iter()
+                .filter(|(cid, _)| !current.iter().any(|s| s.segment_id == **cid))
+                .map(|(cid, key)| (*cid, key.clone()))
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let Some(fetcher) = self.cold_fetcher.read().clone() else {
+            return;
+        };
+
+        let mut newly_loaded = Vec::new();
+        for (seg_id, remote_key) in missing {
+            match fetcher.fetch_segment(&remote_key) {
+                Ok(bytes) => {
+                    let logical_path = segment_file_path(&self.dir, seg_id);
+                    match SegmentReader::open_from_bytes(bytes, logical_path) {
+                        Ok(reader) => {
+                            let reader = Arc::new(reader);
+                            let del_bm = reader.deleted_bitmap_clone();
+                            for doc_id in 0..reader.doc_count {
+                                if del_bm.contains(doc_id) {
+                                    continue;
+                                }
+                                if let (Some(id), Some(meta)) =
+                                    (reader.doc_id_str(doc_id), reader.doc_meta(doc_id))
+                                {
+                                    self.primary_index.entry(id.to_string()).or_insert(
+                                        DocLocation::Segment {
+                                            segment_id: seg_id,
+                                            doc_id,
+                                            meta,
+                                        },
+                                    );
+                                }
+                            }
+                            newly_loaded.push(reader);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                index = %self.index_name,
+                                shard = self.shard_id,
+                                seg_id,
+                                error = %e,
+                                "failed to open cold segment bytes"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        index = %self.index_name,
+                        shard = self.shard_id,
+                        seg_id,
+                        key = %remote_key,
+                        error = %e,
+                        "failed to fetch cold segment from object store"
+                    );
+                }
+            }
+        }
+
+        if !newly_loaded.is_empty() {
+            let _guard = self.flush_lock.lock();
+            let current = self.segments.load();
+            let mut merged: Vec<Arc<SegmentReader>> = (**current).clone();
+            for r in newly_loaded {
+                if !merged.iter().any(|s| s.segment_id == r.segment_id) {
+                    merged.push(r);
+                }
+            }
+            self.segments.store(Arc::new(merged));
+        }
+    }
+
+    pub fn cold_segment_keys(&self) -> BTreeMap<SegmentId, String> {
+        self.cold_segments.read().clone()
+    }
+
+    pub fn set_primary_term(&self, term: PrimaryTerm) {
+        self.primary_term.fetch_max(term.max(1), Ordering::SeqCst);
+    }
+
+    pub fn current_primary_term(&self) -> PrimaryTerm {
+        self.primary_term.load(Ordering::Relaxed)
+    }
+
+    pub fn max_seq_no(&self) -> SeqNo {
+        self.next_seq_no.load(Ordering::Relaxed).saturating_sub(1)
+    }
+
+    /// Exports all live documents with `seq_no > after_seq_no` for replica Peer Recovery catch-up.
+    pub fn export_ops_since(&self, after_seq_no: SeqNo) -> Result<Vec<(String, DocMeta, Vec<u8>)>> {
+        self.ensure_cold_segments_loaded();
+        let mut by_id: HashMap<String, (DocMeta, Vec<u8>)> = HashMap::new();
+        let segs = self.segments.load();
+        for seg in segs.iter() {
+            let del = seg.deleted_bitmap_clone();
+            for doc_id in 0..seg.doc_count {
+                if del.contains(doc_id) {
+                    continue;
+                }
+                if let (Some(id), Some(meta)) = (seg.doc_id_str(doc_id), seg.doc_meta(doc_id)) {
+                    if meta.seq_no > after_seq_no {
+                        let src = seg.doc_source_bytes(doc_id)?;
+                        by_id.insert(id.to_string(), (meta, src));
+                    }
+                }
+            }
+        }
+        {
+            let ws = self.write_state.lock();
+            for (id, &slot) in &ws.mem_live_slots {
+                if let Some(d) = ws.mem_docs.get(slot) {
+                    if d.meta.seq_no > after_seq_no {
+                        by_id.insert(id.clone(), (d.meta, d.source.clone()));
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(String, DocMeta, Vec<u8>)> = by_id
+            .into_iter()
+            .map(|(id, (meta, src))| (id, meta, src))
+            .collect();
+        out.sort_by_key(|(_, meta, _)| meta.seq_no);
+        Ok(out)
+    }
+
+    /// Exports every live `(id, source)` document on this shard (used for `_clone`, `_shrink`, `_split`).
+    pub fn export_all_live_docs(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.ensure_cold_segments_loaded();
+        let mut out = Vec::new();
+        let mut seen = hashbrown::HashSet::new();
+        {
+            let ws = self.write_state.lock();
+            for (id, &slot) in &ws.mem_live_slots {
+                if let Some(d) = ws.mem_docs.get(slot) {
+                    seen.insert(id.clone());
+                    out.push((id.clone(), d.source.clone()));
+                }
+            }
+        }
+        let segs = self.segments.load();
+        for seg in segs.iter() {
+            let del = seg.deleted_bitmap_clone();
+            for doc_id in 0..seg.doc_count {
+                if del.contains(doc_id) {
+                    continue;
+                }
+                if let Some(id) = seg.doc_id_str(doc_id) {
+                    if seen.insert(id.to_string()) {
+                        out.push((id.to_string(), seg.doc_source_bytes(doc_id)?));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lock-free immutable snapshot of all readable segments (transparently hydrating any cold segments).
     pub fn segments_snapshot(&self) -> Arc<Vec<Arc<SegmentReader>>> {
+        self.ensure_cold_segments_loaded();
         self.segments.load_full()
     }
 

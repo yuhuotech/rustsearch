@@ -109,6 +109,18 @@ struct CliArgs {
     #[arg(long, env = "RS_TLS_KEY")]
     tls_key: Option<PathBuf>,
 
+    /// Optional PEM certificate file for inter-node transport TLS / mTLS (port 9300)
+    #[arg(long, env = "RS_TRANSPORT_TLS_CERT")]
+    transport_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key file for inter-node transport TLS / mTLS
+    #[arg(long, env = "RS_TRANSPORT_TLS_KEY")]
+    transport_tls_key: Option<PathBuf>,
+
+    /// Optional PEM CA certificate bundle for verifying peer nodes over transport mTLS
+    #[arg(long, env = "RS_TRANSPORT_TLS_CA")]
+    transport_tls_ca: Option<PathBuf>,
+
     /// Slow query capture threshold in milliseconds
     #[arg(long, env = "RS_SLOW_QUERY_MS")]
     slow_query_ms: Option<u64>,
@@ -203,6 +215,15 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(key) = args.tls_key {
         cfg.tls_key_path = Some(key);
+    }
+    if let Some(tcert) = args.transport_tls_cert {
+        cfg.transport_tls_cert_path = Some(tcert);
+    }
+    if let Some(tkey) = args.transport_tls_key {
+        cfg.transport_tls_key_path = Some(tkey);
+    }
+    if let Some(tca) = args.transport_tls_ca {
+        cfg.transport_tls_ca_path = Some(tca);
     }
     if let Some(sq) = args.slow_query_ms {
         cfg.slow_query_threshold_ms = sq;
