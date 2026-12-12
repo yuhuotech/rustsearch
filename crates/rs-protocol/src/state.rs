@@ -34,7 +34,7 @@ impl AppState {
         }
     }
 
-    fn is_concrete_index_authorized(
+    pub(crate) fn is_concrete_index_authorized(
         &self,
         principal: &AuthenticatedPrincipal,
         concrete_index: &str,

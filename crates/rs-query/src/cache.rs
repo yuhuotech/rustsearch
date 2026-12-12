@@ -68,6 +68,7 @@ pub fn global_filter_cache() -> &'static SegmentFilterCache {
 }
 
 /// Per-index frozen snapshot stored inside a `PitSession`.
+#[derive(Clone)]
 pub struct PitIndexSnapshot {
     pub index_name: String,
     pub mapping: Arc<IndexMapping>,

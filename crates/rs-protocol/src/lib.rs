@@ -309,9 +309,15 @@ fn classify_request_privilege(
         ActionPrivilege::Write
     };
 
-    // For index-scoped wildcard reads (e.g. `/*/_search`), let the handler filter readable indices
-    // while explicit targets like `logs-1,secret_idx` are still checked here.
-    let defer_wildcard_read = is_read_endpoint
+    // Only defer global wildcard (`*`/`_all`) checks to handlers that explicitly filter
+    // readable indices via `resolve_authorized_read_pattern`. Metadata endpoints like
+    // `GET /*/_mapping`, `GET /*/_settings`, and `GET /*/_stats` must NEVER bypass RBAC here.
+    let handler_filters_wildcard_read = path.ends_with("/_search")
+        || path.ends_with("/_msearch")
+        || path.ends_with("/_async_search")
+        || path.ends_with("/_count")
+        || path.ends_with("/_pit");
+    let defer_wildcard_read = handler_filters_wildcard_read
         && index_target
             .as_deref()
             .map(|t| t == "_all" || t == "*")
@@ -1333,6 +1339,9 @@ mod tests {
                 "/_reindex",
                 Some(json!({ "source": { "index": "secret_idx" }, "dest": { "index": "logs-leak" } })),
             ),
+            (Method::GET, "/*/_mapping", None),
+            (Method::GET, "/*/_settings", None),
+            (Method::GET, "/*/_stats", None),
         ] {
             assert_eq!(
                 send(method, path, &logs_auth, body).await.0,
@@ -1649,6 +1658,34 @@ mod tests {
         let all_hits = all_v["hits"]["hits"].as_array().unwrap();
         assert_eq!(all_hits.len(), 2); // p1 + o1 (NOT o2!)
         for h in all_hits {
+            if h["_index"] == "orders-1" {
+                assert_eq!(h["_id"], "o1");
+                assert!(h["_source"].get("secret").is_none());
+                assert!(h["_source"]["user"].get("ssn").is_none());
+            }
+        }
+
+        // 6. Multi-index PIT over unrestricted public-1 + restricted orders-1 must still enforce DLS/FLS on orders-1
+        let (st, pit_v) = send(
+            Method::POST,
+            "/public-1,orders-1/_pit?keep_alive=1m",
+            &t_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let pit_id = pit_v["id"].as_str().unwrap().to_string();
+        let (st, pit_res) = send(
+            Method::POST,
+            "/_search",
+            &t_auth,
+            Some(json!({ "pit": { "id": pit_id }, "query": { "match_all": {} } })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let pit_hits = pit_res["hits"]["hits"].as_array().unwrap();
+        assert_eq!(pit_hits.len(), 2, "multi-index PIT leaked DLS-restricted doc: {pit_res}");
+        for h in pit_hits {
             if h["_index"] == "orders-1" {
                 assert_eq!(h["_id"], "o1");
                 assert!(h["_source"].get("secret").is_none());

@@ -1060,15 +1060,7 @@ async fn search_impl(
         state
             .security
             .authorize_owner(principal.as_ref(), pit.owner.as_deref())?;
-        if let Some(ref p) = principal {
-            if let Some(first_snap) = pit.index_snapshots.first() {
-                apply_dls_fls_to_search(&state, p, &first_snap.index_name, &mut req)?;
-            }
-        }
-        let breaker = state.coord.breaker.clone();
-        tokio::task::spawn_blocking(move || execute_search_on_pit(&pit, &req, Some(&breaker)))
-            .await
-            .map_err(|e| RsError::Internal(format!("pit search join error: {e}")))??
+        execute_authorized_pit_search(&state, principal.as_ref(), &pit, req).await?
     } else {
         execute_authorized_search_with_dls_fls(&state, principal.as_ref(), &pattern, req).await?
     };
@@ -1678,6 +1670,129 @@ pub async fn execute_authorized_search_with_dls_fls(
     if orig_size == 0 {
         merged.hits.clear();
     } else if orig_from >= merged.hits.len() {
+        merged.hits.clear();
+    } else {
+        merged.hits = merged
+            .hits
+            .into_iter()
+            .skip(orig_from)
+            .take(orig_size)
+            .collect();
+    }
+    Ok(merged)
+}
+
+async fn execute_authorized_pit_search(
+    state: &AppState,
+    principal: Option<&AuthenticatedPrincipal>,
+    pit: &std::sync::Arc<rs_query::PitSession>,
+    mut req: SearchRequest,
+) -> Result<rs_query::SearchResponse, RsError> {
+    let breaker = state.coord.breaker.clone();
+    if !state.security.enabled {
+        let pit_c = pit.clone();
+        return tokio::task::spawn_blocking(move || execute_search_on_pit(&pit_c, &req, Some(&breaker)))
+            .await
+            .map_err(|e| RsError::Internal(format!("pit search join error: {e}")))?;
+    }
+    let Some(p) = principal else {
+        return Err(RsError::SecurityException(
+            "missing authentication credentials".into(),
+        ));
+    };
+    if state.security.is_superuser(p) || pit.index_snapshots.is_empty() {
+        let pit_c = pit.clone();
+        return tokio::task::spawn_blocking(move || execute_search_on_pit(&pit_c, &req, Some(&breaker)))
+            .await
+            .map_err(|e| RsError::Internal(format!("pit search join error: {e}")))?;
+    }
+
+    // Group PIT snapshots by per-index DLS/FLS policy so an unrestricted index in a multi-index PIT
+    // can never bypass DLS/FLS on another index in the same PIT.
+    let mut groups: Vec<(
+        String,
+        Vec<rs_query::cache::PitIndexSnapshot>,
+        rs_security::DlsFlsPolicy,
+    )> = Vec::new();
+    for snap in &pit.index_snapshots {
+        if !state.is_concrete_index_authorized(p, &snap.index_name, ActionPrivilege::Read) {
+            continue;
+        }
+        let pol = resolve_dls_fls_for_concrete_index(state, p, &snap.index_name);
+        let key = format!(
+            "{}|{:?}|{:?}|{:?}",
+            pol.unrestricted, pol.dls_query, pol.fls_includes, pol.fls_excludes
+        );
+        if let Some((_, snaps, _)) = groups.iter_mut().find(|(k, _, _)| k == &key) {
+            snaps.push(snap.clone());
+        } else {
+            groups.push((key, vec![snap.clone()], pol));
+        }
+    }
+    if groups.is_empty() {
+        return Ok(rs_query::SearchResponse::empty());
+    }
+    if groups.len() == 1 {
+        let (_, snaps, pol) = groups.into_iter().next().unwrap();
+        apply_policy_to_search_req(&pol, &mut req)?;
+        let sub_pit = std::sync::Arc::new(rs_query::PitSession {
+            id: pit.id.clone(),
+            owner: pit.owner.clone(),
+            index_snapshots: snaps,
+            expires_at: pit.expires_at,
+        });
+        return tokio::task::spawn_blocking(move || execute_search_on_pit(&sub_pit, &req, Some(&breaker)))
+            .await
+            .map_err(|e| RsError::Internal(format!("pit search join error: {e}")))?;
+    }
+
+    let mut merged = rs_query::SearchResponse::empty();
+    let orig_from = req.from;
+    let orig_size = req.size;
+    let fetch_cap = orig_from.saturating_add(orig_size).max(1);
+    let has_sort = !req.sort.is_empty();
+    for (_, snaps, pol) in groups {
+        let mut sub_req = req.clone();
+        sub_req.from = 0;
+        sub_req.size = if orig_size == 0 { 0 } else { fetch_cap };
+        apply_policy_to_search_req(&pol, &mut sub_req)?;
+        let sub_pit = std::sync::Arc::new(rs_query::PitSession {
+            id: pit.id.clone(),
+            owner: pit.owner.clone(),
+            index_snapshots: snaps,
+            expires_at: pit.expires_at,
+        });
+        let brk = breaker.clone();
+        let sub_resp = tokio::task::spawn_blocking(move || {
+            execute_search_on_pit(&sub_pit, &sub_req, Some(&brk))
+        })
+        .await
+        .map_err(|e| RsError::Internal(format!("pit search join error: {e}")))??;
+        merged.took_ms = merged.took_ms.max(sub_resp.took_ms);
+        merged.timed_out |= sub_resp.timed_out;
+        merged.total_shards += sub_resp.total_shards;
+        merged.successful_shards += sub_resp.successful_shards;
+        merged.total_hits += sub_resp.total_hits;
+        if let Some(ms) = sub_resp.max_score {
+            merged.max_score = Some(merged.max_score.map_or(ms, |cur| cur.max(ms)));
+        }
+        merged.hits.extend(sub_resp.hits);
+        for (k, v) in sub_resp.aggs {
+            merged.aggs.entry(k).or_insert(v);
+        }
+        for (k, v) in sub_resp.suggest {
+            merged.suggest.entry(k).or_insert(v);
+        }
+    }
+    if !has_sort {
+        merged.hits.sort_by(|a, b| {
+            b.score
+                .unwrap_or(0.0)
+                .total_cmp(&a.score.unwrap_or(0.0))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    if orig_size == 0 || orig_from >= merged.hits.len() {
         merged.hits.clear();
     } else {
         merged.hits = merged
