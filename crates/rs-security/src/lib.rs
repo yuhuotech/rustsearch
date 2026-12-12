@@ -289,11 +289,64 @@ impl SecurityManager {
         Err("unsupported Authorization scheme (expected Basic or ApiKey)")
     }
 
-    /// Checks RBAC authorization for an index pattern and privilege level.
-    pub fn authorize(
+    pub fn is_superuser(&self, principal: &AuthenticatedPrincipal) -> bool {
+        !self.enabled || principal.roles.iter().any(|r| r == "superuser")
+    }
+
+    /// Prevents non-superusers from granting `superuser` or `cluster: ["all"]` roles.
+    pub fn can_grant_roles(
         &self,
         principal: &AuthenticatedPrincipal,
-        index_target: Option<&str>,
+        target_roles: &[String],
+    ) -> bool {
+        if self.is_superuser(principal) {
+            return true;
+        }
+        let guard = self.data.read();
+        for rname in target_roles {
+            if rname == "superuser" {
+                return false;
+            }
+            if let Some(spec) = guard.roles.get(rname) {
+                if spec.cluster.iter().any(|c| c == "all") {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Verifies that a principal owns a stateful resource (PIT, Scroll, Task, AsyncSearch) or is superuser.
+    pub fn authorize_owner(
+        &self,
+        principal: Option<&AuthenticatedPrincipal>,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let Some(p) = principal else {
+            return Err(RsError::SecurityException(
+                "missing authentication credentials".into(),
+            ));
+        };
+        if self.is_superuser(p) {
+            return Ok(());
+        }
+        if owner == Some(p.username.as_str()) {
+            return Ok(());
+        }
+        Err(RsError::SecurityException(format!(
+            "user [{}] is not authorized to access resource owned by another user",
+            p.username
+        )))
+    }
+
+    /// Checks RBAC authorization for a single concrete index/pattern token.
+    pub fn authorize_single_index(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        idx: &str,
         action: ActionPrivilege,
     ) -> bool {
         if !self.enabled {
@@ -307,44 +360,76 @@ impl SecurityManager {
             let Some(role) = guard.roles.get(role_name) else {
                 continue;
             };
-            match action {
-                ActionPrivilege::ClusterAdmin => {
-                    if role.cluster.iter().any(|c| c == "all" || c == "manage") {
-                        return true;
-                    }
+            for rule in &role.indices {
+                let name_ok = rule
+                    .names
+                    .iter()
+                    .any(|pat| pat == "*" || wildcard_match(pat, idx));
+                if !name_ok {
+                    continue;
                 }
-                _ => {
-                    if let Some(idx) = index_target {
-                        for rule in &role.indices {
-                            let name_ok = rule
-                                .names
-                                .iter()
-                                .any(|pat| pat == "*" || wildcard_match(pat, idx));
-                            if !name_ok {
-                                continue;
-                            }
-                            let priv_ok = rule.privileges.iter().any(|p| match action {
-                                ActionPrivilege::Read => matches!(p.as_str(), "all" | "read"),
-                                ActionPrivilege::Write => {
-                                    matches!(p.as_str(), "all" | "write" | "create_index")
-                                }
-                                ActionPrivilege::Manage => {
-                                    matches!(p.as_str(), "all" | "manage" | "delete" | "create_index")
-                                }
-                                ActionPrivilege::ClusterAdmin => p == "all",
-                            });
-                            if priv_ok {
-                                return true;
-                            }
-                        }
-                    } else if role
-                        .cluster
-                        .iter()
-                        .any(|c| matches!(c.as_str(), "all" | "monitor" | "manage"))
-                    {
-                        return true;
+                let priv_ok = rule.privileges.iter().any(|p| match action {
+                    ActionPrivilege::Read => matches!(p.as_str(), "all" | "read"),
+                    ActionPrivilege::Write => {
+                        matches!(p.as_str(), "all" | "write" | "create_index")
                     }
+                    ActionPrivilege::Manage => {
+                        matches!(p.as_str(), "all" | "manage" | "delete" | "create_index")
+                    }
+                    ActionPrivilege::ClusterAdmin => p == "all",
+                });
+                if priv_ok {
+                    return true;
                 }
+            }
+        }
+        false
+    }
+
+    /// Checks RBAC authorization for an index pattern (comma-separated targets checked individually)
+    /// or cluster-scoped action.
+    pub fn authorize(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        index_target: Option<&str>,
+        action: ActionPrivilege,
+    ) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if let Some(raw) = index_target {
+            let parts: Vec<&str> = raw
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return false;
+            }
+            return parts
+                .iter()
+                .all(|part| self.authorize_single_index(principal, part, action));
+        }
+
+        let guard = self.data.read();
+        for role_name in &principal.roles {
+            if role_name == "superuser" {
+                return true;
+            }
+            let Some(role) = guard.roles.get(role_name) else {
+                continue;
+            };
+            let ok = match action {
+                ActionPrivilege::Read => role
+                    .cluster
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "all" | "monitor" | "manage")),
+                ActionPrivilege::Write | ActionPrivilege::Manage | ActionPrivilege::ClusterAdmin => {
+                    role.cluster.iter().any(|c| c == "all" || c == "manage")
+                }
+            };
+            if ok {
+                return true;
             }
         }
         false
@@ -727,7 +812,7 @@ fn hash_secret(key: &str, msg: &str) -> String {
 }
 
 pub fn ensure_auth_error(msg: &str) -> RsError {
-    RsError::IllegalArgument(format!("security_exception: {msg}"))
+    RsError::SecurityException(msg.to_string())
 }
 
 #[cfg(test)]

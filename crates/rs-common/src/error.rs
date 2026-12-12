@@ -27,6 +27,9 @@ pub enum RsError {
     #[error("illegal argument: {0}")]
     IllegalArgument(String),
 
+    #[error("security exception: {0}")]
+    SecurityException(String),
+
     #[error("circuit breaking exception: {0}")]
     CircuitBreaking(String),
 
@@ -47,6 +50,7 @@ impl RsError {
     pub fn status_code(&self) -> u16 {
         match self {
             RsError::IndexNotFound(_) | RsError::DocumentMissing { .. } => 404,
+            RsError::SecurityException(_) => 403,
             RsError::ResourceAlreadyExists(_)
             | RsError::MapperParsing(_)
             | RsError::ParsingException(_)
@@ -67,6 +71,7 @@ impl RsError {
             RsError::MapperParsing(_) => "mapper_parsing_exception",
             RsError::ParsingException(_) | RsError::Json(_) => "parsing_exception",
             RsError::IllegalArgument(_) => "illegal_argument_exception",
+            RsError::SecurityException(_) => "security_exception",
             RsError::CircuitBreaking(_) => "circuit_breaking_exception",
             RsError::CorruptData(_) => "corrupt_index_exception",
             RsError::Io(_) | RsError::Internal(_) => "internal_server_error",

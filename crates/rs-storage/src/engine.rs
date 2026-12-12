@@ -726,6 +726,15 @@ impl StorageEngine {
         out
     }
 
+    pub fn data_stream_for_backing_index(&self, backing_index: &str) -> Option<String> {
+        for entry in self.data_streams.iter() {
+            if entry.value().indices.iter().any(|b| b == backing_index) {
+                return Some(entry.key().clone());
+            }
+        }
+        None
+    }
+
     pub fn delete_data_stream(&self, name: &str) -> Result<bool> {
         let Some((_, ds)) = self.data_streams.remove(name) else {
             return Ok(false);

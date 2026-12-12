@@ -57,6 +57,7 @@ pub fn global_filter_cache() -> &'static SegmentFilterCache {
 /// Frozen snapshot of segments pinned by a Point-in-Time (`_pit`) handle.
 pub struct PitSession {
     pub id: String,
+    pub owner: Option<String>,
     pub index_snapshots: Vec<(String, Arc<IndexMapping>, Vec<Arc<SegmentReader>>)>,
     pub expires_at: Instant,
 }
@@ -64,6 +65,7 @@ pub struct PitSession {
 /// Stateful Scroll session holding remaining ordered hit pages.
 pub struct ScrollSession {
     pub id: String,
+    pub owner: Option<String>,
     pub total_hits: u64,
     pub total_shards: usize,
     pub batch_size: usize,
@@ -93,6 +95,15 @@ impl SearchSessionManager {
     }
 
     pub fn create_pit(&self, indices: &[Arc<IndexHandle>], keep_alive_ms: u64) -> String {
+        self.create_pit_with_owner(indices, keep_alive_ms, None)
+    }
+
+    pub fn create_pit_with_owner(
+        &self,
+        indices: &[Arc<IndexHandle>],
+        keep_alive_ms: u64,
+        owner: Option<String>,
+    ) -> String {
         self.gc_expired();
         let id = format!("pit_{}", Uuid::now_v7().simple());
         let mut snaps = Vec::with_capacity(indices.len());
@@ -108,6 +119,7 @@ impl SearchSessionManager {
         }
         let session = Arc::new(PitSession {
             id: id.clone(),
+            owner,
             index_snapshots: snaps,
             expires_at: Instant::now() + Duration::from_millis(keep_alive_ms.max(5_000)),
         });
@@ -144,12 +156,35 @@ impl SearchSessionManager {
         initial_cursor: usize,
         keep_alive_ms: u64,
     ) -> String {
+        self.create_scroll_with_owner(
+            total_hits,
+            total_shards,
+            batch_size,
+            hits,
+            initial_cursor,
+            keep_alive_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_scroll_with_owner(
+        &self,
+        total_hits: u64,
+        total_shards: usize,
+        batch_size: usize,
+        hits: Vec<Value>,
+        initial_cursor: usize,
+        keep_alive_ms: u64,
+        owner: Option<String>,
+    ) -> String {
         self.gc_expired();
         let id = format!("scroll_{}", Uuid::now_v7().simple());
         self.scrolls.insert(
             id.clone(),
             parking_lot::Mutex::new(ScrollSession {
                 id: id.clone(),
+                owner,
                 total_hits,
                 total_shards,
                 batch_size: batch_size.max(1),
@@ -159,6 +194,10 @@ impl SearchSessionManager {
             }),
         );
         id
+    }
+
+    pub fn scroll_owner(&self, scroll_id: &str) -> Option<Option<String>> {
+        self.scrolls.get(scroll_id).map(|e| e.value().lock().owner.clone())
     }
 
     pub fn next_scroll(

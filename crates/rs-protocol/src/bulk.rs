@@ -1,8 +1,9 @@
 use crate::state::{ApiError, AppState, es_ok, parse_refresh_param};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::response::Response;
 use rs_common::RsError;
+use rs_security::{ActionPrivilege, AuthenticatedPrincipal};
 use rs_storage::{BulkAction, ShardWriteRequest, WriteOpType};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -17,19 +18,21 @@ pub struct BulkQueryParams {
 
 pub async fn bulk_root(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Query(params): Query<BulkQueryParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    handle_bulk(state, None, params, body).await
+    handle_bulk(state, principal.map(|e| e.0), None, params, body).await
 }
 
 pub async fn bulk_index(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(index): Path<String>,
     Query(params): Query<BulkQueryParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    handle_bulk(state, Some(index), params, body).await
+    handle_bulk(state, principal.map(|e| e.0), Some(index), params, body).await
 }
 
 struct ParsedMetaLine {
@@ -53,6 +56,7 @@ enum BulkPendingSlot {
 
 async fn handle_bulk(
     state: AppState,
+    principal: Option<AuthenticatedPrincipal>,
     default_index: Option<String>,
     params: BulkQueryParams,
     body: Bytes,
@@ -76,6 +80,7 @@ async fn handle_bulk(
         let meta_val: Value = serde_json::from_str(line)
             .map_err(|e| RsError::ParsingException(format!("invalid bulk action metadata: {e}")))?;
         let parsed = parse_action_meta(&meta_val, default_index.as_deref())?;
+        state.ensure_index_action(principal.as_ref(), &parsed.index, ActionPrivilege::Write)?;
 
         match parsed.action_name {
             "index" | "create" => {

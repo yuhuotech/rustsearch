@@ -8,7 +8,7 @@ use rs_cluster::{IlmPhaseSpec, SnapshotRepoSpec};
 use rs_common::RsError;
 use rs_query::{SearchRequest, collect_matching_doc_ids, execute_search};
 use rs_schema::{IndexMapping, IngestPipeline, PipelineOutcome, ScriptSpec, parse_duration_ms};
-use rs_security::{AuthenticatedPrincipal, IndexPrivilegeRule, RoleMappingSpec, RoleSpec};
+use rs_security::{ActionPrivilege, AuthenticatedPrincipal, IndexPrivilegeRule, RoleMappingSpec, RoleSpec};
 use rs_storage::{
     BulkAction, ComponentTemplate, IndexTemplate, ShardWriteRequest, WriteOpType,
 };
@@ -26,6 +26,7 @@ pub struct KeepAliveParams {
 
 pub async fn create_pit(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(pattern): Path<String>,
     Query(params): Query<KeepAliveParams>,
 ) -> Result<Response, ApiError> {
@@ -34,31 +35,53 @@ pub async fn create_pit(
         .as_deref()
         .and_then(parse_duration_ms)
         .unwrap_or(60_000) as u64;
-    let indices = state.engine.resolve_indices(&pattern)?;
-    let pit_id = state.coord.sessions.create_pit(&indices, keep_ms);
+    let indices = state.resolve_authorized_read_pattern(principal.as_ref().map(|p| &p.0), &pattern)?;
+    let pit_id = state.coord.sessions.create_pit_with_owner(
+        &indices,
+        keep_ms,
+        principal.map(|p| p.0.username),
+    );
     Ok(es_ok(json!({ "id": pit_id })))
 }
 
-pub async fn delete_pit(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+pub async fn delete_pit(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let val: Value = serde_json::from_slice(&body)
         .map_err(|e| RsError::ParsingException(format!("invalid delete pit JSON: {e}")))?;
     let id = val
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RsError::ParsingException("delete _pit requires 'id'".into()))?;
+    if let Ok(pit) = state.coord.sessions.get_pit(id) {
+        state
+            .security
+            .authorize_owner(principal.as_ref().map(|p| &p.0), pit.owner.as_deref())?;
+    }
     let existed = state.coord.sessions.delete_pit(id);
     Ok(es_ok(json!({ "succeeded": existed, "num_freed": if existed { 1 } else { 0 } })))
 }
 
 // ==================== Scroll API ====================
 
-pub async fn scroll_next(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+pub async fn scroll_next(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let val: Value = serde_json::from_slice(&body)
         .map_err(|e| RsError::ParsingException(format!("invalid scroll JSON: {e}")))?;
     let scroll_id = val
         .get("scroll_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RsError::ParsingException("scroll request missing 'scroll_id'".into()))?;
+    if let Some(owner) = state.coord.sessions.scroll_owner(scroll_id) {
+        state
+            .security
+            .authorize_owner(principal.as_ref().map(|p| &p.0), owner.as_deref())?;
+    }
     let keep_ms = val
         .get("scroll")
         .and_then(|v| v.as_str())
@@ -79,22 +102,33 @@ pub async fn scroll_next(State(state): State<AppState>, body: Bytes) -> Result<R
     })))
 }
 
-pub async fn scroll_clear_body(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+pub async fn scroll_clear_body(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let mut freed = 0usize;
     if !body.is_empty() {
         let val: Value = serde_json::from_slice(&body)
             .map_err(|e| RsError::ParsingException(format!("invalid clear scroll JSON: {e}")))?;
+        let mut ids: Vec<&str> = Vec::new();
         if let Some(id) = val.get("scroll_id").and_then(|v| v.as_str()) {
-            if state.coord.sessions.delete_scroll(id) {
-                freed += 1;
-            }
+            ids.push(id);
         } else if let Some(arr) = val.get("scroll_id").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(id) = item.as_str() {
-                    if state.coord.sessions.delete_scroll(id) {
-                        freed += 1;
-                    }
+                    ids.push(id);
                 }
+            }
+        }
+        for id in ids {
+            if let Some(owner) = state.coord.sessions.scroll_owner(id) {
+                state
+                    .security
+                    .authorize_owner(principal.as_ref().map(|p| &p.0), owner.as_deref())?;
+            }
+            if state.coord.sessions.delete_scroll(id) {
+                freed += 1;
             }
         }
     }
@@ -103,8 +137,14 @@ pub async fn scroll_clear_body(State(state): State<AppState>, body: Bytes) -> Re
 
 pub async fn scroll_clear_path(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(scroll_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    if let Some(owner) = state.coord.sessions.scroll_owner(&scroll_id) {
+        state
+            .security
+            .authorize_owner(principal.as_ref().map(|p| &p.0), owner.as_deref())?;
+    }
     let freed = if state.coord.sessions.delete_scroll(&scroll_id) { 1 } else { 0 };
     Ok(es_ok(json!({ "succeeded": true, "num_freed": freed })))
 }
@@ -537,10 +577,17 @@ pub struct RefreshParam {
 
 pub async fn update_by_query(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(pattern): Path<String>,
     Query(params): Query<RefreshParam>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    let owner = principal.as_ref().map(|p| p.0.username.clone());
+    state.ensure_index_action(
+        principal.as_ref().map(|p| &p.0),
+        &pattern,
+        ActionPrivilege::Write,
+    )?;
     let start = Instant::now();
     let val: Value = if body.is_empty() {
         json!({})
@@ -555,10 +602,11 @@ pub async fn update_by_query(
     };
     let refresh = parse_refresh_param(params.refresh.as_deref());
     if params.wait_for_completion == Some(false) {
-        let tid = state.coord.tasks.start_task(
+        let tid = state.coord.tasks.start_task_with_owner(
             "indices:data/write/update/byquery",
             &format!("update-by-query [{pattern}]"),
             true,
+            owner,
         );
         let st = state.clone();
         let tid_bg = tid.clone();
@@ -629,6 +677,7 @@ pub async fn update_by_query(
 
 pub async fn reindex(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Query(params): Query<RefreshParam>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -645,6 +694,17 @@ pub async fn reindex(
         .and_then(|d| d.get("index"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| RsError::ParsingException("_reindex missing 'dest.index'".into()))?;
+    state.ensure_index_action(
+        principal.as_ref().map(|p| &p.0),
+        src_index,
+        ActionPrivilege::Read,
+    )?;
+    state.ensure_index_action(
+        principal.as_ref().map(|p| &p.0),
+        dest_index,
+        ActionPrivilege::Write,
+    )?;
+    let owner = principal.as_ref().map(|p| p.0.username.clone());
     let dest_pipeline = val
         .get("dest")
         .and_then(|d| d.get("pipeline"))
@@ -664,10 +724,11 @@ pub async fn reindex(
     }
 
     if params.wait_for_completion == Some(false) {
-        let tid = state.coord.tasks.start_task(
+        let tid = state.coord.tasks.start_task_with_owner(
             "indices:data/write/reindex",
             &format!("reindex from [{src_index}] to [{dest_index}]"),
             true,
+            owner,
         );
         let st = state.clone();
         let tid_bg = tid.clone();
@@ -1069,6 +1130,7 @@ pub async fn security_authenticate(
 
 pub async fn put_security_user(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(username): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -1084,6 +1146,19 @@ pub async fn put_security_user(
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
+    if state.security.enabled {
+        let p = principal
+            .as_ref()
+            .map(|e| &e.0)
+            .ok_or_else(|| RsError::SecurityException("missing authentication credentials".into()))?;
+        if !state.security.can_grant_roles(p, &roles) {
+            return Err(RsError::SecurityException(format!(
+                "user [{}] is not allowed to grant privileged roles {:?}",
+                p.username, roles
+            ))
+            .into());
+        }
+    }
     let full_name = val
         .get("full_name")
         .and_then(|v| v.as_str())
@@ -1129,6 +1204,7 @@ pub async fn delete_security_user(
 
 pub async fn put_security_role(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -1139,6 +1215,21 @@ pub async fn put_security_role(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
+    if state.security.enabled {
+        let p = principal
+            .as_ref()
+            .map(|e| &e.0)
+            .ok_or_else(|| RsError::SecurityException("missing authentication credentials".into()))?;
+        if !state.security.is_superuser(p)
+            && (name == "superuser" || cluster.iter().any(|c| c == "all"))
+        {
+            return Err(RsError::SecurityException(format!(
+                "user [{}] is not allowed to define superuser or cluster:all role [{name}]",
+                p.username
+            ))
+            .into());
+        }
+    }
     let indices: Vec<IndexPrivilegeRule> = val
         .get("indices")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1172,7 +1263,7 @@ pub async fn delete_security_role(
 
 pub async fn create_api_key(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    principal_ext: Option<Extension<AuthenticatedPrincipal>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let val: Value = serde_json::from_slice(&body)
@@ -1186,21 +1277,31 @@ pub async fn create_api_key(
         .get("expiration")
         .and_then(|v| v.as_str())
         .and_then(parse_duration_ms)
-        .map(|d| chrono::Utc::now().timestamp_millis() + d);
+        .map(|d| chrono::Utc::now().timestamp_millis().saturating_add(d.max(0)));
 
-    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let principal = state.security.authenticate_header(auth).unwrap_or(
-        rs_security::AuthenticatedPrincipal {
-            username: "elastic".into(),
+    let principal = if state.security.enabled {
+        principal_ext
+            .map(|e| e.0)
+            .ok_or_else(|| RsError::SecurityException("missing authentication credentials".into()))?
+    } else {
+        principal_ext.map(|e| e.0).unwrap_or(AuthenticatedPrincipal {
+            username: "anonymous".into(),
             roles: vec!["superuser".into()],
             auth_type: "anonymous".into(),
-        },
-    );
+        })
+    };
     let roles: Vec<String> = val
         .get("roles")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_else(|| principal.roles.clone());
+    if state.security.enabled && !state.security.can_grant_roles(&principal, &roles) {
+        return Err(RsError::SecurityException(format!(
+            "user [{}] is not allowed to issue API key with roles {:?}",
+            principal.username, roles
+        ))
+        .into());
+    }
 
     let (id, api_key, encoded) =
         state
@@ -1272,6 +1373,7 @@ pub async fn change_security_password(
 
 pub async fn put_role_mapping(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -1282,6 +1384,19 @@ pub async fn put_role_mapping(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
+    if state.security.enabled {
+        let p = principal
+            .as_ref()
+            .map(|e| &e.0)
+            .ok_or_else(|| RsError::SecurityException("missing authentication credentials".into()))?;
+        if !state.security.can_grant_roles(p, &roles) {
+            return Err(RsError::SecurityException(format!(
+                "user [{}] is not allowed to map privileged roles {:?}",
+                p.username, roles
+            ))
+            .into());
+        }
+    }
     let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
     let rules = val.get("rules").cloned().unwrap_or(json!({}));
     let created = state.security.upsert_role_mapping(RoleMappingSpec {
@@ -1420,11 +1535,20 @@ pub async fn cluster_reroute(
 
 // ==================== Tasks & Async Search (`/_tasks`, `/_async_search`) ====================
 
-pub async fn list_tasks(State(state): State<AppState>) -> Response {
+pub async fn list_tasks(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+) -> Response {
     let tasks = state.coord.tasks.list_tasks(true);
     let mut node_tasks = Map::new();
     for t in tasks {
-        node_tasks.insert(t.id.clone(), t.to_es_task_json());
+        if state
+            .security
+            .authorize_owner(principal.as_ref().map(|p| &p.0), t.owner.as_deref())
+            .is_ok()
+        {
+            node_tasks.insert(t.id.clone(), t.to_es_task_json());
+        }
     }
     let node_key = format!("node-{}", state.coord.node_id);
     let mut nodes_map = Map::new();
@@ -1441,6 +1565,7 @@ pub async fn list_tasks(State(state): State<AppState>) -> Response {
 
 pub async fn get_task(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let rec = state
@@ -1448,13 +1573,25 @@ pub async fn get_task(
         .tasks
         .get_task(&id)
         .ok_or_else(|| RsError::IndexNotFound(format!("task [{id}] not found")))?;
+    state
+        .security
+        .authorize_owner(principal.as_ref().map(|p| &p.0), rec.owner.as_deref())?;
     Ok(es_ok(rec.to_es_get_json()))
 }
 
 pub async fn cancel_task(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
+    let existing = state
+        .coord
+        .tasks
+        .get_task(&id)
+        .ok_or_else(|| RsError::IndexNotFound(format!("task [{id}] not found")))?;
+    state
+        .security
+        .authorize_owner(principal.as_ref().map(|p| &p.0), existing.owner.as_deref())?;
     let rec = state
         .coord
         .tasks
@@ -1517,11 +1654,28 @@ async fn async_search_impl(
         .unwrap_or(1_000)
         .max(0) as u64;
 
-    let id = state.coord.tasks.start_async_search(keep_ms);
+    let eff_pattern = if state.security.enabled {
+        let allowed = state.resolve_authorized_read_pattern(principal.as_ref(), &pattern)?;
+        allowed
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        pattern.clone()
+    };
+    let owner = principal.as_ref().map(|p| p.username.clone());
+    let id = state.coord.tasks.start_async_search_with_owner(keep_ms, owner);
     let st = state.clone();
     let id_bg = id.clone();
     let jh = tokio::spawn(async move {
-        match st.coord.distributed_search(&pattern, req).await {
+        if eff_pattern.is_empty() && st.security.enabled {
+            st.coord
+                .tasks
+                .complete_async_search(&id_bg, rs_query::SearchResponse::empty().to_es_json());
+            return;
+        }
+        match st.coord.distributed_search(&eff_pattern, req).await {
             Ok(resp) => st.coord.tasks.complete_async_search(&id_bg, resp.to_es_json()),
             Err(e) => st.coord.tasks.fail_async_search(&id_bg, e.to_string()),
         }
@@ -1540,6 +1694,7 @@ async fn async_search_impl(
 
 pub async fn get_async_search(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let rec = state
@@ -1547,11 +1702,15 @@ pub async fn get_async_search(
         .tasks
         .get_async_search(&id)
         .ok_or_else(|| RsError::IndexNotFound(format!("async search [{id}] not found")))?;
+    state
+        .security
+        .authorize_owner(principal.as_ref().map(|p| &p.0), rec.owner.as_deref())?;
     Ok(es_ok(rec.to_es_json()))
 }
 
 pub async fn async_search_status(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let rec = state
@@ -1559,6 +1718,9 @@ pub async fn async_search_status(
         .tasks
         .get_async_search(&id)
         .ok_or_else(|| RsError::IndexNotFound(format!("async search [{id}] not found")))?;
+    state
+        .security
+        .authorize_owner(principal.as_ref().map(|p| &p.0), rec.owner.as_deref())?;
     Ok(es_ok(json!({
         "id": rec.id,
         "is_running": rec.is_running,
@@ -1570,10 +1732,17 @@ pub async fn async_search_status(
 
 pub async fn delete_async_search(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    if !state.coord.tasks.delete_async_search(&id) {
-        return Err(RsError::IndexNotFound(format!("async search [{id}] not found")).into());
-    }
+    let rec = state
+        .coord
+        .tasks
+        .get_async_search(&id)
+        .ok_or_else(|| RsError::IndexNotFound(format!("async search [{id}] not found")))?;
+    state
+        .security
+        .authorize_owner(principal.as_ref().map(|p| &p.0), rec.owner.as_deref())?;
+    state.coord.tasks.delete_async_search(&id);
     Ok(es_ok(json!({ "acknowledged": true })))
 }

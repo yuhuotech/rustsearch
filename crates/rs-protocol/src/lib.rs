@@ -128,11 +128,32 @@ pub async fn security_auth_middleware(
         }
     };
 
-    let (index_target, privilege) = classify_request_privilege(req.method(), &path);
-    if !state
-        .security
-        .authorize(&principal, index_target.as_deref(), privilege)
-    {
+    // Any authenticated principal may inspect their own identity.
+    if path == "/_security/_authenticate" {
+        state.security.record_audit(
+            "access_granted",
+            &principal.username,
+            &method_str,
+            &path,
+            true,
+            "ok",
+        );
+        req.extensions_mut().insert(principal);
+        return next.run(req).await;
+    }
+
+    let (index_target, privilege, defer_to_handler) =
+        classify_request_privilege(req.method(), &path);
+    let authorized = if defer_to_handler {
+        true
+    } else if let Some(ref target) = index_target {
+        state
+            .ensure_index_action(Some(&principal), target, privilege)
+            .is_ok()
+    } else {
+        state.security.authorize(&principal, None, privilege)
+    };
+    if !authorized {
         let msg = format!(
             "action [{:?}] is unauthorized for user [{}] with roles {:?}",
             privilege, principal.username, principal.roles
@@ -155,12 +176,18 @@ pub async fn security_auth_middleware(
     next.run(req).await
 }
 
-fn classify_request_privilege(method: &Method, path: &str) -> (Option<String>, ActionPrivilege) {
+/// Returns `(index_target, required_privilege, defer_index_auth_to_handler)`.
+/// When `defer_index_auth_to_handler` is true, the middleware enforces authentication and the
+/// handler validates per-target index privileges and/or resource ownership.
+fn classify_request_privilege(
+    method: &Method,
+    path: &str,
+) -> (Option<String>, ActionPrivilege, bool) {
     if path == "/_ui/api/security" || path.starts_with("/_ui/api/security/") {
-        return (None, ActionPrivilege::ClusterAdmin);
+        return (None, ActionPrivilege::ClusterAdmin, false);
     }
-    if path.starts_with("/_security") && path != "/_security/_authenticate" {
-        return (None, ActionPrivilege::ClusterAdmin);
+    if path.starts_with("/_security") {
+        return (None, ActionPrivilege::ClusterAdmin, false);
     }
     if path.starts_with("/_snapshot") || path.starts_with("/_ilm") {
         let p = if matches!(*method, Method::GET | Method::HEAD) {
@@ -168,8 +195,53 @@ fn classify_request_privilege(method: &Method, path: &str) -> (Option<String>, A
         } else {
             ActionPrivilege::ClusterAdmin
         };
-        return (None, p);
+        return (None, p, false);
     }
+
+    // Global data/session endpoints whose target indices or resource owners are checked in handlers.
+    if matches!(
+        path,
+        "/_bulk"
+            | "/_mget"
+            | "/_msearch"
+            | "/_search"
+            | "/_count"
+            | "/_async_search"
+            | "/_reindex"
+            | "/_pit"
+            | "/_tasks"
+    ) || path.starts_with("/_search/scroll")
+        || path.starts_with("/_async_search/")
+        || (path.starts_with("/_tasks/") && !path.ends_with("/_cancel"))
+    {
+        return (None, ActionPrivilege::Read, true);
+    }
+
+    // Cluster-wide mutating admin endpoints must always require ClusterAdmin (cluster: manage/all).
+    if path.starts_with("/_cluster/")
+        || path.starts_with("/_aliases")
+        || path.starts_with("/_data_stream")
+        || path.starts_with("/_index_template")
+        || path.starts_with("/_component_template")
+        || path.starts_with("/_template")
+        || path.starts_with("/_ingest/pipeline")
+        || path.starts_with("/_scripts")
+        || path.starts_with("/_tasks/")
+        || matches!(
+            path,
+            "/_forcemerge" | "/_refresh" | "/_flush" | "/_cache/clear"
+        )
+    {
+        let p = if matches!(*method, Method::GET | Method::HEAD)
+            || path == "/_cluster/allocation/explain"
+        {
+            ActionPrivilege::Read
+        } else {
+            ActionPrivilege::ClusterAdmin
+        };
+        return (None, p, false);
+    }
+
     let trimmed = path.trim_start_matches('/');
     let first_seg = trimmed.split('/').next().unwrap_or("");
     let index_target = if first_seg.is_empty() || first_seg.starts_with('_') {
@@ -190,14 +262,36 @@ fn classify_request_privilege(method: &Method, path: &str) -> (Option<String>, A
         || path.contains("/_explain/")
         || path.starts_with("/_search/scroll");
 
+    let is_manage_endpoint = index_target.is_some()
+        && ((*method == Method::DELETE && !path.contains("/_doc/"))
+            || path.ends_with("/_close")
+            || path.ends_with("/_open")
+            || path.ends_with("/_forcemerge")
+            || path.ends_with("/_cache/clear")
+            || path.contains("/_clone/")
+            || path.contains("/_shrink/")
+            || path.contains("/_split/")
+            || path.contains("/_rollover")
+            || (!matches!(*method, Method::GET | Method::HEAD)
+                && (path.ends_with("/_mapping") || path.ends_with("/_settings"))));
+
     let priv_level = if is_read_endpoint {
         ActionPrivilege::Read
-    } else if *method == Method::DELETE && index_target.is_some() && !path.contains("/_doc/") {
+    } else if is_manage_endpoint {
         ActionPrivilege::Manage
     } else {
         ActionPrivilege::Write
     };
-    (index_target, priv_level)
+
+    // For index-scoped wildcard reads (e.g. `/*/_search`), let the handler filter readable indices
+    // while explicit targets like `logs-1,secret_idx` are still checked here.
+    let defer_wildcard_read = is_read_endpoint
+        && index_target
+            .as_deref()
+            .map(|t| t == "_all" || t == "*")
+            .unwrap_or(false);
+
+    (index_target, priv_level, defer_wildcard_read)
 }
 
 /// Builds the complete Elasticsearch 8.x compatible REST router (Phase 1 ~ Phase 4 full API surface).
@@ -983,5 +1077,303 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(as_res["is_running"], false);
         assert_eq!(as_res["response"]["hits"]["total"]["value"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_rbac_prevents_global_cross_index_escalation_and_session_hijack() {
+        use base64::Engine;
+        let dir = tempdir().unwrap();
+        let cfg = NodeConfig {
+            data_dir: dir.path().to_path_buf(),
+            transport_port: 29403,
+            security_enabled: true,
+            bootstrap_password: Some("adminpass".into()),
+            ..Default::default()
+        };
+        let engine = Arc::new(StorageEngine::open(cfg).unwrap());
+        let coord = ClusterCoordinator::start(engine).await.unwrap();
+        let security =
+            Arc::new(SecurityManager::open(dir.path(), true, Some("adminpass")).unwrap());
+        let telemetry = Arc::new(Telemetry::new(100));
+        let state = AppState::new(coord, security, telemetry);
+        let app = es_router(state.clone()).with_state(state);
+
+        let admin_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("elastic:adminpass")
+        );
+
+        let send_raw = |method: Method, uri: &str, auth: &str, body_bytes: Vec<u8>, ct: &str| {
+            let app_c = app.clone();
+            let auth_s = auth.to_string();
+            let uri_s = uri.to_string();
+            let ct_s = ct.to_string();
+            async move {
+                let resp = app_c
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri_s)
+                            .header("authorization", auth_s)
+                            .header("content-type", ct_s)
+                            .body(Body::from(body_bytes))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let val: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+                (st, val)
+            }
+        };
+        let send = |method: Method, uri: &str, auth: &str, body_opt: Option<Value>| {
+            let bytes = body_opt
+                .map(|v| serde_json::to_vec(&v).unwrap())
+                .unwrap_or_default();
+            send_raw(method, uri, auth, bytes, "application/json")
+        };
+
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/logs-1/_doc/1?refresh=true",
+                &admin_auth,
+                Some(json!({ "msg": "public log" }))
+            )
+            .await
+            .0,
+            201
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/secret_idx/_doc/s1?refresh=true",
+                &admin_auth,
+                Some(json!({ "msg": "top secret" }))
+            )
+            .await
+            .0,
+            201
+        );
+        assert_eq!(
+            send(
+                Method::POST,
+                "/_aliases",
+                &admin_auth,
+                Some(json!({ "actions": [{ "add": { "index": "secret_idx", "alias": "logs-secret-alias" } }] }))
+            )
+            .await
+            .0,
+            200
+        );
+
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/_security/role/logs_ro",
+                &admin_auth,
+                Some(json!({
+                    "cluster": ["monitor"],
+                    "indices": [{ "names": ["logs-*"], "privileges": ["read"] }]
+                }))
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/_security/user/logs_user",
+                &admin_auth,
+                Some(json!({ "password": "pw", "roles": ["logs_ro"] }))
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/_security/role/cluster_mgr",
+                &admin_auth,
+                Some(json!({
+                    "cluster": ["manage"],
+                    "indices": [{ "names": ["logs-*"], "privileges": ["read"] }]
+                }))
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/_security/user/mgr_user",
+                &admin_auth,
+                Some(json!({ "password": "pw", "roles": ["cluster_mgr"] }))
+            )
+            .await
+            .0,
+            200
+        );
+
+        let logs_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("logs_user:pw")
+        );
+        let mgr_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("mgr_user:pw")
+        );
+
+        let bulk_secret = b"{\"index\":{\"_index\":\"secret_idx\",\"_id\":\"pwn\"}}\n{\"msg\":\"hacked\"}\n".to_vec();
+        assert_eq!(
+            send_raw(Method::POST, "/_bulk?refresh=true", &logs_auth, bulk_secret.clone(), "application/x-ndjson").await.0,
+            403
+        );
+        assert_eq!(
+            send_raw(Method::POST, "/logs-1/_bulk?refresh=true", &logs_auth, bulk_secret, "application/x-ndjson").await.0,
+            403
+        );
+
+        assert_eq!(
+            send(Method::POST, "/logs-1,secret_idx/_search", &logs_auth, Some(json!({}))).await.0,
+            403
+        );
+        assert_eq!(
+            send(Method::DELETE, "/logs-1,secret_idx", &logs_auth, None).await.0,
+            403
+        );
+
+        assert_eq!(
+            send(Method::POST, "/logs-secret-alias/_search", &logs_auth, Some(json!({}))).await.0,
+            403
+        );
+
+        let (st, all_s) = send(Method::POST, "/_search", &logs_auth, Some(json!({}))).await;
+        assert_eq!(st, 200);
+        let hit_indices: Vec<&str> = all_s["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["_index"].as_str())
+            .collect();
+        assert!(hit_indices.contains(&"logs-1"));
+        assert!(!hit_indices.contains(&"secret_idx"));
+
+        assert_eq!(
+            send(
+                Method::POST,
+                "/_mget",
+                &logs_auth,
+                Some(json!({ "docs": [{ "_index": "secret_idx", "_id": "s1" }] }))
+            )
+            .await
+            .0,
+            403
+        );
+        let msearch_body = b"{\"index\":\"secret_idx\"}\n{\"query\":{\"match_all\":{}}}\n".to_vec();
+        assert_eq!(
+            send_raw(Method::POST, "/_msearch", &logs_auth, msearch_body, "application/x-ndjson").await.0,
+            403
+        );
+
+        for (method, path, body) in [
+            (Method::POST, "/_aliases", Some(json!({ "actions": [] }))),
+            (Method::PUT, "/_cluster/settings", Some(json!({ "transient": {} }))),
+            (Method::PUT, "/_ingest/pipeline/pwn", Some(json!({ "processors": [] }))),
+            (Method::PUT, "/_scripts/pwn", Some(json!({ "script": { "source": "1" } }))),
+            (
+                Method::POST,
+                "/_reindex",
+                Some(json!({ "source": { "index": "secret_idx" }, "dest": { "index": "logs-leak" } })),
+            ),
+        ] {
+            assert_eq!(
+                send(method, path, &logs_auth, body).await.0,
+                403,
+                "expected 403 for monitor user on {path}"
+            );
+        }
+
+        assert_eq!(
+            send(
+                Method::POST,
+                "/_security/api_key",
+                &mgr_auth,
+                Some(json!({ "name": "escalate", "roles": ["superuser"] }))
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            send(
+                Method::PUT,
+                "/_security/user/evil_admin",
+                &mgr_auth,
+                Some(json!({ "password": "pw", "roles": ["superuser"] }))
+            )
+            .await
+            .0,
+            403
+        );
+
+        let (st, pit_v) = send(Method::POST, "/secret_idx/_pit?keep_alive=1m", &admin_auth, None).await;
+        assert_eq!(st, 200);
+        let pit_id = pit_v["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            send(
+                Method::POST,
+                "/_search",
+                &logs_auth,
+                Some(json!({ "pit": { "id": pit_id } }))
+            )
+            .await
+            .0,
+            403
+        );
+
+        let (st, sc_v) = send(
+            Method::POST,
+            "/secret_idx/_search?scroll=1m",
+            &admin_auth,
+            Some(json!({ "size": 1 })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let scroll_id = sc_v["_scroll_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            send(
+                Method::POST,
+                "/_search/scroll",
+                &logs_auth,
+                Some(json!({ "scroll": "1m", "scroll_id": scroll_id }))
+            )
+            .await
+            .0,
+            403
+        );
+
+        let (st, as_v) = send(
+            Method::POST,
+            "/secret_idx/_async_search?wait_for_completion_timeout=2s",
+            &admin_auth,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let as_id = as_v["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            send(Method::GET, &format!("/_async_search/{as_id}"), &logs_auth, None)
+                .await
+                .0,
+            403
+        );
     }
 }

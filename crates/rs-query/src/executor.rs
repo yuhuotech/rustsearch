@@ -94,6 +94,23 @@ pub struct DistributedPartialResult {
 }
 
 impl SearchResponse {
+    pub fn empty() -> Self {
+        Self {
+            took_ms: 0,
+            timed_out: false,
+            total_shards: 0,
+            successful_shards: 0,
+            total_hits: 0,
+            max_score: None,
+            hits: Vec::new(),
+            aggs: BTreeMap::new(),
+            suggest: BTreeMap::new(),
+            profile: None,
+            scroll_id: None,
+            pit_id: None,
+        }
+    }
+
     pub fn to_es_json(&self) -> Value {
         let hits_arr: Vec<Value> = self
             .hits

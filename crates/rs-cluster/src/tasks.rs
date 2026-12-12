@@ -17,6 +17,8 @@ pub struct TaskRecord {
     pub completed: bool,
     pub response: Option<Value>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 impl TaskRecord {
@@ -64,6 +66,8 @@ pub struct AsyncSearchRecord {
     pub expiration_time_in_millis: i64,
     pub response: Option<Value>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 impl AsyncSearchRecord {
@@ -103,6 +107,16 @@ impl TaskManager {
     }
 
     pub fn start_task(&self, action: &str, description: &str, cancellable: bool) -> String {
+        self.start_task_with_owner(action, description, cancellable, None)
+    }
+
+    pub fn start_task_with_owner(
+        &self,
+        action: &str,
+        description: &str,
+        cancellable: bool,
+        owner: Option<String>,
+    ) -> String {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}:{}", self.node_name, n);
         let rec = TaskRecord {
@@ -117,6 +131,7 @@ impl TaskManager {
             completed: false,
             response: None,
             error: None,
+            owner,
         };
         self.tasks.insert(id.clone(), rec);
         id
@@ -161,6 +176,14 @@ impl TaskManager {
     }
 
     pub fn start_async_search(&self, keep_alive_ms: i64) -> String {
+        self.start_async_search_with_owner(keep_alive_ms, None)
+    }
+
+    pub fn start_async_search_with_owner(
+        &self,
+        keep_alive_ms: i64,
+        owner: Option<String>,
+    ) -> String {
         let id = format!("Fm{}", uuid::Uuid::new_v4().simple());
         let now = Utc::now().timestamp_millis();
         self.async_searches.insert(
@@ -170,9 +193,10 @@ impl TaskManager {
                 is_partial: true,
                 is_running: true,
                 start_time_in_millis: now,
-                expiration_time_in_millis: now + keep_alive_ms.max(60_000),
+                expiration_time_in_millis: now.saturating_add(keep_alive_ms.clamp(60_000, 86_400_000)),
                 response: None,
                 error: None,
+                owner,
             },
         );
         id

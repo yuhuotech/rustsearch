@@ -9,7 +9,7 @@ use rs_query::{
     execute_search, execute_search_on_pit, explain_document,
 };
 use rs_schema::{AnalysisSettings, AnalyzerRegistry, IndexMapping, ScriptSpec, parse_duration_ms};
-use rs_security::AuthenticatedPrincipal;
+use rs_security::{ActionPrivilege, AuthenticatedPrincipal};
 use rs_storage::{BulkAction, IndexSettings, ShardWriteRequest, WriteOpType};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -785,6 +785,7 @@ async fn mget_impl(
 
     let mut docs_out = Vec::with_capacity(pairs.len());
     for (idx, id, routing) in pairs {
+        state.ensure_index_action(principal.as_ref(), &idx, ActionPrivilege::Read)?;
         match state.engine.get_doc(&idx, &id, routing.as_deref()) {
             Ok((resolved, Some(doc))) => {
                 let mut src: Value = serde_json::from_slice(&doc.source).unwrap_or(Value::Null);
@@ -939,12 +940,43 @@ async fn search_impl(
     let start = Instant::now();
     let mut resp = if let Some(pit_id) = req.pit_id.clone() {
         let pit = state.coord.sessions.get_pit(&pit_id)?;
+        state
+            .security
+            .authorize_owner(principal.as_ref(), pit.owner.as_deref())?;
         let breaker = state.coord.breaker.clone();
         tokio::task::spawn_blocking(move || execute_search_on_pit(&pit, &req, Some(&breaker)))
             .await
             .map_err(|e| RsError::Internal(format!("pit search join error: {e}")))??
     } else {
-        state.coord.distributed_search(&pattern, req).await?
+        let eff_pattern = if state.security.enabled {
+            let allowed = state.resolve_authorized_read_pattern(principal.as_ref(), &pattern)?;
+            if allowed.is_empty() {
+                let mut empty = rs_query::SearchResponse::empty();
+                empty.took_ms = start.elapsed().as_millis() as u64;
+                if let Some(ttl_ms) = scroll_ttl {
+                    let batch_sz = requested_page_size.max(1);
+                    let scroll_id = state.coord.sessions.create_scroll_with_owner(
+                        0,
+                        0,
+                        batch_sz,
+                        Vec::new(),
+                        0,
+                        ttl_ms,
+                        principal.as_ref().map(|p| p.username.clone()),
+                    );
+                    empty.scroll_id = Some(scroll_id);
+                }
+                return Ok(es_ok(empty.to_es_json()));
+            }
+            allowed
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            pattern.clone()
+        };
+        state.coord.distributed_search(&eff_pattern, req).await?
     };
     let took_us = start.elapsed().as_micros() as u64;
 
@@ -977,13 +1009,14 @@ async fn search_impl(
             .unwrap_or_default();
         let batch_sz = requested_page_size.max(1);
         let first_len = batch_sz.min(all_json_hits.len());
-        let scroll_id = state.coord.sessions.create_scroll(
+        let scroll_id = state.coord.sessions.create_scroll_with_owner(
             resp.total_hits,
             resp.total_shards,
             batch_sz,
             all_json_hits,
             first_len,
             ttl_ms,
+            principal.as_ref().map(|p| p.username.clone()),
         );
         resp.hits.truncate(first_len);
         resp.scroll_id = Some(scroll_id);
@@ -1035,6 +1068,7 @@ async fn msearch_impl(
             .unwrap_or("_all")
             .to_string();
 
+        let authorized_indices = state.resolve_authorized_read_pattern(principal.as_ref(), &target)?;
         match serde_json::from_str::<Value>(body_line)
             .map_err(RsError::from)
             .and_then(|bv| {
@@ -1042,8 +1076,7 @@ async fn msearch_impl(
                 if let Some(ref p) = principal {
                     apply_dls_fls_to_search(&state, p, &target, &mut req)?;
                 }
-                let indices = state.engine.resolve_indices(&target)?;
-                execute_search(&indices, &req)
+                execute_search(&authorized_indices, &req)
             }) {
             Ok(resp) => {
                 let mut val = resp.to_es_json();
@@ -1109,9 +1142,25 @@ async fn count_impl(
     } else {
         req.query
     };
+    let eff_pattern = if state.security.enabled {
+        let allowed = state.resolve_authorized_read_pattern(principal.as_ref(), &pattern)?;
+        if allowed.is_empty() {
+            return Ok(es_ok(json!({
+                "count": 0,
+                "_shards": { "total": 0, "successful": 0, "skipped": 0, "failed": 0 }
+            })));
+        }
+        allowed
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        pattern
+    };
     let (count, shards) = state
         .coord
-        .distributed_count(&pattern, eff_query, req.now_ms)
+        .distributed_count(&eff_pattern, eff_query, req.now_ms)
         .await?;
     Ok(es_ok(json!({
         "count": count,
@@ -1126,10 +1175,17 @@ async fn count_impl(
 
 pub async fn delete_by_query(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(pattern): Path<String>,
     Query(params): Query<DocWriteParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    let owner = principal.as_ref().map(|p| p.0.username.clone());
+    state.ensure_index_action(
+        principal.as_ref().map(|p| &p.0),
+        &pattern,
+        ActionPrivilege::Write,
+    )?;
     let start = Instant::now();
     let req = if body.is_empty() {
         SearchRequest::default()
@@ -1140,10 +1196,11 @@ pub async fn delete_by_query(
     };
     let refresh = parse_refresh_param(params.refresh.as_deref());
     if params.wait_for_completion == Some(false) {
-        let tid = state.coord.tasks.start_task(
+        let tid = state.coord.tasks.start_task_with_owner(
             "indices:data/write/delete/byquery",
             &format!("delete-by-query [{pattern}]"),
             true,
+            owner,
         );
         let st = state.clone();
         let tid_bg = tid.clone();
@@ -1439,8 +1496,14 @@ pub async fn close_index(
 
 pub async fn clone_index(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path((source, target)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    state.ensure_index_action(
+        principal.as_ref().map(|p| &p.0),
+        &target,
+        ActionPrivilege::Manage,
+    )?;
     let docs = state.engine.clone_or_reshard_index(&source, &target, None)?;
     Ok(es_ok(json!({
         "acknowledged": true,
@@ -1452,9 +1515,15 @@ pub async fn clone_index(
 
 pub async fn shrink_index(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path((source, target)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    state.ensure_index_action(
+        principal.as_ref().map(|p| &p.0),
+        &target,
+        ActionPrivilege::Manage,
+    )?;
     let new_shards = if body.is_empty() {
         1
     } else {
@@ -1477,9 +1546,15 @@ pub async fn shrink_index(
 
 pub async fn split_index(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path((source, target)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    state.ensure_index_action(
+        principal.as_ref().map(|p| &p.0),
+        &target,
+        ActionPrivilege::Manage,
+    )?;
     let new_shards = if body.is_empty() {
         2
     } else {
