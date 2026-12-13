@@ -1,0 +1,9 @@
+{
+  "name": "rustsearch-es8-compat-nodejs",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@elastic/elasticsearch": "^8.15.0"
+  }
+}

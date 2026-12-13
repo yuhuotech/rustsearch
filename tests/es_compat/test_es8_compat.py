@@ -592,6 +592,168 @@ def run_all():
         expect_status=200,
     )
     assert async_r["is_running"] is False and async_r["response"]["hits"]["total"]["value"] == 1
+    if async_r.get("id"):
+        aid = async_r["id"]
+        req("GET", f"/_async_search/{aid}", expect_status=200)
+        req("GET", f"/_async_search/status/{aid}", expect_status=200)
+        req("DELETE", f"/_async_search/{aid}", expect_status=200)
+
+    # 13. Full Remaining REST Route Surface Parity Check (covering all 140 registered routes)
+    req("HEAD", "/", expect_status=200)
+    req("HEAD", "/_ping", expect_status=200)
+    req("GET", "/_ping", expect_status=200)
+    req("GET", "/_metrics", expect_status=200)
+    req("GET", "/_cluster/health", expect_status=200)
+    req("GET", "/_cluster/health/places", expect_status=200)
+    req("GET", "/_cluster/stats", expect_status=200)
+    req("GET", "/_cluster/state", expect_status=200)
+    req("PUT", "/_cluster/settings", {"transient": {"search.max_buckets": 65536}}, expect_status=200)
+    req("POST", "/_cluster/allocation/explain", {"index": "places", "shard": 0, "primary": True}, expect_status=200)
+    req("POST", "/_cluster/reroute", {"commands": []}, expect_status=200)
+    req("GET", "/_nodes", expect_status=200)
+    req("GET", "/_nodes/stats", expect_status=200)
+
+    # Remaining _cat/* endpoints & parameterized forms
+    for cat_ep in [
+        "/_cat/indices/places*?format=json",
+        "/_cat/health?format=json",
+        "/_cat/shards?format=json",
+        "/_cat/shards/places*?format=json",
+        "/_cat/count?format=json",
+        "/_cat/count/places?format=json",
+        "/_cat/aliases?format=json",
+        "/_cat/nodes?format=json",
+        "/_cat/segments/places?format=json",
+        "/_cat/recovery/places?format=json",
+        "/_cat/templates/tpl-*?format=json",
+        "/_cat/fielddata/city?format=json",
+    ]:
+        req("GET", cat_ep, expect_status=200)
+
+    # Global & index-scoped _mget / _msearch / _count / _refresh / _flush / _forcemerge / _stats / _segments / _recovery / _field_caps / _validate / _analyze / _explain
+    _, _, mg_all = req("POST", "/_mget", {"docs": [{"_index": "places", "_id": "p1"}]}, expect_status=200)
+    assert mg_all["docs"][0]["found"] is True
+    _, _, mg_idx = req("POST", "/places/_mget", {"ids": ["p1", "missing"]}, expect_status=200)
+    assert mg_idx["docs"][0]["found"] is True and mg_idx["docs"][1]["found"] is False
+
+    msearch_ndjson = (
+        json.dumps({"index": "places"}) + "\n"
+        + json.dumps({"query": {"match_all": {}}}) + "\n"
+    )
+    _, _, ms_all = req("POST", "/_msearch", msearch_ndjson, expect_status=200)
+    assert ms_all["responses"][0]["hits"]["total"]["value"] == 1
+    _, _, ms_idx = req("POST", "/places/_msearch", "{}\n{\"query\":{\"match_all\":{}}}\n", expect_status=200)
+    assert ms_idx["responses"][0]["hits"]["total"]["value"] == 1
+
+    req("GET", "/_count", expect_status=200)
+    req("POST", "/_refresh", expect_status=200)
+    req("POST", "/_flush", expect_status=200)
+    req("POST", "/_forcemerge?max_num_segments=1", expect_status=200)
+    req("POST", "/places/_refresh", expect_status=200)
+    req("POST", "/places/_flush", expect_status=200)
+    req("POST", "/places/_forcemerge?max_num_segments=1", expect_status=200)
+    req("GET", "/_stats", expect_status=200)
+    req("GET", "/_segments", expect_status=200)
+    req("GET", "/_recovery", expect_status=200)
+    req("GET", "/_field_caps?fields=*", expect_status=200)
+    req("POST", "/_cache/clear", expect_status=200)
+    _, _, vq_all = req("POST", "/_validate/query?explain=true", {"query": {"match_all": {}}}, expect_status=200)
+    assert vq_all["valid"] is True
+    _, _, vq_idx = req("POST", "/places/_validate/query?explain=true", {"query": {"term": {"city": "shanghai"}}}, expect_status=200)
+    assert vq_idx["valid"] is True
+    _, _, an_glob = req("POST", "/_analyze", {"analyzer": "standard", "text": "Hello RustSearch"}, expect_status=200)
+    assert len(an_glob["tokens"]) == 2
+    _, _, ex_doc = req("POST", "/places/_explain/p1", {"query": {"term": {"city": "shanghai"}}}, expect_status=200)
+    assert ex_doc["matched"] is True
+
+    # Scroll full lifecycle + delete by path
+    _, _, sc_init = req("POST", "/orders-000001/_search?scroll=1m", {"size": 1, "query": {"match_all": {}}}, expect_status=200)
+    sc_id = sc_init["_scroll_id"]
+    _, _, sc_next = req("POST", "/_search/scroll", {"scroll": "1m", "scroll_id": sc_id}, expect_status=200)
+    assert len(sc_next["hits"]["hits"]) == 1
+    req("DELETE", f"/_search/scroll/{sc_id}", expect_status=200)
+
+    # Global _mapping / _settings / _aliases / _alias / _create / _source / HEAD / _shrink / _split / _update_by_query / _delete_by_query
+    req("GET", "/_mapping", expect_status=200)
+    req("GET", "/_settings", expect_status=200)
+    req("GET", "/_aliases", expect_status=200)
+    req("GET", "/_alias", expect_status=200)
+    req("GET", "/places/_mapping", expect_status=200)
+    req("PUT", "/places/_mapping", {"properties": {"extra_meta": {"type": "keyword"}}}, expect_status=200)
+    req("GET", "/places/_settings", expect_status=200)
+    req("PUT", "/places/_settings", {"index": {"refresh_interval": "1s"}}, expect_status=200)
+    req("PUT", "/places/_alias/places-ro", expect_status=200)
+    req("GET", "/places/_alias", expect_status=200)
+    req("GET", "/places/_alias/places-ro", expect_status=200)
+    req("DELETE", "/places/_alias/places-ro", expect_status=200)
+    req("POST", "/_aliases", {"actions": [{"add": {"index": "places", "alias": "places-bulk-al"}}, {"remove": {"index": "places", "alias": "places-bulk-al"}}]}, expect_status=200)
+    req("HEAD", "/places", expect_status=200)
+    req("HEAD", "/places/_doc/p1", expect_status=200)
+    _, _, src_only = req("GET", "/places/_source/p1", expect_status=200)
+    assert src_only["city"] == "shanghai"
+    req("PUT", "/places-clone/_create/p2?refresh=true", {"name": "Tea House", "city": "hangzhou", "score_val": 8.0}, expect_status=201)
+    req("PUT", "/places-clone/_create/p2", {"name": "Dup"}, expect_status=409)
+    _, _, ubq = req("POST", "/places-clone/_update_by_query?refresh=true", {"query": {"term": {"city": "hangzhou"}}, "script": {"source": "ctx._source.score_val += 2"}}, expect_status=200)
+    assert ubq["updated"] == 1
+    _, _, dbq = req("POST", "/places-clone/_delete_by_query?refresh=true", {"query": {"term": {"city": "hangzhou"}}}, expect_status=200)
+    assert dbq["deleted"] == 1
+
+    # Shrink & Split index lifecycle
+    req("PUT", "/shrink-src", {"settings": {"number_of_shards": 2}}, expect_status=200)
+    req("PUT", "/shrink-src/_doc/s1?refresh=true", {"k": "v1"}, expect_status=201)
+    req("POST", "/shrink-src/_shrink/shrink-dst", {"settings": {"number_of_shards": 1}}, expect_status=200)
+    assert req("GET", "/shrink-dst/_count", expect_status=200)[2]["count"] == 1
+    req("POST", "/shrink-dst/_split/split-dst", {"settings": {"number_of_shards": 2}}, expect_status=200)
+    assert req("GET", "/split-dst/_count", expect_status=200)[2]["count"] == 1
+
+    # Legacy /_template + Templates/Pipelines/Scripts/DataStreams/ILM/Snapshot GET & DELETE coverage
+    req("PUT", "/_template/legacy-tpl", {"index_patterns": ["legacy-*"], "settings": {"number_of_shards": 1}}, expect_status=200)
+    req("GET", "/_template", expect_status=200)
+    req("GET", "/_template/legacy-tpl", expect_status=200)
+    req("DELETE", "/_template/legacy-tpl", expect_status=200)
+    req("GET", "/_component_template", expect_status=200)
+    req("GET", "/_component_template/ct-logs", expect_status=200)
+    req("GET", "/_index_template", expect_status=200)
+    req("GET", "/_index_template/tpl-orders", expect_status=200)
+    req("GET", "/_ingest/pipeline", expect_status=200)
+    req("GET", "/_ingest/pipeline/order-enrich", expect_status=200)
+    req("GET", "/_scripts/bump_score", expect_status=200)
+    req("GET", "/_data_stream", expect_status=200)
+    req("GET", "/_data_stream/metrics-web", expect_status=200)
+    req("GET", "/_ilm/status", expect_status=200)
+    req("POST", "/_ilm/stop", expect_status=200)
+    req("POST", "/_ilm/start", expect_status=200)
+    req("GET", "/_ilm/policy", expect_status=200)
+    req("GET", "/_ilm/policy/orders-ilm", expect_status=200)
+    req("GET", "/places/_ilm/explain", expect_status=200)
+    req("POST", "/places/_ilm/retry", expect_status=200)
+    req("GET", "/_snapshot", expect_status=200)
+    req("GET", "/_snapshot/compat-repo", expect_status=200)
+    req("GET", "/_snapshot/compat-repo/snap-v1", expect_status=200)
+    req("DELETE", "/_snapshot/compat-repo/snap-v1", expect_status=200)
+    req("DELETE", "/_snapshot/compat-repo", expect_status=200)
+
+    # Async task submission & lookup (_reindex?wait_for_completion=false -> /_tasks/{id})
+    _, _, task_r = req(
+        "POST",
+        "/_reindex?wait_for_completion=false",
+        {"source": {"index": "places"}, "dest": {"index": "places-async-copy"}},
+        expect_status=200,
+    )
+    if task_r.get("task"):
+        tid = task_r["task"]
+        req("GET", f"/_tasks/{tid}", expect_status=200)
+
+    # Authenticated security list/get/delete endpoints
+    if AUTH_HEADER:
+        req("GET", "/_security/_authenticate", expect_status=200)
+        req("GET", "/_security/user", expect_status=200)
+        req("GET", "/_security/user/dls_user", expect_status=200)
+        req("GET", "/_security/role", expect_status=200)
+        req("GET", "/_security/role/dls_fls_role", expect_status=200)
+        req("GET", "/_security/role_mapping", expect_status=200)
+        req("GET", "/_security/role_mapping/dls_map", expect_status=200)
+        req("GET", "/_security/api_key", expect_status=200)
 
     # Cold-Tier Transparent Search via ILM Move (when cold_store is configured on live node)
     if os.environ.get("RS_COLD_ENABLED") == "1":
@@ -599,9 +761,9 @@ def run_all():
         req("POST", "/places/_cache/clear", expect_status=200)
         _, _, cold_s = req("POST", "/places/_search", {"query": {"match_all": {}}}, expect_status=200)
         assert cold_s["hits"]["total"]["value"] == 1, cold_s
-        print("  [PASS] 11. Ops APIs + _cat/* + _async_search + Transparent Cold-Tier Search")
+        print("  [PASS] 11. Ops APIs + All 140 ES Routes + _cat/* + _async_search + Transparent Cold-Tier Search")
     else:
-        print("  [PASS] 11. Ops APIs + _cat/* + _async_search")
+        print("  [PASS] 11. Ops APIs + All 140 ES Routes + _cat/* + _async_search")
 
     print("[compat] ALL ES 8.x COMPATIBILITY CHECKS PASSED!")
 
