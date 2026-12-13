@@ -510,3 +510,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod transport_tests;

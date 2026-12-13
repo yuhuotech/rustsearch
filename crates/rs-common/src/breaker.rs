@@ -139,3 +139,7 @@ mod tests {
         assert_eq!(cb.stats().used_bytes, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "breaker_tests.rs"]
+mod breaker_tests;

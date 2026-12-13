@@ -336,12 +336,17 @@ print(resp["hits"]["hits"])
 ## 测试与验证
 
 ```bash
-# 运行全部 12 个 Crate 的单元测试与集成测试（31 项测试：含 3 节点真 OpenRaft、冷层透明检索、SIMD、WAL 撕裂恢复、全量 Query/Agg、Painless VM、28 种 Ingest、HNSW、DLS/FLS 与 REST 协议）
+# 1. 运行全部 12 个 Crate 的单元测试与集成测试
 cargo test --workspace
 
-# 运行 ES 8.x 全链路黑盒兼容测试套件（11 大端到端场景，支持开启 RS_COLD_ENABLED=1 验证冷层透明检索）
-RS_TEST_URL=http://127.0.0.1:9200 python3 tests/es_compat/test_es8_compat.py
+# 2. 单元测试生产代码行覆盖率硬门禁（>= 85%，排除独立 *_tests.rs 测试文件）
+cargo llvm-cov --workspace --ignore-filename-regex '(^|/)(tests/|.*_tests\.rs$)' --fail-under-lines 85 --summary-only
+
+# 3. 一键运行全量 ES 8.x 协议兼容测试（全 140 条 REST 路由 + Python/Node.js/Go/Java/Rust/C/C++/PHP 真实客户端 + 冷层 + RBAC/DLS/FLS）
+bash tests/es_compat/run_all.sh
 ```
+
+完整测试治理规范与客户端列表详见 [AGENTS.md](AGENTS.md) 与 [docs/TESTING_SPEC.md](docs/TESTING_SPEC.md)。
 
 ---
 

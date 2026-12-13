@@ -149,7 +149,10 @@ async fn ensure_json_ok(resp: reqwest::Response, context: &str) -> anyhow::Resul
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    run_cli(Cli::parse()).await
+}
+
+async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let auth = resolve_auth(cli.auth, "RSCTL_AUTH");
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -562,38 +565,5 @@ async fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_rsctl_ndjson_escaping_path_encoding_bench_validation_and_bulk_errors() {
-        // 1. NDJSON metadata escaping prevents JSON/NDJSON injection
-        let meta = format_bulk_index_meta_line("my-idx", "a\"b\\c\nd").unwrap();
-        assert_eq!(meta.matches('\n').count(), 1);
-        let parsed: Value = serde_json::from_str(meta.trim()).unwrap();
-        assert_eq!(parsed["index"]["_index"], "my-idx");
-        assert_eq!(parsed["index"]["_id"], "a\"b\\c\nd");
-
-        // 2. Path segment encoding handles reserved URI characters
-        assert_eq!(encode_path_segment("a/b?c#d e%f"), "a%2Fb%3Fc%23d%20e%25f");
-        assert_eq!(encode_path_segment("logs-2026_01.0"), "logs-2026_01.0");
-
-        // 3. Bench parameter validation & safe percentile computation
-        assert!(validate_bench_params(0, 1).is_err());
-        assert!(validate_bench_params(10, 0).is_err());
-        assert!(validate_bench_params(10, 1).is_ok());
-        assert!(compute_latency_percentiles(&mut []).is_none());
-        let mut lats = [5.0, f64::NAN, 1.0, 10.0];
-        assert!(compute_latency_percentiles(&mut lats).is_some());
-
-        // 4. Bulk error inspection catches HTTP 200 responses with item errors
-        assert!(check_bulk_response_for_errors(&json!({"errors": false, "items": []})).is_ok());
-        assert!(
-            check_bulk_response_for_errors(&json!({
-                "errors": true,
-                "items": [{"index": {"status": 400, "error": {"type": "mapper_parsing_exception"}}}]
-            }))
-            .is_err()
-        );
-    }
-}
+#[path = "main_tests.rs"]
+mod main_tests;

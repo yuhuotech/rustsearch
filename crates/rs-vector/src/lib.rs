@@ -763,3 +763,6 @@ mod tests {
         assert_eq!(res[0].0, 199);
     }
 }
+
+#[cfg(test)]
+mod lib_tests;

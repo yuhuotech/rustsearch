@@ -971,3 +971,7 @@ mod tests {
         assert_eq!(d2["status"], json!(200));
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline_tests.rs"]
+mod pipeline_tests;

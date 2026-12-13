@@ -8,6 +8,7 @@ use rs_protocol::{AppState, es_router};
 use rs_security::SecurityManager;
 use rs_storage::StorageEngine;
 use rs_telemetry::Telemetry;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -138,7 +139,11 @@ async fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
 
-    let args = CliArgs::parse();
+    let cfg = build_config_from_args(CliArgs::parse())?;
+    run_server_with_shutdown(cfg, shutdown_signal()).await
+}
+
+fn build_config_from_args(args: CliArgs) -> anyhow::Result<NodeConfig> {
     let mut cfg = if let Some(path) = &args.config {
         NodeConfig::from_toml_file(path)?
     } else {
@@ -226,6 +231,32 @@ async fn main() -> anyhow::Result<()> {
     }
 
     validate_tls_config(&cfg)?;
+    Ok(cfg)
+}
+
+/// Ensures background loops and auxiliary listeners stop cleanly on graceful exit or early error.
+struct ShutdownCleanup {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tls_handles: Vec<axum_server::Handle>,
+}
+
+impl Drop for ShutdownCleanup {
+    fn drop(&mut self) {
+        for handle in &self.tls_handles {
+            handle.shutdown();
+        }
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn run_server_with_shutdown<F>(cfg: NodeConfig, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let simd = SimdCapabilities::detect();
     let engine = Arc::new(StorageEngine::open(cfg.clone())?);
@@ -237,23 +268,27 @@ async fn main() -> anyhow::Result<()> {
     )?);
     let telemetry = Arc::new(Telemetry::new(cfg.slow_query_threshold_ms));
     let state = AppState::new(coord.clone(), security.clone(), telemetry.clone());
+    let mut cleanup = ShutdownCleanup {
+        tasks: Vec::new(),
+        tls_handles: Vec::new(),
+    };
 
     // Background NRT refresh & tiered merge loop
     let maint_engine = engine.clone();
     let refresh_ms = cfg.refresh_interval_ms.max(200);
-    tokio::spawn(async move {
+    cleanup.tasks.push(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(refresh_ms));
         loop {
             ticker.tick().await;
             let eng = maint_engine.clone();
             let _ = tokio::task::spawn_blocking(move || eng.background_maintenance()).await;
         }
-    });
+    }));
 
     // Background telemetry time-series sampler (5s window)
     let tel_engine = engine.clone();
     let tel_ref = telemetry.clone();
-    tokio::spawn(async move {
+    cleanup.tasks.push(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         loop {
             ticker.tick().await;
@@ -262,7 +297,7 @@ async fn main() -> anyhow::Result<()> {
             let disk_bytes: u64 = stats.iter().map(|s| s.disk_size_bytes).sum();
             tel_ref.sample_tick(5.0, total_docs, disk_bytes);
         }
-    });
+    }));
 
     let app = build_http_app(state.clone());
 
@@ -279,23 +314,26 @@ async fn main() -> anyhow::Result<()> {
         let c_app = build_http_app(state);
         let c_addr: SocketAddr = format!("{}:{}", cfg.http_host, cp).parse()?;
         if let Some(c_tls) = tls_cfg.clone() {
+            let c_handle = axum_server::Handle::new();
+            cleanup.tls_handles.push(c_handle.clone());
             tracing::info!("Dedicated Console listening on https://127.0.0.1:{cp}/_ui");
-            tokio::spawn(async move {
+            cleanup.tasks.push(tokio::spawn(async move {
                 if let Err(err) = axum_server::bind_rustls(c_addr, c_tls)
+                    .handle(c_handle)
                     .serve(c_app.into_make_service())
                     .await
                 {
                     tracing::error!(error = %err, "Dedicated HTTPS console server exited with error");
                 }
-            });
+            }));
         } else {
             let c_listener = TcpListener::bind(c_addr).await?;
             tracing::info!("Dedicated Console listening on http://127.0.0.1:{cp}/_ui");
-            tokio::spawn(async move {
+            cleanup.tasks.push(tokio::spawn(async move {
                 if let Err(err) = axum::serve(c_listener, c_app).await {
                     tracing::error!(error = %err, "Dedicated HTTP console server exited with error");
                 }
-            });
+            }));
         }
     }
 
@@ -325,12 +363,12 @@ async fn main() -> anyhow::Result<()> {
         let handle = axum_server::Handle::new();
         let shutdown_handle = handle.clone();
         let shutdown_engine = engine.clone();
-        tokio::spawn(async move {
-            shutdown_signal().await;
+        cleanup.tasks.push(tokio::spawn(async move {
+            shutdown.await;
             tracing::info!("Shutting down RustSearch HTTPS gracefully, flushing segments...");
             let _ = tokio::task::spawn_blocking(move || shutdown_engine.refresh_indices(None)).await;
             shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
-        });
+        }));
         axum_server::bind_rustls(bind_addr, tls_cfg)
             .handle(handle)
             .serve(app.into_make_service())
@@ -340,7 +378,7 @@ async fn main() -> anyhow::Result<()> {
         let shutdown_engine = engine.clone();
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                shutdown_signal().await;
+                shutdown.await;
                 tracing::info!("Shutting down RustSearch gracefully, flushing segments...");
                 let _ = tokio::task::spawn_blocking(move || shutdown_engine.refresh_indices(None)).await;
             })
@@ -412,114 +450,5 @@ fn validate_tls_config(cfg: &NodeConfig) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn raw_http_status(addr: SocketAddr, path: &str, auth: Option<&str>) -> u16 {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-        if let Some(a) = auth {
-            req.push_str(&format!("Authorization: {a}\r\n"));
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
-        let head = String::from_utf8_lossy(&buf);
-        head.lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0)
-    }
-
-    #[test]
-    fn test_validate_tls_and_wal_sync_fail_fast() {
-        assert!(parse_wal_sync_mode("group_commit").is_ok());
-        assert!(parse_wal_sync_mode("always").is_ok());
-        assert!(parse_wal_sync_mode("none").is_ok());
-        assert!(parse_wal_sync_mode("sync").is_err());
-
-        let mut cfg = NodeConfig::default();
-        assert!(validate_tls_config(&cfg).is_ok());
-        cfg.tls_cert_path = Some(PathBuf::from("/tmp/cert.pem"));
-        assert!(validate_tls_config(&cfg).is_err());
-        cfg.tls_key_path = Some(PathBuf::from("/tmp/key.pem"));
-        assert!(validate_tls_config(&cfg).is_ok());
-        cfg.transport_tls_ca_path = Some(PathBuf::from("/tmp/ca.pem"));
-        assert!(validate_tls_config(&cfg).is_err());
-    }
-
-    #[tokio::test]
-    async fn test_console_api_enforces_auth_and_admin_rbac() {
-        let dir = std::env::temp_dir().join(format!(
-            "rs_console_auth_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = NodeConfig {
-            data_dir: dir.clone(),
-            transport_port: 29451,
-            security_enabled: true,
-            bootstrap_password: Some("adminpass".into()),
-            ..Default::default()
-        };
-        let engine = Arc::new(StorageEngine::open(cfg).unwrap());
-        let coord = ClusterCoordinator::start(engine).await.unwrap();
-        let security =
-            Arc::new(SecurityManager::open(&dir, true, Some("adminpass")).unwrap());
-        security
-            .upsert_user(
-                "bob".into(),
-                "bobpass".into(),
-                vec!["reader".into()],
-                None,
-                None,
-                true,
-            )
-            .unwrap();
-        let telemetry = Arc::new(Telemetry::new(100));
-        let state = AppState::new(coord, security, telemetry);
-        let app = build_http_app(state);
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        // Unauthenticated requests to /_ui/api/* must be rejected with 401
-        assert_eq!(raw_http_status(addr, "/_ui/api/security", None).await, 401);
-        assert_eq!(raw_http_status(addr, "/_ui/api/overview", None).await, 401);
-
-        // Reader (bob:bobpass -> Ym9iOmJvYnBhc3M=) can view overview, NOT security panel
-        let bob_auth = "Basic Ym9iOmJvYnBhc3M=";
-        assert_eq!(
-            raw_http_status(addr, "/_ui/api/overview", Some(bob_auth)).await,
-            200
-        );
-        assert_eq!(
-            raw_http_status(addr, "/_ui/api/security", Some(bob_auth)).await,
-            403
-        );
-
-        // Superuser (elastic:adminpass -> ZWxhc3RpYzphZG1pbnBhc3M=) can view security panel
-        let admin_auth = "Basic ZWxhc3RpYzphZG1pbnBhc3M=";
-        assert_eq!(
-            raw_http_status(addr, "/_ui/api/security", Some(admin_auth)).await,
-            200
-        );
-
-        // Static UI entry remains reachable without credentials so login dialog can load
-        let ui_status = raw_http_status(addr, "/_ui/", None).await;
-        assert!(ui_status == 200 || ui_status == 404);
-
-        server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "main_tests.rs"]
+mod main_tests;

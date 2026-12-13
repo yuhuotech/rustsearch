@@ -5,6 +5,14 @@ pub mod filter_path;
 pub mod handlers;
 pub mod state;
 
+#[cfg(test)]
+#[path = "test_support_tests.rs"]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod lib_tests;
+
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -267,7 +275,11 @@ fn classify_request_privilege(
 
     let trimmed = path.trim_start_matches('/');
     let first_seg = trimmed.split('/').next().unwrap_or("");
-    let index_target = if first_seg.is_empty() || first_seg.starts_with('_') {
+    let index_target = if first_seg.is_empty()
+        || first_seg
+            .split(',')
+            .all(|seg| seg.starts_with('_') && seg != "_all")
+    {
         None
     } else {
         Some(first_seg.to_string())

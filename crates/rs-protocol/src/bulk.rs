@@ -431,3 +431,7 @@ fn parse_action_meta(val: &Value, default_index: Option<&str>) -> Result<ParsedM
         if_primary_term,
     })
 }
+
+#[cfg(test)]
+#[path = "bulk_tests.rs"]
+mod bulk_tests;

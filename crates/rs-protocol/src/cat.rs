@@ -887,3 +887,7 @@ mod tests {
         assert_eq!(lines[0].chars().count(), lines[1].chars().count());
     }
 }
+
+#[cfg(test)]
+#[path = "cat_tests.rs"]
+mod cat_tests;

@@ -963,6 +963,12 @@ pub struct SearchUrlParams {
     pub timeout: Option<String>,
     pub terminate_after: Option<u64>,
     pub search_type: Option<String>,
+    pub typed_keys: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct MsearchUrlParams {
+    pub typed_keys: Option<bool>,
 }
 
 pub async fn search_root(
@@ -1042,6 +1048,12 @@ async fn search_impl(
         }
     }
     let user_requested_profile = req.profile || params.profile.unwrap_or(false);
+    let typed_keys = params.typed_keys.unwrap_or(false);
+    let agg_specs = if typed_keys {
+        Some(req.aggs.clone())
+    } else {
+        None
+    };
     let scroll_ttl = params
         .scroll
         .as_deref()
@@ -1108,30 +1120,39 @@ async fn search_impl(
         resp.scroll_id = Some(scroll_id);
     }
 
+    if let Some(ref specs) = agg_specs {
+        if !resp.aggs.is_empty() {
+            rs_query::agg::apply_typed_keys(&mut resp.aggs, specs);
+        }
+    }
+
     Ok(es_ok(resp.to_es_json()))
 }
 
 pub async fn msearch_root(
     State(state): State<AppState>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
+    Query(params): Query<MsearchUrlParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    msearch_impl(state, principal.map(|e| e.0), None, body).await
+    msearch_impl(state, principal.map(|e| e.0), None, params, body).await
 }
 
 pub async fn msearch_index(
     State(state): State<AppState>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(index): Path<String>,
+    Query(params): Query<MsearchUrlParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    msearch_impl(state, principal.map(|e| e.0), Some(index), body).await
+    msearch_impl(state, principal.map(|e| e.0), Some(index), params, body).await
 }
 
 async fn msearch_impl(
     state: AppState,
     principal: Option<AuthenticatedPrincipal>,
     default_index: Option<String>,
+    params: MsearchUrlParams,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let start = Instant::now();
@@ -1182,29 +1203,46 @@ async fn msearch_impl(
         if state.security.enabled {
             let _ = state.resolve_authorized_read_pattern(principal.as_ref(), &target)?;
         }
+        let item_typed_keys = hdr_val
+            .get("typed_keys")
+            .and_then(|v| v.as_bool())
+            .or(params.typed_keys)
+            .unwrap_or(false);
         match serde_json::from_str::<Value>(body_line)
             .map_err(RsError::from)
             .and_then(|bv| SearchRequest::from_es_json(&bv))
         {
-            Ok(req) => match execute_authorized_search_with_dls_fls(
-                &state,
-                principal.as_ref(),
-                &target,
-                req,
-            )
-            .await
-            {
-                Ok(resp) => {
-                    let mut val = resp.to_es_json();
-                    if let Some(m) = val.as_object_mut() {
-                        m.insert("status".into(), json!(200));
+            Ok(req) => {
+                let agg_specs = if item_typed_keys {
+                    Some(req.aggs.clone())
+                } else {
+                    None
+                };
+                match execute_authorized_search_with_dls_fls(
+                    &state,
+                    principal.as_ref(),
+                    &target,
+                    req,
+                )
+                .await
+                {
+                    Ok(mut resp) => {
+                        if let Some(ref specs) = agg_specs {
+                            if !resp.aggs.is_empty() {
+                                rs_query::agg::apply_typed_keys(&mut resp.aggs, specs);
+                            }
+                        }
+                        let mut val = resp.to_es_json();
+                        if let Some(m) = val.as_object_mut() {
+                            m.insert("status".into(), json!(200));
+                        }
+                        responses.push(val);
                     }
-                    responses.push(val);
+                    Err(err) => {
+                        responses.push(err.to_es_json());
+                    }
                 }
-                Err(err) => {
-                    responses.push(err.to_es_json());
-                }
-            },
+            }
             Err(err) => {
                 responses.push(err.to_es_json());
             }
@@ -2375,3 +2413,7 @@ pub async fn legacy_delete_doc(
     }
     delete_doc(State(state), Path((index, id)), Query(params)).await
 }
+
+#[cfg(test)]
+#[path = "handlers_tests.rs"]
+mod handlers_tests;

@@ -924,3 +924,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&doc_a.source).contains("node-a-doc"));
     }
 }
+
+#[cfg(test)]
+#[path = "cold_store_tests.rs"]
+mod cold_store_tests;

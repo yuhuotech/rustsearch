@@ -211,3 +211,6 @@ impl Telemetry {
         )
     }
 }
+
+#[cfg(test)]
+mod lib_tests;

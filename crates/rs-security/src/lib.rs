@@ -909,3 +909,6 @@ mod tests {
         assert!(mgr.authenticate_header(Some(&api_hdr)).is_err());
     }
 }
+
+#[cfg(test)]
+mod lib_tests;

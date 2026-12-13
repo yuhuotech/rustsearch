@@ -409,6 +409,35 @@ impl Shard {
         }
     }
 
+    fn extract_and_merge_mapping(&self, val: &Value) -> Result<(rs_schema::ExtractedDoc, bool)> {
+        let res = {
+            let m = self.mapping.read();
+            let a = self.analysis.read();
+            m.extract_document_with_analysis(val, Some(&a))
+        };
+        let (ext, patch) = res?;
+        let Some(p) = patch else {
+            return Ok((ext, false));
+        };
+
+        // Fast path: merge newly inferred dynamic fields under mapping write lock.
+        // If another shard concurrently committed a different dynamic type for the same field
+        // (e.g. Double vs Long), re-extract under the write lock against the latest mapping so
+        // ES-compatible coercion applies consistently instead of failing with a stale patch.
+        let mut mw = self.mapping.write();
+        if mw.merge_mapping(&p).is_ok() {
+            return Ok((ext, true));
+        }
+        let a = self.analysis.read();
+        let (re_ext, re_patch) = mw.extract_document_with_analysis(val, Some(&a))?;
+        let mut changed = false;
+        if let Some(rp) = re_patch {
+            mw.merge_mapping(&rp)?;
+            changed = true;
+        }
+        Ok((re_ext, changed))
+    }
+
     /// Applies a batch of write requests atomically on this shard using a single WAL group commit.
     /// Returns outcomes and a boolean indicating whether dynamic mapping changed.
     pub fn apply_batch(
@@ -469,28 +498,14 @@ impl Shard {
                                 continue;
                             }
                         };
-                        let extracted = {
-                            let m = self.mapping.read();
-                            let a = self.analysis.read();
-                            let res = m.extract_document_with_analysis(&val, Some(&a));
-                            // Release BOTH read locks before acquiring `mapping.write()` to prevent RwLock lock-order deadlock.
-                            drop(a);
-                            drop(m);
-                            match res {
-                                Ok((ext, patch)) => {
-                                    if let Some(p) = patch {
-                                        if let Err(e) = self.mapping.write().merge_mapping(&p) {
-                                            outcomes.push(Err(e));
-                                            continue;
-                                        }
-                                        mapping_changed = true;
-                                    }
-                                    ext
-                                }
-                                Err(e) => {
-                                    outcomes.push(Err(e));
-                                    continue;
-                                }
+                        let extracted = match self.extract_and_merge_mapping(&val) {
+                            Ok((ext, changed)) => {
+                                mapping_changed |= changed;
+                                ext
+                            }
+                            Err(e) => {
+                                outcomes.push(Err(e));
+                                continue;
                             }
                         };
 
@@ -597,27 +612,14 @@ impl Shard {
                         merge_json_patch(&mut merged_val, &doc_patch);
                         let source = serde_json::to_vec(&merged_val)?;
 
-                        let extracted = {
-                            let m = self.mapping.read();
-                            let a = self.analysis.read();
-                            let res = m.extract_document_with_analysis(&merged_val, Some(&a));
-                            drop(a);
-                            drop(m);
-                            match res {
-                                Ok((ext, patch)) => {
-                                    if let Some(p) = patch {
-                                        if let Err(e) = self.mapping.write().merge_mapping(&p) {
-                                            outcomes.push(Err(e));
-                                            continue;
-                                        }
-                                        mapping_changed = true;
-                                    }
-                                    ext
-                                }
-                                Err(e) => {
-                                    outcomes.push(Err(e));
-                                    continue;
-                                }
+                        let extracted = match self.extract_and_merge_mapping(&merged_val) {
+                            Ok((ext, changed)) => {
+                                mapping_changed |= changed;
+                                ext
+                            }
+                            Err(e) => {
+                                outcomes.push(Err(e));
+                                continue;
                             }
                         };
 
@@ -730,27 +732,14 @@ impl Shard {
                             continue;
                         }
                         let source = serde_json::to_vec(&target_val)?;
-                        let extracted = {
-                            let m = self.mapping.read();
-                            let a = self.analysis.read();
-                            let res = m.extract_document_with_analysis(&target_val, Some(&a));
-                            drop(a);
-                            drop(m);
-                            match res {
-                                Ok((ext, patch)) => {
-                                    if let Some(p) = patch {
-                                        if let Err(e) = self.mapping.write().merge_mapping(&p) {
-                                            outcomes.push(Err(e));
-                                            continue;
-                                        }
-                                        mapping_changed = true;
-                                    }
-                                    ext
-                                }
-                                Err(e) => {
-                                    outcomes.push(Err(e));
-                                    continue;
-                                }
+                        let extracted = match self.extract_and_merge_mapping(&target_val) {
+                            Ok((ext, changed)) => {
+                                mapping_changed |= changed;
+                                ext
+                            }
+                            Err(e) => {
+                                outcomes.push(Err(e));
+                                continue;
                             }
                         };
                         let _ = &mut target_val;
@@ -1946,3 +1935,7 @@ mod tests {
         assert_eq!(total_live, 2);
     }
 }
+
+#[cfg(test)]
+#[path = "shard_tests.rs"]
+mod shard_tests;

@@ -477,6 +477,7 @@ impl ClusterCoordinator {
         }
 
         let handle = self.engine.get_index(index)?;
+        handle.ensure_open()?;
         let sid = shard_for_routing(routing.unwrap_or(&id), handle.shards.len() as u32);
         let req = ShardWriteRpcReq {
             index: handle.name.clone(),
@@ -491,33 +492,7 @@ impl ClusterCoordinator {
                 if_primary_term,
             }],
         };
-        let resp = self.route_shard_write(&handle.name, sid, req).await?;
-        let first = resp
-            .outcomes
-            .into_iter()
-            .next()
-            .ok_or_else(|| RsError::Internal("empty write rpc response".into()))?;
-        if !first.ok {
-            return Err(RsError::Internal(
-                first.error.unwrap_or_else(|| "remote write failed".into()),
-            ));
-        }
-        Ok((
-            handle.name.clone(),
-            sid,
-            WriteOutcome {
-                id: first.id,
-                version: first.version,
-                seq_no: first.seq_no,
-                primary_term: first.primary_term,
-                result: match first.result.as_str() {
-                    "created" => "created",
-                    "deleted" => "deleted",
-                    "not_found" => "not_found",
-                    _ => "updated",
-                },
-            },
-        ))
+        self.exec_single_shard_write(&handle.name, sid, req).await
     }
 
     pub async fn distributed_delete_doc(
@@ -1096,9 +1071,11 @@ impl ClusterCoordinator {
             }
         }
 
-        let rpc_outcomes = outcomes
+        let rpc_outcomes = req
+            .ops
             .into_iter()
-            .map(|r| match r {
+            .zip(outcomes)
+            .map(|(op, r)| match r {
                 Ok(o) => ShardWriteRpcOutcome {
                     ok: true,
                     id: o.id,
@@ -1108,15 +1085,23 @@ impl ClusterCoordinator {
                     result: o.result.to_string(),
                     error: None,
                 },
-                Err(e) => ShardWriteRpcOutcome {
-                    ok: false,
-                    id: String::new(),
-                    version: 0,
-                    seq_no: 0,
-                    primary_term: 0,
-                    result: "error".into(),
-                    error: Some(e.to_string()),
-                },
+                Err(e) => {
+                    let op_id = match op {
+                        RpcWriteOp::Put { id, .. }
+                        | RpcWriteOp::Delete { id, .. }
+                        | RpcWriteOp::Update { id, .. }
+                        | RpcWriteOp::ScriptUpdate { id, .. } => id,
+                    };
+                    ShardWriteRpcOutcome {
+                        ok: false,
+                        id: op_id,
+                        version: 0,
+                        seq_no: 0,
+                        primary_term: 0,
+                        result: "error".into(),
+                        error: Some(e.to_string()),
+                    }
+                }
             })
             .collect();
 
@@ -2490,3 +2475,7 @@ mod tests {
         c1.unreachable_nodes.write().remove(&orig_p);
     }
 }
+
+#[cfg(test)]
+#[path = "coordinator_tests.rs"]
+mod coordinator_tests;

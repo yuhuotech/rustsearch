@@ -239,3 +239,6 @@ fn json_resp(val: Value) -> Response {
     );
     resp
 }
+
+#[cfg(test)]
+mod lib_tests;

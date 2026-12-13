@@ -297,3 +297,7 @@ mod tests {
         assert_eq!(recovered[1].seq_no(), 2);
     }
 }
+
+#[cfg(test)]
+#[path = "wal_tests.rs"]
+mod wal_tests;

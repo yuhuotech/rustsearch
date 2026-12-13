@@ -97,3 +97,7 @@ mod tests {
         assert_eq!(s, expected);
     }
 }
+
+#[cfg(test)]
+#[path = "routing_tests.rs"]
+mod routing_tests;

@@ -1557,3 +1557,7 @@ mod tests {
         assert!(matches!(err, RsError::CorruptData(_)), "expected CorruptData, got {err:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "reader_tests.rs"]
+mod reader_tests;

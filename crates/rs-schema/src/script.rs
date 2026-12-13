@@ -1492,8 +1492,8 @@ impl<'a> Vm<'a> {
                         "script emit() count exceeds limit".into(),
                     ));
                 }
-                self.emitted.push(val.clone());
-                return Ok(val);
+                self.emitted.push(val);
+                return Ok(Value::Null);
             }
             return Err(RsError::ParsingException(format!(
                 "unsupported function [{fn_name}] in Painless script"
@@ -2157,3 +2157,7 @@ mod tests {
         assert_eq!(eval_script_value(&s_emit, &doc).unwrap(), json!(84));
     }
 }
+
+#[cfg(test)]
+#[path = "script_tests.rs"]
+mod script_tests;

@@ -6,3 +6,9 @@
 .DS_Store
 *.log
 *.tmp
+tests/es_compat/clients/python/.venv
+tests/es_compat/clients/nodejs/node_modules
+tests/es_compat/clients/java/target
+tests/es_compat/clients/rust/target
+tests/es_compat/clients/php/vendor
+tests/es_compat/clients/cpp/build

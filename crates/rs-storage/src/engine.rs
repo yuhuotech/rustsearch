@@ -1762,3 +1762,7 @@ mod tests {
         assert!(!engine.index_exists("clone_dst"));
     }
 }
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod engine_tests;

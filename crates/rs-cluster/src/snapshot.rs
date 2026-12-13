@@ -515,3 +515,7 @@ mod tests {
         assert!(!idx_snap_path.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;

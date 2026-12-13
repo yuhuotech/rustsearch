@@ -295,3 +295,7 @@ mod tests {
         assert_eq!(h.estimate(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "sketches_tests.rs"]
+mod sketches_tests;

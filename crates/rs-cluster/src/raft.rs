@@ -812,3 +812,7 @@ mod tests {
         assert_eq!(loaded.meta.snapshot_id, snap_id);
     }
 }
+
+#[cfg(test)]
+#[path = "raft_tests.rs"]
+mod raft_tests;

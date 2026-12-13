@@ -2145,6 +2145,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
  "uuid",
@@ -2156,15 +2157,22 @@ name = "rs-console"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "http",
  "mime_guess",
+ "rs-cluster",
  "rs-common",
  "rs-protocol",
+ "rs-schema",
+ "rs-security",
  "rs-storage",
  "rs-telemetry",
  "rust-embed",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

@@ -285,3 +285,7 @@ mod tests {
         assert!(!point_in_polygon(bj, &poly));
     }
 }
+
+#[cfg(test)]
+#[path = "geo_tests.rs"]
+mod geo_tests;

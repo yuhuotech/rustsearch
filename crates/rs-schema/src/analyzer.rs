@@ -1160,3 +1160,7 @@ mod tests {
         assert_eq!(strip_html("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
     }
 }
+
+#[cfg(test)]
+#[path = "analyzer_tests.rs"]
+mod analyzer_tests;

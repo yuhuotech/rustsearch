@@ -2768,3 +2768,7 @@ fn req_str(map: &serde_json::Map<String, Value>, key: &str, ctx: &str) -> Result
         .map(|s| s.to_string())
         .ok_or_else(|| RsError::ParsingException(format!("[{ctx}] missing string '{key}'")))
 }
+
+#[cfg(test)]
+#[path = "dsl_tests.rs"]
+mod dsl_tests;

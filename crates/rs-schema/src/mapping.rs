@@ -1492,3 +1492,7 @@ mod tests {
         assert_eq!(fm.copy_to, vec![format!("target_{injected_name}")]);
     }
 }
+
+#[cfg(test)]
+#[path = "mapping_tests.rs"]
+mod mapping_tests;

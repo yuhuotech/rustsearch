@@ -933,21 +933,26 @@ pub fn execute_count(
     let mut work = Vec::new();
     for idx in indices {
         let mapping = Arc::new(idx.mapping.read().clone());
+        let analysis = Arc::new(idx.analysis.read().clone());
         for shard in &idx.shards {
             for seg in shard.segments_snapshot().iter() {
-                work.push((mapping.clone(), seg.clone()));
+                work.push((mapping.clone(), analysis.clone(), seg.clone()));
             }
         }
     }
     let count: u64 = work
         .into_par_iter()
-        .map(|(mapping, seg)| {
-            if can_prune_segment(query, &seg, &mapping, now_ms) {
-                return 0u64;
-            }
-            let counters = ExecCounters::default();
-            let bm = eval_filter_bitmap(query, &seg, &mapping, now_ms, &counters);
-            bm.len()
+        .map(|(mapping, analysis, seg)| {
+            ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = Some(analysis));
+            let res = if can_prune_segment(query, &seg, &mapping, now_ms) {
+                0u64
+            } else {
+                let counters = ExecCounters::default();
+                let bm = eval_filter_bitmap(query, &seg, &mapping, now_ms, &counters);
+                bm.len()
+            };
+            ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = None);
+            res
         })
         .sum();
     Ok((count, total_shards))
@@ -962,6 +967,8 @@ pub fn collect_matching_doc_ids(
     let counters = ExecCounters::default();
     for idx in indices {
         let mapping = idx.mapping.read().clone();
+        let analysis = Arc::new(idx.analysis.read().clone());
+        ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = Some(analysis));
         for shard in &idx.shards {
             for seg in shard.segments_snapshot().iter() {
                 if can_prune_segment(query, seg, &mapping, now_ms) {
@@ -975,6 +982,7 @@ pub fn collect_matching_doc_ids(
                 }
             }
         }
+        ACTIVE_ANALYSIS.with(|c| *c.borrow_mut() = None);
     }
     out
 }
@@ -5886,3 +5894,7 @@ mod tests {
         assert_eq!(dr_b[1]["doc_count"], 1);
     }
 }
+
+#[cfg(test)]
+#[path = "executor_tests.rs"]
+mod executor_tests;

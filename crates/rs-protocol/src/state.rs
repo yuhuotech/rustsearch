@@ -272,3 +272,7 @@ pub fn es_ok(val: Value) -> Response {
 pub fn parse_refresh_param(refresh: Option<&str>) -> bool {
     matches!(refresh, Some("true") | Some("wait_for") | Some(""))
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod state_tests;

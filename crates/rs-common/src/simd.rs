@@ -793,3 +793,7 @@ mod tests {
         assert!(bad_bf.may_contain(b"anything"));
     }
 }
+
+#[cfg(test)]
+#[path = "simd_tests.rs"]
+mod simd_tests;

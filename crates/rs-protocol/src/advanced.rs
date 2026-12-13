@@ -755,7 +755,7 @@ pub async fn reindex(
     let src_index = val
         .get("source")
         .and_then(|s| s.get("index"))
-        .and_then(|v| v.as_str())
+        .and_then(parse_index_list_value)
         .ok_or_else(|| RsError::ParsingException("_reindex missing 'source.index'".into()))?;
     let dest_index = val
         .get("dest")
@@ -764,7 +764,7 @@ pub async fn reindex(
         .ok_or_else(|| RsError::ParsingException("_reindex missing 'dest.index'".into()))?;
     state.ensure_index_action(
         principal.as_ref().map(|p| &p.0),
-        src_index,
+        &src_index,
         ActionPrivilege::Read,
     )?;
     state.ensure_index_action(
@@ -801,7 +801,7 @@ pub async fn reindex(
         );
         let st = state.clone();
         let tid_bg = tid.clone();
-        let src_s = src_index.to_string();
+        let src_s = src_index.clone();
         let dest_s = dest_index.to_string();
         let pipe_s = dest_pipeline.map(|s| s.to_string());
         let refresh = parse_refresh_param(params.refresh.as_deref());
@@ -845,18 +845,9 @@ pub async fn reindex(
                     });
                 }
                 let total = actions.len();
+                let action_ids: Vec<String> = actions.iter().map(|a| a.id.clone()).collect();
                 let results = st.coord.distributed_bulk(actions, refresh).await?;
-                let created = results.iter().filter(|r| r.outcome.is_ok()).count();
-                Ok(json!({
-                    "took": start.elapsed().as_millis() as u64,
-                    "timed_out": false,
-                    "total": total,
-                    "created": created,
-                    "updated": 0,
-                    "deleted": 0,
-                    "batches": 1,
-                    "failures": []
-                }))
+                Ok(build_reindex_response(start, total, &action_ids, &results))
             }
             .await;
             match res {
@@ -870,7 +861,7 @@ pub async fn reindex(
     let resp = execute_authorized_search_with_dls_fls(
         &state,
         principal_owned.as_ref(),
-        src_index,
+        &src_index,
         search_req,
     )
     .await?;
@@ -904,20 +895,71 @@ pub async fn reindex(
     }
 
     let total = actions.len();
+    let action_ids: Vec<String> = actions.iter().map(|a| a.id.clone()).collect();
     let refresh = parse_refresh_param(params.refresh.as_deref());
     let results = state.coord.distributed_bulk(actions, refresh).await?;
-    let created = results.iter().filter(|r| r.outcome.is_ok()).count();
 
-    Ok(es_ok(json!({
+    Ok(es_ok(build_reindex_response(start, total, &action_ids, &results)))
+}
+
+fn parse_index_list_value(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(arr) => {
+            let mut parts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str()?.trim();
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(","))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn build_reindex_response(
+    start: Instant,
+    total: usize,
+    action_ids: &[String],
+    results: &[rs_storage::BulkItemResult],
+) -> Value {
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut failures = Vec::new();
+    for (idx_pos, r) in results.iter().enumerate() {
+        match &r.outcome {
+            Ok(out) if out.result == "updated" => updated += 1,
+            Ok(_) => created += 1,
+            Err(err) => {
+                let doc_id = action_ids.get(idx_pos).map(String::as_str).unwrap_or("");
+                failures.push(json!({
+                    "index": r.index,
+                    "id": doc_id,
+                    "status": err.status_code(),
+                    "cause": {
+                        "type": err.es_error_type(),
+                        "reason": err.to_string(),
+                    }
+                }));
+            }
+        }
+    }
+    json!({
         "took": start.elapsed().as_millis() as u64,
         "timed_out": false,
         "total": total,
         "created": created,
-        "updated": 0,
+        "updated": updated,
         "deleted": 0,
         "batches": 1,
-        "failures": []
-    })))
+        "failures": failures
+    })
 }
 
 // ==================== ILM Policies & Rollover ====================
@@ -1168,7 +1210,7 @@ pub async fn create_snapshot(
     } else {
         let val: Value = serde_json::from_slice(&body)
             .map_err(|e| RsError::ParsingException(format!("invalid snapshot JSON: {e}")))?;
-        val.get("indices").and_then(|x| x.as_str()).map(|s| s.to_string())
+        val.get("indices").and_then(parse_index_list_value)
     };
     let rec = state
         .coord
@@ -1810,6 +1852,7 @@ pub async fn cancel_task(
 pub struct AsyncSearchParams {
     pub keep_alive: Option<String>,
     pub wait_for_completion_timeout: Option<String>,
+    pub typed_keys: Option<bool>,
 }
 
 pub async fn async_search_root(
@@ -1845,6 +1888,11 @@ async fn async_search_impl(
             .map_err(|e| RsError::ParsingException(format!("invalid _async_search JSON: {e}")))?
     };
     let req = SearchRequest::from_es_json(&body_json)?;
+    let agg_specs = if params.typed_keys.unwrap_or(false) {
+        Some(req.aggs.clone())
+    } else {
+        None
+    };
     let keep_ms = params
         .keep_alive
         .as_deref()
@@ -1866,7 +1914,14 @@ async fn async_search_impl(
     let id_bg = id.clone();
     let jh = tokio::spawn(async move {
         match execute_authorized_search_with_dls_fls(&st, principal.as_ref(), &pattern, req).await {
-            Ok(resp) => st.coord.tasks.complete_async_search(&id_bg, resp.to_es_json()),
+            Ok(mut resp) => {
+                if let Some(ref specs) = agg_specs {
+                    if !resp.aggs.is_empty() {
+                        rs_query::agg::apply_typed_keys(&mut resp.aggs, specs);
+                    }
+                }
+                st.coord.tasks.complete_async_search(&id_bg, resp.to_es_json())
+            }
             Err(e) => st.coord.tasks.fail_async_search(&id_bg, e.to_string()),
         }
     });
@@ -1936,3 +1991,7 @@ pub async fn delete_async_search(
     state.coord.tasks.delete_async_search(&id);
     Ok(es_ok(json!({ "acknowledged": true })))
 }
+
+#[cfg(test)]
+#[path = "advanced_tests.rs"]
+mod advanced_tests;

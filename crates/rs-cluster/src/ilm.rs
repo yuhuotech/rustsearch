@@ -565,3 +565,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ilm_tests.rs"]
+mod ilm_tests;

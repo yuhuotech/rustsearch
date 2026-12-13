@@ -3210,3 +3210,154 @@ fn median_sorted(sorted: &[f64]) -> f64 {
         (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
     }
 }
+
+fn agg_spec_typed_key_prefix(spec: &AggSpec) -> Option<&'static str> {
+    match spec {
+        AggSpec::Terms { .. } => Some("sterms"),
+        AggSpec::MultiTerms { .. } => Some("multi_terms"),
+        AggSpec::DateHistogram { .. } => Some("date_histogram"),
+        AggSpec::AutoDateHistogram { .. } => Some("auto_date_histogram"),
+        AggSpec::Histogram { .. } => Some("histogram"),
+        AggSpec::Range { .. } => Some("range"),
+        AggSpec::DateRange { .. } => Some("date_range"),
+        AggSpec::IpRange { .. } => Some("ip_range"),
+        AggSpec::GeoDistance { .. } => Some("geo_distance"),
+        AggSpec::GeohashGrid { .. } => Some("geohash_grid"),
+        AggSpec::Global { .. } => Some("global"),
+        AggSpec::Nested { .. } => Some("nested"),
+        AggSpec::ReverseNested { .. } => Some("reverse_nested"),
+        AggSpec::SignificantTerms { .. } => Some("sigsterms"),
+        AggSpec::Sampler { .. } => Some("sampler"),
+        AggSpec::Filter { .. } => Some("filter"),
+        AggSpec::Filters { .. } => Some("filters"),
+        AggSpec::Missing { .. } => Some("missing"),
+        AggSpec::Composite { .. } => Some("composite"),
+        AggSpec::Avg { .. } => Some("avg"),
+        AggSpec::Sum { .. } => Some("sum"),
+        AggSpec::Min { .. } => Some("min"),
+        AggSpec::Max { .. } => Some("max"),
+        AggSpec::ValueCount { .. } => Some("value_count"),
+        AggSpec::Stats { .. } => Some("stats"),
+        AggSpec::ExtendedStats { .. } => Some("extended_stats"),
+        AggSpec::Cardinality { .. } => Some("cardinality"),
+        AggSpec::Percentiles { .. } => Some("tdigest_percentiles"),
+        AggSpec::PercentileRanks { .. } => Some("tdigest_percentile_ranks"),
+        AggSpec::WeightedAvg { .. } => Some("weighted_avg"),
+        AggSpec::MedianAbsoluteDeviation { .. } => Some("median_absolute_deviation"),
+        AggSpec::StringStats { .. } => Some("string_stats"),
+        AggSpec::GeoBounds { .. } => Some("geo_bounds"),
+        AggSpec::GeoCentroid { .. } => Some("geo_centroid"),
+        AggSpec::TopHits { .. } => Some("top_hits"),
+        AggSpec::TopMetrics { .. } => Some("top_metrics"),
+        AggSpec::ScriptedMetric { .. } => Some("scripted_metric"),
+        AggSpec::Pipeline(p) => match p {
+            PipelineAggSpec::SumBucket { .. }
+            | PipelineAggSpec::AvgBucket { .. }
+            | PipelineAggSpec::BucketScript { .. }
+            | PipelineAggSpec::CumulativeSum { .. }
+            | PipelineAggSpec::SerialDiff { .. }
+            | PipelineAggSpec::MovingFn { .. } => Some("simple_value"),
+            PipelineAggSpec::MinBucket { .. } | PipelineAggSpec::MaxBucket { .. } => {
+                Some("bucket_metric_value")
+            }
+            PipelineAggSpec::StatsBucket { .. } => Some("stats_bucket"),
+            PipelineAggSpec::ExtendedStatsBucket { .. } => Some("extended_stats_bucket"),
+            PipelineAggSpec::PercentilesBucket { .. } => Some("percentiles_bucket"),
+            PipelineAggSpec::Derivative { .. } => Some("derivative"),
+            PipelineAggSpec::BucketSort { .. } | PipelineAggSpec::BucketSelector { .. } => None,
+        },
+    }
+}
+
+fn agg_spec_sub_aggs(spec: &AggSpec) -> Option<&BTreeMap<String, AggSpec>> {
+    match spec {
+        AggSpec::Terms { sub_aggs, .. }
+        | AggSpec::MultiTerms { sub_aggs, .. }
+        | AggSpec::DateHistogram { sub_aggs, .. }
+        | AggSpec::AutoDateHistogram { sub_aggs, .. }
+        | AggSpec::Histogram { sub_aggs, .. }
+        | AggSpec::Range { sub_aggs, .. }
+        | AggSpec::DateRange { sub_aggs, .. }
+        | AggSpec::IpRange { sub_aggs, .. }
+        | AggSpec::GeoDistance { sub_aggs, .. }
+        | AggSpec::GeohashGrid { sub_aggs, .. }
+        | AggSpec::Global { sub_aggs }
+        | AggSpec::Nested { sub_aggs, .. }
+        | AggSpec::ReverseNested { sub_aggs }
+        | AggSpec::SignificantTerms { sub_aggs, .. }
+        | AggSpec::Sampler { sub_aggs, .. }
+        | AggSpec::Filter { sub_aggs, .. }
+        | AggSpec::Filters { sub_aggs, .. }
+        | AggSpec::Missing { sub_aggs, .. }
+        | AggSpec::Composite { sub_aggs, .. } => Some(sub_aggs),
+        _ => None,
+    }
+}
+
+fn rewrite_sub_aggs_in_value(val: &mut Value, spec: &AggSpec) {
+    let Some(sub_specs) = agg_spec_sub_aggs(spec) else {
+        return;
+    };
+    if sub_specs.is_empty() {
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(buckets) = obj.get_mut("buckets") {
+        if let Some(arr) = buckets.as_array_mut() {
+            for b in arr {
+                if let Some(bm) = b.as_object_mut() {
+                    rewrite_agg_object_map(bm, sub_specs);
+                }
+            }
+        } else if let Some(bmap) = buckets.as_object_mut() {
+            for b in bmap.values_mut() {
+                if let Some(bm) = b.as_object_mut() {
+                    rewrite_agg_object_map(bm, sub_specs);
+                }
+            }
+        }
+    } else {
+        rewrite_agg_object_map(obj, sub_specs);
+    }
+}
+
+fn rewrite_agg_object_map(obj: &mut Map<String, Value>, specs: &BTreeMap<String, AggSpec>) {
+    let mut updates: Vec<(String, String, Value)> = Vec::new();
+    for (name, spec) in specs {
+        if let Some(mut v) = obj.remove(name) {
+            rewrite_sub_aggs_in_value(&mut v, spec);
+            let typed_key = match agg_spec_typed_key_prefix(spec) {
+                Some(prefix) => format!("{prefix}#{name}"),
+                None => name.clone(),
+            };
+            updates.push((name.clone(), typed_key, v));
+        }
+    }
+    for (_, typed_key, v) in updates {
+        obj.insert(typed_key, v);
+    }
+}
+
+/// Applies ES 8.x `?typed_keys=true` prefixes (`<agg_type>#<agg_name>`) recursively across
+/// top-level aggregations and all nested bucket sub-aggregations.
+pub fn apply_typed_keys(aggs: &mut BTreeMap<String, Value>, specs: &BTreeMap<String, AggSpec>) {
+    let old = std::mem::take(aggs);
+    for (name, mut val) in old {
+        if let Some(spec) = specs.get(&name) {
+            rewrite_sub_aggs_in_value(&mut val, spec);
+            let new_key = match agg_spec_typed_key_prefix(spec) {
+                Some(prefix) => format!("{prefix}#{name}"),
+                None => name,
+            };
+            aggs.insert(new_key, val);
+        } else {
+            aggs.insert(name, val);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "agg_tests.rs"]
+mod agg_tests;

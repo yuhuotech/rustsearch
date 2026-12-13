@@ -48,8 +48,9 @@ impl SegmentFilterCache {
 
     pub fn insert(&self, seg_cache_id: u64, key_hash: u64, bm: Arc<RoaringBitmap>) {
         if self.entries.len() >= MAX_FILTER_CACHE_ENTRIES {
-            // Simple bounded eviction to keep memory footprint predictable.
-            if let Some(first_key) = self.entries.iter().next().map(|e| *e.key()) {
+            // Drop the DashMap iterator before removing so its shard read guard cannot deadlock remove().
+            let first_key = self.entries.iter().next().map(|e| *e.key());
+            if let Some(first_key) = first_key {
                 self.entries.remove(&first_key);
             }
         }
@@ -304,3 +305,7 @@ impl SearchSessionManager {
         self.scrolls.len()
     }
 }
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod cache_tests;
