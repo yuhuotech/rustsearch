@@ -1,6 +1,7 @@
 use crate::segment::format::*;
 use byteorder::{LittleEndian, WriteBytesExt};
 use hashbrown::HashMap;
+use rayon::prelude::*;
 use rs_common::{
     BloomFilter, DocId, Result, RsError, SegmentId, encode_u32_bitpack, encode_u32_delta_block,
 };
@@ -8,9 +9,11 @@ use rs_schema::{AnalysisSettings, AnalyzerRegistry, ExtractedDoc};
 use rs_vector::{HnswIndex, SimilarityMetric};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::Xxh3;
+
+pub(crate) const STORE_ZSTD_LEVEL: i32 = 1;
 
 /// In-memory document staged for flushing into an immutable `.rseg` segment.
 #[derive(Debug, Clone)]
@@ -22,10 +25,10 @@ pub struct StagedDoc {
 }
 
 #[derive(Default)]
-struct PostingAccumulator {
-    docs: Vec<DocId>,
-    tfs: Vec<u32>,
-    positions: Vec<Vec<u32>>,
+pub(crate) struct PostingAccumulator {
+    pub(crate) docs: Vec<DocId>,
+    pub(crate) tfs: Vec<u32>,
+    pub(crate) positions: Vec<Vec<u32>>,
 }
 
 /// Builds a compound `.rseg` segment file atomically (writes `.tmp`, fsyncs, then renames).
@@ -70,26 +73,21 @@ pub fn build_segment_with_analysis(
     // Present fields per doc for `exists` inverted field ("_field_names").
     let mut field_names_postings: BTreeMap<String, PostingAccumulator> = BTreeMap::new();
 
-    for (idx, doc) in docs.iter().enumerate() {
-        let doc_id = idx as DocId;
-
-        // Track field presence.
-        for fname in &doc.extracted.present_fields {
-            *zonemap.field_doc_counts.entry(fname.clone()).or_insert(0) += 1;
-            let acc = field_names_postings.entry(fname.clone()).or_default();
-            acc.docs.push(doc_id);
-            acc.tfs.push(1);
-            acc.positions.push(Vec::new());
+    // Pre-tokenize text fields in bounded 2048-doc chunks on `compute_pool()` so peak
+    // tokenization RAM stays tiny (<40 MiB) even for large 30k-doc flushes.
+    const POSITION_INCREMENT_GAP: u32 = 100;
+    const TOKENIZE_CHUNK_DOCS: usize = 2048;
+    type DocTokenResult = (
+        Vec<(String, u32)>,
+        Vec<(String, String, Vec<u32>)>,
+    );
+    let tokenize_doc = |doc: &StagedDoc| -> DocTokenResult {
+        if doc.extracted.text_fields.is_empty() {
+            return (Vec::new(), Vec::new());
         }
-
-        // Analyze text fields -> inverted postings with positions + norms.
-        // Separate distinct values of the same multi-valued field with ES's default position_increment_gap (100)
-        // so phrase queries never falsely match across array element boundaries.
-        const POSITION_INCREMENT_GAP: u32 = 100;
         let mut per_doc_text_terms: HashMap<(&str, String), Vec<u32>> = HashMap::new();
         let mut per_doc_field_lens: HashMap<&str, u32> = HashMap::new();
         let mut per_doc_next_pos: HashMap<&str, u32> = HashMap::new();
-
         for (field, text, analyzer) in &doc.extracted.text_fields {
             let base_pos = match per_doc_next_pos.get(field.as_str()).copied() {
                 Some(next) => next.saturating_add(POSITION_INCREMENT_GAP),
@@ -115,132 +113,168 @@ pub fn build_segment_with_analysis(
             };
             per_doc_next_pos.insert(field.as_str(), next_pos);
         }
+        let lens = per_doc_field_lens
+            .into_iter()
+            .map(|(f, l)| (f.to_string(), l))
+            .collect();
+        let terms = per_doc_text_terms
+            .into_iter()
+            .map(|((f, t), pos)| (f.to_string(), t, pos))
+            .collect();
+        (lens, terms)
+    };
 
-        for (field, len) in per_doc_field_lens {
-            let norms = field_norms
-                .entry(field.to_string())
-                .or_insert_with(|| vec![0u16; docs.len()]);
-            norms[idx] = len.min(u16::MAX as u32) as u16;
-            *field_total_len.entry(field.to_string()).or_insert(0) += len as u64;
-        }
+    for (chunk_idx, doc_chunk) in docs.chunks(TOKENIZE_CHUNK_DOCS).enumerate() {
+        let base_doc_idx = chunk_idx * TOKENIZE_CHUNK_DOCS;
+        let mut chunk_tokens: Option<Vec<DocTokenResult>> = if doc_chunk.len() >= 128 {
+            Some(crate::compute_pool().install(|| doc_chunk.par_iter().map(tokenize_doc).collect()))
+        } else {
+            None
+        };
 
-        for ((field, term), positions) in per_doc_text_terms {
-            let tf = positions.len() as u32;
-            let acc = inverted
-                .entry(field.to_string())
-                .or_default()
-                .entry(term)
-                .or_default();
-            acc.docs.push(doc_id);
-            acc.tfs.push(tf);
-            acc.positions.push(positions);
-        }
+        for (local_idx, doc) in doc_chunk.iter().enumerate() {
+            let idx = base_doc_idx + local_idx;
+            let doc_id = idx as DocId;
 
-        // Keyword fields -> both exact inverted postings (no positions) & dictionary columnar store.
-        let mut seen_kw_doc: HashMap<(&str, &str), u32> = HashMap::new();
-        for (field, val) in &doc.extracted.keyword_fields {
-            kw_cols
-                .entry(field.clone())
-                .or_default()
-                .push((doc_id, val.clone()));
-            kw_distinct
-                .entry(field.clone())
-                .or_default()
-                .insert(val.clone());
-            *seen_kw_doc.entry((field.as_str(), val.as_str())).or_insert(0) += 1;
-        }
-        for ((field, val), tf) in seen_kw_doc {
-            let acc = inverted
-                .entry(field.to_string())
-                .or_default()
-                .entry(val.to_string())
-                .or_default();
-            acc.docs.push(doc_id);
-            acc.tfs.push(tf);
-            acc.positions.push(Vec::new());
-            let norms = field_norms
-                .entry(field.to_string())
-                .or_insert_with(|| vec![0u16; docs.len()]);
-            norms[idx] = norms[idx].saturating_add(tf.min(u16::MAX as u32) as u16);
-        }
-
-        // Numeric i64/date columns + segment & 4096-doc block zone map.
-        let zm_blk = idx / ZONEMAP_BLOCK_DOCS;
-        for (field, val) in &doc.extracted.i64_fields {
-            i64_cols.entry(field.clone()).or_default().push((doc_id, *val));
-            zonemap
-                .i64_zones
-                .entry(field.clone())
-                .and_modify(|z| {
-                    if *val < z.min {
-                        z.min = *val;
-                    }
-                    if *val > z.max {
-                        z.max = *val;
-                    }
-                    z.count += 1;
-                })
-                .or_insert(NumericZone {
-                    min: *val,
-                    max: *val,
-                    count: 1,
-                });
-            let blks = zonemap
-                .block_i64_zones
-                .entry(field.clone())
-                .or_insert_with(|| vec![None; num_zm_blocks]);
-            blks[zm_blk] = Some(match blks[zm_blk] {
-                Some((lo, hi)) => (lo.min(*val), hi.max(*val)),
-                None => (*val, *val),
-            });
-        }
-
-        // Numeric f64 columns + segment & 4096-doc block zone map.
-        for (field, val) in &doc.extracted.f64_fields {
-            if !val.is_finite() {
-                continue;
+            // Track field presence.
+            for fname in &doc.extracted.present_fields {
+                *zonemap.field_doc_counts.entry(fname.clone()).or_insert(0) += 1;
+                let acc = field_names_postings.entry(fname.clone()).or_default();
+                acc.docs.push(doc_id);
+                acc.tfs.push(1);
+                acc.positions.push(Vec::new());
             }
-            f64_cols.entry(field.clone()).or_default().push((doc_id, *val));
-            zonemap
-                .f64_zones
-                .entry(field.clone())
-                .and_modify(|z| {
-                    if *val < z.min {
-                        z.min = *val;
-                    }
-                    if *val > z.max {
-                        z.max = *val;
-                    }
-                    z.count += 1;
-                })
-                .or_insert(NumericZone {
-                    min: *val,
-                    max: *val,
-                    count: 1,
-                });
-            let blks = zonemap
-                .block_f64_zones
-                .entry(field.clone())
-                .or_insert_with(|| vec![None; num_zm_blocks]);
-            blks[zm_blk] = Some(match blks[zm_blk] {
-                Some((lo, hi)) => (lo.min(*val), hi.max(*val)),
-                None => (*val, *val),
-            });
-        }
 
-        // Bool columns.
-        for (field, val) in &doc.extracted.bool_fields {
-            bool_cols.entry(field.clone()).or_default().push((doc_id, *val));
-        }
+            // Analyze text fields -> inverted postings with positions + norms (zero-clone move!).
+            let (lens, terms) = match chunk_tokens.as_mut() {
+                Some(pt) => std::mem::take(&mut pt[local_idx]),
+                None => tokenize_doc(doc),
+            };
+            for (field, len) in lens {
+                let norms = field_norms
+                    .entry(field.clone())
+                    .or_insert_with(|| vec![0u16; docs.len()]);
+                norms[idx] = len.min(u16::MAX as u32) as u16;
+                *field_total_len.entry(field).or_insert(0) += len as u64;
+            }
+            for (field, term, positions) in terms {
+                let tf = positions.len() as u32;
+                let acc = inverted
+                    .entry(field)
+                    .or_default()
+                    .entry(term)
+                    .or_default();
+                acc.docs.push(doc_id);
+                acc.tfs.push(tf);
+                acc.positions.push(positions);
+            }
 
-        // Dense vector columns (for HNSW + SQ8).
-        for (field, vec, sim_str) in &doc.extracted.vector_fields {
-            if !vec.is_empty() {
-                let entry = vec_cols.entry(field.clone()).or_insert_with(|| {
-                    (vec.len(), SimilarityMetric::from_es_str(sim_str), Vec::new())
+            // Keyword fields -> both exact inverted postings (no positions) & dictionary columnar store.
+            let mut seen_kw_doc: HashMap<(&str, &str), u32> = HashMap::new();
+            for (field, val) in &doc.extracted.keyword_fields {
+                kw_cols
+                    .entry(field.clone())
+                    .or_default()
+                    .push((doc_id, val.clone()));
+                kw_distinct
+                    .entry(field.clone())
+                    .or_default()
+                    .insert(val.clone());
+                *seen_kw_doc.entry((field.as_str(), val.as_str())).or_insert(0) += 1;
+            }
+            for ((field, val), tf) in seen_kw_doc {
+                let acc = inverted
+                    .entry(field.to_string())
+                    .or_default()
+                    .entry(val.to_string())
+                    .or_default();
+                acc.docs.push(doc_id);
+                acc.tfs.push(tf);
+                acc.positions.push(Vec::new());
+                let norms = field_norms
+                    .entry(field.to_string())
+                    .or_insert_with(|| vec![0u16; docs.len()]);
+                norms[idx] = norms[idx].saturating_add(tf.min(u16::MAX as u32) as u16);
+            }
+
+            // Numeric i64/date columns + segment & 4096-doc block zone map.
+            let zm_blk = idx / ZONEMAP_BLOCK_DOCS;
+            for (field, val) in &doc.extracted.i64_fields {
+                i64_cols.entry(field.clone()).or_default().push((doc_id, *val));
+                zonemap
+                    .i64_zones
+                    .entry(field.clone())
+                    .and_modify(|z| {
+                        if *val < z.min {
+                            z.min = *val;
+                        }
+                        if *val > z.max {
+                            z.max = *val;
+                        }
+                        z.count += 1;
+                    })
+                    .or_insert(NumericZone {
+                        min: *val,
+                        max: *val,
+                        count: 1,
+                    });
+                let blks = zonemap
+                    .block_i64_zones
+                    .entry(field.clone())
+                    .or_insert_with(|| vec![None; num_zm_blocks]);
+                blks[zm_blk] = Some(match blks[zm_blk] {
+                    Some((lo, hi)) => (lo.min(*val), hi.max(*val)),
+                    None => (*val, *val),
                 });
-                if entry.0 == vec.len() {
-                    entry.2.push((doc_id, vec.clone()));
+            }
+
+            // Numeric f64 columns + segment & 4096-doc block zone map.
+            for (field, val) in &doc.extracted.f64_fields {
+                if !val.is_finite() {
+                    continue;
+                }
+                f64_cols.entry(field.clone()).or_default().push((doc_id, *val));
+                zonemap
+                    .f64_zones
+                    .entry(field.clone())
+                    .and_modify(|z| {
+                        if *val < z.min {
+                            z.min = *val;
+                        }
+                        if *val > z.max {
+                            z.max = *val;
+                        }
+                        z.count += 1;
+                    })
+                    .or_insert(NumericZone {
+                        min: *val,
+                        max: *val,
+                        count: 1,
+                    });
+                let blks = zonemap
+                    .block_f64_zones
+                    .entry(field.clone())
+                    .or_insert_with(|| vec![None; num_zm_blocks]);
+                blks[zm_blk] = Some(match blks[zm_blk] {
+                    Some((lo, hi)) => (lo.min(*val), hi.max(*val)),
+                    None => (*val, *val),
+                });
+            }
+
+            // Bool columns.
+            for (field, val) in &doc.extracted.bool_fields {
+                bool_cols.entry(field.clone()).or_default().push((doc_id, *val));
+            }
+
+            // Dense vector columns (for HNSW + SQ8).
+            for (field, vec, sim_str) in &doc.extracted.vector_fields {
+                if !vec.is_empty() {
+                    let entry = vec_cols.entry(field.clone()).or_insert_with(|| {
+                        (vec.len(), SimilarityMetric::from_es_str(sim_str), Vec::new())
+                    });
+                    if entry.0 == vec.len() {
+                        entry.2.push((doc_id, vec.clone()));
+                    }
                 }
             }
         }
@@ -268,86 +302,156 @@ pub fn build_segment_with_analysis(
 
     zonemap.vector_fields = vec_cols.keys().cloned().collect();
 
-    // 2. Serialize all sections into contiguous buffers.
+    // 2. Stream each section directly to disk and drop its buffer before encoding the next
+    //    section, keeping peak segment-build RAM strictly bounded to a single section.
+    let mut writer = CompoundSegmentWriter::create(out_path)?;
+
     let zonemap_bytes = serde_json::to_vec(&zonemap)?;
+    let zonemap_span = writer.write_section(&zonemap_bytes)?;
+    drop(zonemap_bytes);
+
     let inverted_bytes = encode_inverted_section(&inverted, &field_norms)?;
+    drop(inverted);
+    drop(field_norms);
+    let inverted_span = writer.write_section(&inverted_bytes)?;
+    drop(inverted_bytes);
+
     let columnar_bytes =
         encode_columnar_section(doc_count, &i64_cols, &f64_cols, &bool_cols, &kw_cols)?;
+    drop(i64_cols);
+    drop(f64_cols);
+    drop(bool_cols);
+    drop(kw_cols);
+    let columnar_span = writer.write_section(&columnar_bytes)?;
+    drop(columnar_bytes);
+
     let store_bytes = encode_store_section(docs)?;
+    let store_span = writer.write_section(&store_bytes)?;
+    drop(store_bytes);
+
     let vector_bytes = encode_vector_section(&vec_cols)?;
+    drop(vec_cols);
+    let vector_span = writer.write_section(&vector_bytes)?;
+    drop(vector_bytes);
 
-    // 3. Assemble aligned compound file.
-    let mut body = Vec::with_capacity(
-        zonemap_bytes.len()
-            + inverted_bytes.len()
-            + columnar_bytes.len()
-            + store_bytes.len()
-            + vector_bytes.len()
-            + 320,
-    );
-
-    let align64 = |v: &mut Vec<u8>| {
-        let rem = (RSEG_HEADER_SIZE + v.len()) % 64;
-        if rem != 0 {
-            v.resize(v.len() + (64 - rem), 0);
-        }
-    };
-
-    let zonemap_off = (RSEG_HEADER_SIZE + body.len()) as u64;
-    body.extend_from_slice(&zonemap_bytes);
-    let zonemap_len = zonemap_bytes.len() as u64;
-
-    align64(&mut body);
-    let inverted_off = (RSEG_HEADER_SIZE + body.len()) as u64;
-    body.extend_from_slice(&inverted_bytes);
-    let inverted_len = inverted_bytes.len() as u64;
-
-    align64(&mut body);
-    let columnar_off = (RSEG_HEADER_SIZE + body.len()) as u64;
-    body.extend_from_slice(&columnar_bytes);
-    let columnar_len = columnar_bytes.len() as u64;
-
-    align64(&mut body);
-    let store_off = (RSEG_HEADER_SIZE + body.len()) as u64;
-    body.extend_from_slice(&store_bytes);
-    let store_len = store_bytes.len() as u64;
-
-    align64(&mut body);
-    let vector_off = (RSEG_HEADER_SIZE + body.len()) as u64;
-    body.extend_from_slice(&vector_bytes);
-    let vector_len = vector_bytes.len() as u64;
-
-    let checksum = xxh3_64(&body);
-    let header = SegmentHeader {
+    writer.finish(
         segment_id,
         doc_count,
-        zonemap_off,
-        zonemap_len,
-        inverted_off,
-        inverted_len,
-        columnar_off,
-        columnar_len,
-        store_off,
-        store_len,
-        vector_off,
-        vector_len,
-        checksum,
-    };
+        zonemap_span,
+        inverted_span,
+        columnar_span,
+        store_span,
+        vector_span,
+    )
+}
 
-    // Atomic write to `.tmp` then sync and rename.
-    let tmp_path = out_path.with_extension("rseg.tmp");
-    {
-        let mut f: File = OpenOptions::new()
+/// Streaming `.rseg` compound segment writer that computes XXH3 checksum incrementally and
+/// aligns each section on 64-byte boundaries, allowing callers to free each section buffer
+/// immediately after writing it.
+pub(crate) struct CompoundSegmentWriter {
+    w: Option<BufWriter<File>>,
+    hasher: Xxh3,
+    body_len: usize,
+    tmp_path: std::path::PathBuf,
+    out_path: std::path::PathBuf,
+    finished: bool,
+}
+
+impl CompoundSegmentWriter {
+    pub(crate) fn create(out_path: &Path) -> Result<Self> {
+        let tmp_path = out_path.with_extension("rseg.tmp");
+        let f: File = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&tmp_path)?;
-        f.write_all(&header.to_bytes())?;
-        f.write_all(&body)?;
-        f.sync_all()?;
+        let mut w = BufWriter::with_capacity(256 * 1024, f);
+        w.write_all(&[0u8; RSEG_HEADER_SIZE])?;
+        Ok(Self {
+            w: Some(w),
+            hasher: Xxh3::new(),
+            body_len: 0,
+            tmp_path,
+            out_path: out_path.to_path_buf(),
+            finished: false,
+        })
     }
-    std::fs::rename(&tmp_path, out_path)?;
-    Ok(())
+
+    pub(crate) fn begin_aligned_section(&mut self) -> Result<u64> {
+        let w = self.w.as_mut().expect("writer open");
+        let rem = (RSEG_HEADER_SIZE + self.body_len) % 64;
+        if rem != 0 {
+            let pad = 64 - rem;
+            let zeros = [0u8; 64];
+            w.write_all(&zeros[..pad])?;
+            self.hasher.update(&zeros[..pad]);
+            self.body_len += pad;
+        }
+        Ok((RSEG_HEADER_SIZE + self.body_len) as u64)
+    }
+
+    pub(crate) fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        let w = self.w.as_mut().expect("writer open");
+        w.write_all(data)?;
+        self.hasher.update(data);
+        self.body_len += data.len();
+        Ok(())
+    }
+
+    pub(crate) fn write_section(&mut self, section: &[u8]) -> Result<(u64, u64)> {
+        let off = self.begin_aligned_section()?;
+        self.write_chunk(section)?;
+        Ok((off, section.len() as u64))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish(
+        mut self,
+        segment_id: SegmentId,
+        doc_count: u32,
+        zonemap: (u64, u64),
+        inverted: (u64, u64),
+        columnar: (u64, u64),
+        store: (u64, u64),
+        vector: (u64, u64),
+    ) -> Result<()> {
+        let checksum = self.hasher.digest();
+        let header = SegmentHeader {
+            segment_id,
+            doc_count,
+            store_block_docs: STORE_BLOCK_DOCS as u32,
+            zonemap_off: zonemap.0,
+            zonemap_len: zonemap.1,
+            inverted_off: inverted.0,
+            inverted_len: inverted.1,
+            columnar_off: columnar.0,
+            columnar_len: columnar.1,
+            store_off: store.0,
+            store_len: store.1,
+            vector_off: vector.0,
+            vector_len: vector.1,
+            checksum,
+        };
+        let mut w = self.w.take().expect("writer open");
+        w.flush()?;
+        let mut f = w.into_inner().map_err(|e| RsError::Io(e.into_error()))?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&header.to_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&self.tmp_path, &self.out_path)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for CompoundSegmentWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.w.take();
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 fn encode_inverted_section(
@@ -361,40 +465,47 @@ fn encode_inverted_section(
         norms_bytes: Vec<u8>,
     }
 
-    let mut entries = Vec::with_capacity(inverted.len());
-    for (field, terms) in inverted {
-        let mut postings_bytes = Vec::new();
-        let mut fst_builder = fst::MapBuilder::memory();
-        let norms_slice = field_norms.get(field).map(|v| v.as_slice());
+    let fields_vec: Vec<(&String, &BTreeMap<String, PostingAccumulator>)> =
+        inverted.iter().collect();
+    let entries_res: Result<Vec<FieldEntry>> = crate::compute_pool().install(|| {
+        fields_vec
+            .into_par_iter()
+            .map(|(field, terms)| {
+                let mut postings_bytes = Vec::new();
+                let mut fst_builder = fst::MapBuilder::memory();
+                let norms_slice = field_norms.get(field).map(|v| v.as_slice());
 
-        // BTreeMap guarantees strictly sorted UTF-8 keys required by FST.
-        for (term, acc) in terms {
-            let rel_off = postings_bytes.len() as u64;
-            fst_builder
-                .insert(term.as_bytes(), rel_off)
-                .map_err(|e| RsError::Internal(format!("fst insert error: {e}")))?;
-            encode_posting_list(acc, norms_slice, &mut postings_bytes);
-        }
+                // BTreeMap guarantees strictly sorted UTF-8 keys required by FST.
+                for (term, acc) in terms {
+                    let rel_off = postings_bytes.len() as u64;
+                    fst_builder
+                        .insert(term.as_bytes(), rel_off)
+                        .map_err(|e| RsError::Internal(format!("fst insert error: {e}")))?;
+                    encode_posting_list(acc, norms_slice, &mut postings_bytes);
+                }
 
-        let fst_bytes = fst_builder
-            .into_inner()
-            .map_err(|e| RsError::Internal(format!("fst finish error: {e}")))?;
+                let fst_bytes = fst_builder
+                    .into_inner()
+                    .map_err(|e| RsError::Internal(format!("fst finish error: {e}")))?;
 
-        let mut norms_bytes = Vec::new();
-        if let Some(norms) = norms_slice {
-            norms_bytes.reserve(norms.len() * 2);
-            for &n in norms {
-                norms_bytes.write_u16::<LittleEndian>(n).unwrap();
-            }
-        }
+                let mut norms_bytes = Vec::new();
+                if let Some(norms) = norms_slice {
+                    norms_bytes.reserve(norms.len() * 2);
+                    for &n in norms {
+                        norms_bytes.write_u16::<LittleEndian>(n).unwrap();
+                    }
+                }
 
-        entries.push(FieldEntry {
-            name: field.clone(),
-            fst_bytes,
-            postings_bytes,
-            norms_bytes,
-        });
-    }
+                Ok(FieldEntry {
+                    name: field.clone(),
+                    fst_bytes,
+                    postings_bytes,
+                    norms_bytes,
+                })
+            })
+            .collect()
+    });
+    let entries = entries_res?;
 
     // Layout: [dir_len: u32][dir_json_bytes][concatenated payloads]
     #[derive(serde::Serialize)]
@@ -438,7 +549,7 @@ fn encode_inverted_section(
 }
 
 /// Encodes one term's posting list in 128-doc Block-Max bitpacked blocks.
-fn encode_posting_list(
+pub(crate) fn encode_posting_list(
     acc: &PostingAccumulator,
     norms: Option<&[u16]>,
     out: &mut Vec<u8>,
@@ -758,28 +869,30 @@ fn encode_store_section(docs: &[StagedDoc]) -> Result<Vec<u8>> {
         out.extend_from_slice(d.id.as_bytes());
     }
 
-    // 3. Zstd-compressed `_source` blocks (64 docs per block)
+    // 3. Zstd-compressed `_source` blocks (64 docs per block, parallel across CPU cores at fast level 1)
     let block_count = docs.len().div_ceil(STORE_BLOCK_DOCS);
-    let mut compressed_blocks: Vec<Vec<u8>> = Vec::with_capacity(block_count);
-    let mut raw_block = Vec::new();
-
-    for chunk in docs.chunks(STORE_BLOCK_DOCS) {
-        raw_block.clear();
-        raw_block
-            .write_u32::<LittleEndian>(chunk.len() as u32)
-            .unwrap();
-        for d in chunk {
-            raw_block
-                .write_u32::<LittleEndian>(d.source.len() as u32)
-                .unwrap();
-        }
-        for d in chunk {
-            raw_block.extend_from_slice(&d.source);
-        }
-        let compressed = zstd::bulk::compress(&raw_block, 3)
-            .map_err(|e| RsError::Internal(format!("zstd compress error: {e}")))?;
-        compressed_blocks.push(compressed);
-    }
+    let compressed_blocks: Vec<Vec<u8>> = crate::compute_pool().install(|| {
+        docs.par_chunks(STORE_BLOCK_DOCS)
+            .map(|chunk| {
+                let est: usize =
+                    4 + chunk.len() * 4 + chunk.iter().map(|d| d.source.len()).sum::<usize>();
+                let mut raw_block = Vec::with_capacity(est);
+                raw_block
+                    .write_u32::<LittleEndian>(chunk.len() as u32)
+                    .unwrap();
+                for d in chunk {
+                    raw_block
+                        .write_u32::<LittleEndian>(d.source.len() as u32)
+                        .unwrap();
+                }
+                for d in chunk {
+                    raw_block.extend_from_slice(&d.source);
+                }
+                zstd::bulk::compress(&raw_block, STORE_ZSTD_LEVEL)
+                    .map_err(|e| RsError::Internal(format!("zstd compress error: {e}")))
+            })
+            .collect::<Result<Vec<Vec<u8>>>>()
+    })?;
 
     out.write_u32::<LittleEndian>(block_count as u32).unwrap();
     let mut blk_off = 0u64;
@@ -795,7 +908,7 @@ fn encode_store_section(docs: &[StagedDoc]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn encode_vector_section(
+pub(crate) fn encode_vector_section(
     vec_cols: &BTreeMap<String, (usize, SimilarityMetric, Vec<(DocId, Vec<f32>)>)>,
 ) -> Result<Vec<u8>> {
     if vec_cols.is_empty() {

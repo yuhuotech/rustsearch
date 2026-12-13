@@ -40,6 +40,7 @@ fn pack_raw_rseg(
     let header = SegmentHeader {
         segment_id,
         doc_count,
+        store_block_docs: STORE_BLOCK_DOCS as u32,
         zonemap_off,
         zonemap_len,
         inverted_off,
@@ -106,6 +107,7 @@ fn test_segment_header_v1_v2_and_invalid_magic_or_short_buf() {
     let h = SegmentHeader {
         segment_id: 7,
         doc_count: 10,
+        store_block_docs: STORE_BLOCK_DOCS as u32,
         zonemap_off: 128,
         zonemap_len: 10,
         inverted_off: 192,
@@ -121,8 +123,14 @@ fn test_segment_header_v1_v2_and_invalid_magic_or_short_buf() {
     let mut bytes = h.to_bytes();
     let decoded = SegmentHeader::from_bytes(&bytes).unwrap();
     assert_eq!(decoded.segment_id, 7);
+    assert_eq!(decoded.store_block_docs, STORE_BLOCK_DOCS as u32);
     assert_eq!(decoded.vector_off, 384);
     assert_eq!(decoded.vector_len, 50);
+
+    // Legacy segment with reserved bytes[20..24] == 0 falls back to LEGACY_STORE_BLOCK_DOCS (64).
+    bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
+    let legacy = SegmentHeader::from_bytes(&bytes).unwrap();
+    assert_eq!(legacy.store_block_docs, LEGACY_STORE_BLOCK_DOCS as u32);
 
     // Valid V1 magic sets vector_off/vector_len to 0.
     bytes[0..8].copy_from_slice(RSEG_MAGIC_V1);
@@ -1025,4 +1033,155 @@ fn test_corrupt_columns_fst_and_row_store_runtime_checks() {
         r_bomb.doc_source_bytes(0),
         Err(RsError::CorruptData(m)) if m.contains("exceeds safety limit")
     ));
+}
+
+#[test]
+fn test_direct_segment_merge_lookup_ord_store_cache_and_parallel_build() {
+    use crate::segment::merger::merge_segments_direct;
+    use rs_schema::IndexMapping;
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let mapping = IndexMapping::from_es_json(json!({
+        "properties": {
+            "title": { "type": "text" },
+            "tag": { "type": "keyword" },
+            "tags": { "type": "keyword" },
+            "num": { "type": "long" },
+            "nums": { "type": "long" },
+            "score": { "type": "double" },
+            "scores": { "type": "double" },
+            "flag": { "type": "boolean" },
+            "vec": { "type": "dense_vector", "dims": 4, "similarity": "cosine" }
+        }
+    }))
+    .unwrap();
+
+    // Segment 1: >= 128 docs triggers parallel tokenization, parallel inverted encoding,
+    // parallel Zstd store block compression, and multi-block postings.
+    let mut staged1 = Vec::with_capacity(140);
+    for i in 0..140u32 {
+        let doc = json!({
+            "title": format!("rustsearch distributed engine doc_{i}"),
+            "tag": if i % 2 == 0 { "alpha" } else { "beta" },
+            "tags": [format!("t{}", i % 5), "common"],
+            "num": i as i64 * 10,
+            "nums": [i as i64, (i as i64) + 1],
+            "score": (i as f64) * 0.5,
+            "scores": [1.25, 2.5],
+            "flag": i % 3 == 0,
+            "vec": [1.0, (i as f32) * 0.01, 0.0, 0.0]
+        });
+        let raw = serde_json::to_vec(&doc).unwrap();
+        let (extracted, _) = mapping.extract_document(&doc).unwrap();
+        staged1.push(StagedDoc {
+            meta: DocMeta {
+                seq_no: i as u64 + 1,
+                primary_term: 1,
+                version: 1,
+            },
+            id: format!("s1_{i}"),
+            source: raw,
+            extracted,
+        });
+    }
+    let p1 = dir.path().join("seg_000001.rseg");
+    build_segment(1, &staged1, &p1).unwrap();
+    let seg1 = Arc::new(SegmentReader::open(&p1).unwrap());
+
+    // Segment 2: 20 docs with overlapping + unique terms and vectors.
+    let mut staged2 = Vec::with_capacity(20);
+    for i in 0..20u32 {
+        let doc = json!({
+            "title": format!("distributed vector search extra_{i}"),
+            "tag": "gamma",
+            "tags": ["z_only", "common"],
+            "num": 5000 + i as i64,
+            "nums": [900, 901],
+            "score": 99.5,
+            "scores": [3.5],
+            "flag": false,
+            "vec": [0.0, 1.0, (i as f32) * 0.005, 0.0]
+        });
+        let raw = serde_json::to_vec(&doc).unwrap();
+        let (extracted, _) = mapping.extract_document(&doc).unwrap();
+        staged2.push(StagedDoc {
+            meta: DocMeta {
+                seq_no: 200 + i as u64,
+                primary_term: 1,
+                version: 1,
+            },
+            id: format!("s2_{i}"),
+            source: raw,
+            extracted,
+        });
+    }
+    let p2 = dir.path().join("seg_000002.rseg");
+    build_segment(2, &staged2, &p2).unwrap();
+    let seg2 = Arc::new(SegmentReader::open(&p2).unwrap());
+
+    // Verify deletes_version increments on mark_deleted + lookup_ord binary search + store cache hits.
+    assert_eq!(seg1.deletes_version(), 0);
+    seg1.mark_deleted(0);
+    seg1.mark_deleted(1);
+    assert_eq!(seg1.deletes_version(), 2);
+
+    let kw1 = seg1.keyword_column("tag").unwrap();
+    let ord_a = kw1.lookup_ord("alpha").unwrap();
+    assert_eq!(kw1.dict_str(ord_a), "alpha");
+    assert!(kw1.lookup_ord("beta").is_some());
+    assert!(kw1.lookup_ord("nonexistent").is_none());
+
+    // Read same doc twice -> exercises Zstd store block cache hit path.
+    let b_first = seg1.doc_source_bytes(2).unwrap();
+    let b_cached = seg1.doc_source_bytes(2).unwrap();
+    assert_eq!(b_first, b_cached);
+
+    // PostingCursor::advance_block_to & prev_last_doc across multi-block postings (>128 docs).
+    let mut cur = seg1.term_postings("title", "rustsearch").unwrap();
+    assert!(cur.advance_block_to(130).is_some());
+    assert!(cur.prev_last_doc() >= 127);
+    assert!(cur.advance_block_to(999_999).is_none());
+
+    // Direct zero-JSON segment merge!
+    let merged_path = dir.path().join("seg_000003.rseg");
+    let doc_map = merge_segments_direct(3, &[seg1.clone(), seg2.clone()], &merged_path).unwrap();
+    assert_eq!(doc_map.len(), 158); // 140 - 2 deleted + 20
+
+    let merged = SegmentReader::open(&merged_path).unwrap();
+    assert_eq!(merged.doc_count, 158);
+    assert_eq!(merged.doc_id_str(0), Some("s1_2"));
+    assert_eq!(merged.doc_id_str(157), Some("s2_19"));
+
+    // Verify inverted postings, positions, columnar views, zonemap, bloom, source, and vectors survived merge.
+    let kw_m = merged.keyword_column("tag").unwrap();
+    assert!(kw_m.lookup_ord("alpha").is_some());
+    assert!(kw_m.lookup_ord("gamma").is_some());
+    assert!(merged.may_match_keyword("tag", "gamma"));
+    assert!(merged.may_match_i64_range("num", Some(5000), Some(5019)));
+    assert_eq!(merged.i64_column("num").unwrap().get_first(138), Some(5000));
+    assert_eq!(merged.f64_column("score").unwrap().get_first(138), Some(99.5));
+    assert!(merged.bool_column("flag").unwrap().contains(138, false));
+
+    let mut m_cur = merged.term_postings("title", "distributed").unwrap();
+    assert!(m_cur.doc_freq == 158);
+    assert!(m_cur.next_block().is_some());
+    let pos = m_cur.decode_positions();
+    assert!(!pos[0].is_empty());
+
+    // Vector index merged directly via iter_dequantized_vectors!
+    let vh = merged.vector_index("vec").unwrap();
+    let mut all_live = RoaringBitmap::new();
+    all_live.insert_range(0..merged.doc_count);
+    let nn = vh.search(&[0.0, 1.0, 0.0, 0.0], 5, 64, &all_live).unwrap();
+    assert!(!nn.is_empty());
+    assert!(nn[0].0 >= 138); // s2 docs have [0, 1, 0, 0]
+
+    // Empty merge (all docs deleted) returns empty map cleanly without creating corrupt file.
+    for d in 0..seg2.doc_count {
+        seg2.mark_deleted(d);
+    }
+    let empty_path = dir.path().join("seg_empty.rseg");
+    let empty_map = merge_segments_direct(4, &[seg2], &empty_path).unwrap();
+    assert!(empty_map.is_empty());
 }

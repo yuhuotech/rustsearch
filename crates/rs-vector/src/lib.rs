@@ -311,11 +311,11 @@ impl HnswIndex {
             for l in (0..=top_connect).rev() {
                 let candidates = index.search_layer(vec, cur_ep, ef_construction, l, &mut scratch);
                 let max_conn = if l == 0 { m * 2 } else { m };
-                let selected: Vec<u32> = candidates
+                let cand_pairs: Vec<(f32, u32)> = candidates
                     .iter()
-                    .take(max_conn)
-                    .map(|c| c.node_idx)
+                    .map(|c| (c.dist, c.node_idx))
                     .collect();
+                let selected = index.select_neighbors_heuristic(&cand_pairs, max_conn);
 
                 if let Some(first) = candidates.first() {
                     cur_ep = first.node_idx;
@@ -342,9 +342,8 @@ impl HnswIndex {
                             })
                             .collect();
                         scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-                        scored.truncate(max_conn);
                         index.nodes[nb as usize].layers[l] =
-                            scored.into_iter().map(|(_, id)| id).collect();
+                            index.select_neighbors_heuristic(&scored, max_conn);
                     }
                 }
             }
@@ -366,6 +365,22 @@ impl HnswIndex {
         self.nodes.is_empty()
     }
 
+    /// Exports all stored vectors by dequantizing SQ8 rows, enabling zero-JSON direct segment merges.
+    pub fn iter_dequantized_vectors(&self) -> Vec<(DocId, Vec<f32>)> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut buf = Vec::with_capacity(self.dims);
+        for (i, node) in self.nodes.iter().enumerate() {
+            let start = i * self.dims;
+            let end = start + self.dims;
+            if end <= self.sq8_vectors.len() {
+                self.quantizer
+                    .dequantize_into(&self.sq8_vectors[start..end], &mut buf);
+                out.push((node.doc_id, buf.clone()));
+            }
+        }
+        out
+    }
+
     fn dequantize_node(&self, node_idx: u32) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.dims);
         let start = node_idx as usize * self.dims;
@@ -380,6 +395,51 @@ impl HnswIndex {
         self.quantizer
             .dequantize_into(&self.sq8_vectors[start..start + self.dims], scratch);
         self.metric.distance(query, scratch)
+    }
+
+    /// Standard HNSW Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC`, with `keepPrunedConnections=true`).
+    /// Preserves diverse long-range / cross-cluster bridges so distinct vector clusters never become
+    /// unreachable islands after pruning, then backfills remaining slots with the closest candidates.
+    fn select_neighbors_heuristic(&self, sorted_candidates: &[(f32, u32)], max_conn: usize) -> Vec<u32> {
+        if sorted_candidates.len() <= max_conn {
+            return sorted_candidates.iter().map(|&(_, id)| id).collect();
+        }
+        let dims = self.dims;
+        let mut selected = Vec::with_capacity(max_conn);
+        let mut selected_vecs = Vec::with_capacity(max_conn * dims);
+        let mut discarded = Vec::with_capacity(sorted_candidates.len());
+        let mut cand_vec = Vec::with_capacity(dims);
+
+        for &(dist_to_base, cand_id) in sorted_candidates {
+            if selected.len() >= max_conn {
+                break;
+            }
+            let start = cand_id as usize * dims;
+            self.quantizer
+                .dequantize_into(&self.sq8_vectors[start..start + dims], &mut cand_vec);
+
+            let mut closer_to_existing = false;
+            for sel_chunk in selected_vecs.chunks_exact(dims) {
+                if self.metric.distance(&cand_vec, sel_chunk) < dist_to_base {
+                    closer_to_existing = true;
+                    break;
+                }
+            }
+            if !closer_to_existing {
+                selected.push(cand_id);
+                selected_vecs.extend_from_slice(&cand_vec);
+            } else {
+                discarded.push(cand_id);
+            }
+        }
+
+        for cand_id in discarded {
+            if selected.len() >= max_conn {
+                break;
+            }
+            selected.push(cand_id);
+        }
+        selected
     }
 
     fn search_layer(

@@ -789,6 +789,29 @@ fn simple_english_stem(word: &str) -> String {
     w
 }
 
+/// Converts token UTF-8 byte offsets into ES/Lucene-compatible UTF-16 code unit offsets.
+/// O(1) zero-allocation fast path when `text` is pure ASCII.
+#[inline]
+fn remap_byte_offsets_to_utf16(text: &str, tokens: &mut [Token]) {
+    if text.is_ascii() || tokens.is_empty() {
+        return;
+    }
+    let mut b2u = vec![0usize; text.len() + 1];
+    let mut u16_pos = 0usize;
+    for (b_idx, ch) in text.char_indices() {
+        let end_b = b_idx + ch.len_utf8();
+        for slot in &mut b2u[b_idx..end_b] {
+            *slot = u16_pos;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    b2u[text.len()] = u16_pos;
+    for tok in tokens {
+        tok.start_offset = b2u.get(tok.start_offset).copied().unwrap_or(u16_pos);
+        tok.end_offset = b2u.get(tok.end_offset).copied().unwrap_or(u16_pos);
+    }
+}
+
 fn analyze_keyword(text: &str) -> Vec<Token> {
     if text.is_empty() {
         return Vec::new();
@@ -797,7 +820,7 @@ fn analyze_keyword(text: &str) -> Vec<Token> {
         text: text.to_string(),
         position: 0,
         start_offset: 0,
-        end_offset: text.len(),
+        end_offset: text.encode_utf16().count(),
     }]
 }
 
@@ -832,6 +855,7 @@ fn analyze_whitespace(text: &str) -> Vec<Token> {
             end_offset: text.len(),
         });
     }
+    remap_byte_offsets_to_utf16(text, &mut tokens);
     tokens
 }
 
@@ -863,6 +887,7 @@ fn analyze_simple(text: &str) -> Vec<Token> {
             end_offset: text.len(),
         });
     }
+    remap_byte_offsets_to_utf16(text, &mut tokens);
     tokens
 }
 
@@ -894,6 +919,7 @@ fn analyze_pattern(text: &str, pattern: &str) -> Vec<Token> {
             end_offset: text.len(),
         });
     }
+    remap_byte_offsets_to_utf16(text, &mut tokens);
     tokens
 }
 
@@ -925,6 +951,7 @@ fn analyze_path_hierarchy(text: &str, delim: &str) -> Vec<Token> {
             end_offset: text.len(),
         });
     }
+    remap_byte_offsets_to_utf16(text, &mut out);
     out
 }
 
@@ -944,6 +971,7 @@ fn analyze_standard(text: &str) -> Vec<Token> {
         });
         pos += 1;
     }
+    remap_byte_offsets_to_utf16(text, &mut tokens);
     tokens
 }
 
@@ -956,11 +984,13 @@ fn analyze_chinese(text: &str, search_mode: bool) -> Vec<Token> {
         j.tokenize(text, jieba_rs::TokenizeMode::Default, false)
     };
 
-    let char_to_byte: Vec<usize> = text
-        .char_indices()
-        .map(|(b, _)| b)
-        .chain(std::iter::once(text.len()))
-        .collect();
+    let mut char_to_utf16: Vec<usize> = Vec::with_capacity(text.chars().count() + 1);
+    let mut u16_acc = 0usize;
+    for ch in text.chars() {
+        char_to_utf16.push(u16_acc);
+        u16_acc += ch.len_utf16();
+    }
+    char_to_utf16.push(u16_acc);
 
     let mut tokens = Vec::with_capacity(raw_tokens.len());
     let mut pos = 0u32;
@@ -968,8 +998,8 @@ fn analyze_chinese(text: &str, search_mode: bool) -> Vec<Token> {
         if t.word.chars().all(|c| !c.is_alphanumeric()) {
             continue;
         }
-        let start_offset = char_to_byte.get(t.start).copied().unwrap_or(0);
-        let end_offset = char_to_byte.get(t.end).copied().unwrap_or(text.len());
+        let start_offset = char_to_utf16.get(t.start).copied().unwrap_or(0);
+        let end_offset = char_to_utf16.get(t.end).copied().unwrap_or(u16_acc);
         tokens.push(Token {
             text: t.word.to_lowercase(),
             position: pos,
@@ -1021,6 +1051,7 @@ fn analyze_raw_ngram(text: &str, min_gram: usize, max_gram: usize, edge_only: bo
             }
         }
     }
+    remap_byte_offsets_to_utf16(text, &mut out);
     out
 }
 

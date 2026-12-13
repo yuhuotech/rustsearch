@@ -717,6 +717,7 @@ fn test_engine_cold_fetcher_clear_cache_and_clone_reshard_with_error_rollback() 
     let header = crate::segment::SegmentHeader {
         segment_id: bad_seg.segment_id,
         doc_count: 1,
+        store_block_docs: crate::segment::STORE_BLOCK_DOCS as u32,
         zonemap_off,
         zonemap_len: zm.len() as u64,
         inverted_off,

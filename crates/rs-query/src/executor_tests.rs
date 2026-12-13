@@ -56,6 +56,7 @@ fn test_sort_key_response_json_fls_and_dls_json_evaluator() {
             score: None,
             sort_values: vec![json!(10)],
             source: Some(json!({"title": "a"})),
+            raw_source: None,
             highlight: Some(BTreeMap::from([("title".into(), vec!["<em>a</em>".into()])])),
             fields: Some(BTreeMap::from([("f".into(), vec![json!(1)])])),
             inner_hits: Some(BTreeMap::from([("ih".into(), json!({"hits": []}))])),
@@ -121,7 +122,7 @@ fn test_sort_key_response_json_fls_and_dls_json_evaluator() {
         compare_sort_key_slices(
             &[SortKey::I64(5)],
             &[SortKey::I64(5)],
-            &[SortSpec { field: "x".into(), order: SortOrder::Asc }]
+            &[SortSpec { field: "x".into(), order: SortOrder::Asc, geo_distance: None }]
         ),
         Ordering::Equal
     );
@@ -1093,6 +1094,7 @@ fn test_sort_search_after_highlight_fields_suggest_knn_routing_pit_and_distribut
                 score: Some(1.0),
                 sort_values: vec![json!(10)],
                 source: Some(json!({ "grp": 100 })),
+                raw_source: None,
                 highlight: None,
                 fields: None,
                 inner_hits: None,
@@ -1105,6 +1107,7 @@ fn test_sort_search_after_highlight_fields_suggest_knn_routing_pit_and_distribut
                 score: Some(2.0),
                 sort_values: vec![json!(20)],
                 source: Some(json!({ "grp": "g2" })),
+                raw_source: None,
                 highlight: None,
                 fields: None,
                 inner_hits: None,
@@ -1131,6 +1134,7 @@ fn test_sort_search_after_highlight_fields_suggest_knn_routing_pit_and_distribut
                 score: Some(5.0),
                 sort_values: vec![json!(10)],
                 source: Some(json!({ "grp": 100 })),
+                raw_source: None,
                 highlight: None,
                 fields: None,
                 inner_hits: None,
@@ -1143,6 +1147,7 @@ fn test_sort_search_after_highlight_fields_suggest_knn_routing_pit_and_distribut
                 score: Some(3.0),
                 sort_values: vec![json!(30)],
                 source: Some(json!({ "grp": "g2" })),
+                raw_source: None,
                 highlight: None,
                 fields: None,
                 inner_hits: None,
@@ -1183,4 +1188,545 @@ fn test_sort_search_after_highlight_fields_suggest_knn_routing_pit_and_distribut
     let merged2 = finalize_partial_results(vec![p1, p2], &merge_req2, 3);
     assert_eq!(merged2.hits[0].id, "dup");
     assert_eq!(merged2.hits[0].score, Some(5.0));
+}
+
+#[test]
+fn test_columnar_nested_multi_bmw_phrase_geo_sort_ranges_and_agg_cache() {
+    let dir = tempdir().unwrap();
+    let mut cfg = NodeConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    let engine = StorageEngine::open(cfg).unwrap();
+
+    let mut settings = IndexSettings::default();
+    settings.number_of_shards = 2;
+    let mapping = IndexMapping::from_es_json(json!({
+        "properties": {
+            "body": { "type": "text" },
+            "cat": { "type": "keyword", "normalizer": "lowercase" },
+            "flag": { "type": "boolean" },
+            "price": { "type": "double" },
+            "seq": { "type": "long" },
+            "ip": { "type": "ip" },
+            "loc": { "type": "geo_point" },
+            "int_rng": { "type": "integer_range" },
+            "date_rng": { "type": "date_range" },
+            "ip_rng": { "type": "ip_range" },
+            "vec": { "type": "dense_vector", "dims": 4, "similarity": "cosine" },
+            "items": {
+                "type": "nested",
+                "properties": {
+                    "sku": { "type": "keyword" },
+                    "qty": { "type": "long" },
+                    "cost": { "type": "double" },
+                    "note": { "type": "text" }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    engine
+        .create_index("opt_idx", Some(settings), Some(mapping), None)
+        .unwrap();
+
+    let mut actions = Vec::new();
+    // Create 600 docs spanning multiple 128-doc posting blocks so Multi-Term BMW, Two-Phase Phrase,
+    // Single-Column Top-K Sort, and SegmentAggCache all execute their real hot paths.
+    for i in 0..600u32 {
+        let body = if i < 15 {
+            "distributed vector search distributed vector search distributed"
+        } else if i % 4 == 0 {
+            "distributed vector search engine"
+        } else if i % 3 == 0 {
+            "distributed storage"
+        } else {
+            "vector index"
+        };
+        let mut items = vec![
+            json!({ "sku": format!("SKU-{}", i % 10), "qty": (i % 7) as i64 + 1, "cost": (i % 5) as f64 * 10.5, "note": "fast item" }),
+            json!({ "sku": "SKU-OTHER", "qty": 100, "cost": 1.0, "note": "cheap item" }),
+        ];
+        // Doc 599 has 70 nested elements to exercise the >64 Vec<bool> columnar nested path!
+        if i == 599 {
+            items = (0..70)
+                .map(|j| json!({ "sku": format!("BIG-{j}"), "qty": j as i64, "cost": j as f64 + 0.5, "note": "big" }))
+                .collect();
+        }
+        actions.push(put_action(
+            "opt_idx",
+            &format!("d_{i}"),
+            json!({
+                "body": body,
+                "cat": if i % 2 == 0 { "Tech" } else { "tech" },
+                "flag": i % 2 == 0,
+                "price": (i as f64) * 1.5,
+                "seq": i as i64,
+                "ip": if i % 2 == 0 { "10.1.2.3" } else { "192.168.1.9" },
+                "loc": { "lat": 31.23 + (i as f64) * 0.01, "lon": 121.47 },
+                "int_rng": { "gte": (i as i64) * 10, "lte": (i as i64) * 10 + 5 },
+                "date_rng": { "gte": "2024-01-01T00:00:00Z", "lte": "2024-06-01T00:00:00Z" },
+                "ip_rng": { "gte": "10.0.0.1", "lte": "10.0.0.254" },
+                "vec": [1.0, (i as f32) * 0.001, 0.0, 0.0],
+                "items": items
+            }),
+            None,
+        ));
+    }
+    engine.bulk(actions, true).unwrap();
+    let indices = engine.resolve_indices("opt_idx").unwrap();
+
+    // 1. Multi-term OR Block-Max WAND + Bool BMW forwarding (`track_total_hits: false`)
+    let bmw_multi = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 5,
+            "track_total_hits": false,
+            "profile": true,
+            "query": {
+                "bool": {
+                    "must": [{ "match": { "body": "distributed vector search" } }],
+                    "filter": [{ "term": { "flag": true } }]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bmw_multi.hits.len(), 5);
+    assert!(bmw_multi.profile.as_ref().unwrap().bmw_skipped_blocks > 0);
+    assert!(bmw_multi.total_hits_is_gte);
+
+    // MatchOperator::And conjunction fast path + track_total_hits: true exact count
+    let and_resp = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 5,
+            "track_total_hits": true,
+            "query": { "match": { "body": { "query": "distributed vector search", "operator": "and" } } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!and_resp.total_hits_is_gte);
+    assert!(and_resp.total_hits > 100);
+
+    // 2. Two-phase block-skipping phrase search (exact & early-stopped)
+    let phr_exact = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 5,
+            "track_total_hits": true,
+            "query": { "match_phrase": { "body": "distributed vector search" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!phr_exact.total_hits_is_gte);
+    assert!(phr_exact.total_hits > 100);
+
+    let phr_fast = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 5,
+            "track_total_hits": false,
+            "query": { "match_phrase": { "body": "distributed vector search" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(phr_fast.hits.len(), 5);
+
+    // 3. Columnar Nested (<= 64 elements, must/must_not/should/range/prefix/wildcard/exists/terms,
+    //    > 64 elements Vec<bool> path, and text fallback to _source)
+    let nest_u64 = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 20,
+            "query": {
+                "nested": {
+                    "path": "items",
+                    "query": {
+                        "bool": {
+                            "must": [
+                                { "terms": { "items.sku": ["SKU-0", "SKU-1"] } },
+                                { "range": { "items.qty": { "gte": 1, "lte": 10 } } },
+                                { "range": { "items.cost": { "gte": 0.0, "lte": 50.0 } } },
+                                { "exists": { "field": "items.sku" } }
+                            ],
+                            "should": [
+                                { "prefix": { "items.sku": "SKU-" } },
+                                { "wildcard": { "items.sku": "SKU-?" } }
+                            ],
+                            "minimum_should_match": 2,
+                            "must_not": [
+                                { "term": { "items.sku": "SKU-OTHER" } }
+                            ]
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(nest_u64.total_hits > 0);
+    // Element-level isolation: SKU-0 has qty <= 7, SKU-OTHER has qty 100 -> SKU-0 + qty >= 50 must match 0!
+    let nest_isolated = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "query": {
+                "nested": {
+                    "path": "items",
+                    "query": {
+                        "bool": {
+                            "must": [
+                                { "term": { "items.sku": "SKU-0" } },
+                                { "range": { "items.qty": { "gte": 50 } } }
+                            ]
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(nest_isolated.total_hits, 0);
+
+    // > 64 elements Vec<bool> columnar nested path (d_599 has BIG-65 with qty 65, cost 65.5)
+    let nest_big = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "query": {
+                "nested": {
+                    "path": "items",
+                    "query": {
+                        "bool": {
+                            "must": [
+                                { "term": { "items.sku": "BIG-65" } },
+                                { "term": { "items.qty": 65 } },
+                                { "term": { "items.cost": 65.5 } },
+                                { "exists": { "field": "items.qty" } }
+                            ],
+                            "must_not": [{ "term": { "items.sku": "BIG-0" } }],
+                            "should": [{ "prefix": { "items.sku": "BIG-" } }],
+                            "minimum_should_match": 1
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(nest_big.total_hits, 1);
+    assert_eq!(nest_big.hits[0].id, "d_599");
+
+    // Text predicate inside nested falls back cleanly to `_source` evaluation
+    let nest_text = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "query": {
+                "nested": {
+                    "path": "items",
+                    "query": { "match": { "items.note": "cheap" } }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(nest_text.total_hits, 599);
+
+    // 4. _geo_distance sort (asc + desc + units)
+    let geo_asc = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 3,
+            "query": { "match_all": {} },
+            "sort": [{ "_geo_distance": { "loc": { "lat": 31.23, "lon": 121.47 }, "order": "asc", "unit": "km" } }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(geo_asc.hits[0].id, "d_0");
+    assert!(geo_asc.hits[0].sort_values[0].as_f64().unwrap() < 0.01);
+    assert!((meters_to_geo_unit(1000.0, "km") - 1.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(1609.344, "mi") - 1.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(1852.0, "nmi") - 1.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(0.9144, "yd") - 1.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(0.3048, "ft") - 1.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(0.0254, "in") - 1.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(1.0, "cm") - 100.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(1.0, "mm") - 1000.0).abs() < 1e-6);
+    assert!((meters_to_geo_unit(5.0, "m") - 5.0).abs() < 1e-6);
+
+    // 5. *_range field `term` queries (integer_range, date_range, ip_range)
+    let ir_resp = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "query": { "term": { "int_rng": 23 } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ir_resp.total_hits, 1);
+    assert_eq!(ir_resp.hits[0].id, "d_2");
+
+    let dr_resp = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "query": { "term": { "date_rng": "2024-03-15T00:00:00Z" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dr_resp.total_hits, 600);
+
+    let ipr_resp = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "query": { "term": { "ip_rng": "10.0.0.42" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ipr_resp.total_hits, 600);
+
+    // 6. query_string boolean + ip + numeric
+    let qs_bool = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "query": { "query_string": { "query": "flag:true AND ip:10.1.2.3 AND seq:0" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(qs_bool.total_hits, 1);
+    assert_eq!(qs_bool.hits[0].id, "d_0");
+
+    // 7. Normalized collapse ("Tech" & "tech" both normalize to "tech" -> collapses to 1 hit!)
+    let col_norm = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 10,
+            "query": { "match_all": {} },
+            "collapse": { "field": "cat" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(col_norm.hits.len(), 1);
+
+    // 8. Multi-shard pure kNN caps `hits.total.value` at `k` (2 shards * k=5 -> total MUST be 5, NOT 10!)
+    let knn_pure = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "knn": { "field": "vec", "query_vector": [1.0, 0.0, 0.0, 0.0], "k": 5, "num_candidates": 20 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(knn_pure.total_hits, 5);
+    assert_eq!(knn_pure.hits.len(), 5);
+
+    // 9. Zero-allocation single-column i64 & f64 Top-K sort on constant-score filter query (Q7 path)
+    let sort_i64 = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 3,
+            "query": { "bool": { "filter": [{ "term": { "ip": "10.0.0.0/8" } }] } },
+            "sort": [{ "seq": "desc" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sort_i64.hits[0].id, "d_598");
+
+    let sort_f64 = execute_search(
+        &indices,
+        &SearchRequest::from_es_json(&json!({
+            "size": 3,
+            "query": { "bool": { "filter": [{ "term": { "flag": true } }] } },
+            "sort": [{ "price": "asc" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sort_f64.hits[0].id, "d_0");
+
+    // 10. SegmentAggCache hit + automatic invalidation on delete!
+    let agg_q = SearchRequest::from_es_json(&json!({
+        "size": 0,
+        "profile": true,
+        "query": { "match_all": {} },
+        "aggs": { "avg_p": { "avg": { "field": "price" } } }
+    }))
+    .unwrap();
+    let r_miss = execute_search(&indices, &agg_q).unwrap();
+    assert_eq!(r_miss.total_hits, 600);
+    let r_hit = execute_search(&indices, &agg_q).unwrap();
+    assert_eq!(r_hit.total_hits, 600);
+    assert!(r_hit.profile.as_ref().unwrap().filter_cache_hits >= 1);
+
+    // Delete 1 doc -> deletes_version bumps -> cache automatically misses and returns 599!
+    engine.bulk(vec![delete_action("opt_idx", "d_0")], true).unwrap();
+    let r_after_del = execute_search(&indices, &agg_q).unwrap();
+    assert_eq!(r_after_del.total_hits, 599);
+
+    // 11. Zero-parse raw_source_passthrough + SearchResponse::to_es_json_bytes parity with to_es_json
+    let mut raw_req = SearchRequest::from_es_json(&json!({
+        "size": 6,
+        "query": { "match_all": {} },
+        "sort": [{ "seq": "asc" }]
+    }))
+    .unwrap();
+    raw_req.raw_source_passthrough = true;
+    let raw_resp = execute_search(&indices, &raw_req).unwrap();
+    assert_eq!(raw_resp.hits.len(), 6);
+    assert!(raw_resp.hits[0].source.is_none());
+    assert!(raw_resp.hits[0].raw_source.is_some());
+    let as_bytes: Value = serde_json::from_slice(&raw_resp.to_es_json_bytes()).unwrap();
+    let as_val = raw_resp.to_es_json();
+    assert_eq!(as_bytes, as_val);
+    assert_eq!(as_bytes["hits"]["hits"][0]["_source"]["seq"], 1);
+}
+
+#[test]
+fn test_maxscore_window_and_conjunction_bmw_match_exact_scores_across_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = NodeConfig {
+        data_dir: dir.path().to_path_buf(),
+        memtable_flush_docs: 10_000,
+        memtable_flush_bytes: 64 * 1024 * 1024,
+        ..NodeConfig::default()
+    };
+    let engine = StorageEngine::open(cfg).unwrap();
+    let mut settings = IndexSettings::default();
+    settings.number_of_shards = 1;
+    let mapping = IndexMapping::from_es_json(json!({
+        "properties": {
+            "body": { "type": "text" },
+            "region": { "type": "keyword" },
+            "vip": { "type": "boolean" }
+        }
+    }))
+    .unwrap();
+    engine
+        .create_index("bmw_win", Some(settings), Some(mapping), None)
+        .unwrap();
+
+    // 2600 docs spans multiple 2048-doc MaxScore windows and ~20 posting blocks per term,
+    // exercising straddling blocks, sparse live masks, essential/non-essential promotion,
+    // and both OR (MaxScoreBulkScorer) and AND (score_conjunction_bmw) early termination.
+    let mut actions = Vec::with_capacity(2600);
+    for i in 0..2600u32 {
+        let mut parts = Vec::new();
+        if i % 2 == 0 {
+            parts.push("common");
+        }
+        if i % 3 == 0 {
+            parts.push("medium");
+        }
+        if i % 7 == 0 {
+            parts.push("rare");
+        }
+        if i % 41 == 0 {
+            parts.push("superrare");
+            parts.push("superrare");
+            parts.push("rare");
+        }
+        if parts.is_empty() {
+            parts.push("filler");
+        }
+        let body = parts.join(" ");
+        actions.push(put_action(
+            "bmw_win",
+            &format!("doc_{i:04}"),
+            json!({
+                "body": body,
+                "region": if i % 4 == 0 { "east" } else { "west" },
+                "vip": i % 5 == 0
+            }),
+            None,
+        ));
+    }
+    engine.bulk(actions, true).unwrap();
+    let indices = engine.resolve_indices("bmw_win").unwrap();
+
+    // 1. Multi-term OR with filter: Top-10 from early-terminated MaxScore (track_total_hits=50)
+    //    must match exact Top-10 scores from full exact scan (`track_total_hits: true`).
+    let exact_or_req = SearchRequest::from_es_json(&json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": {
+            "bool": {
+                "must": [{ "match": { "body": "common medium rare superrare" } }],
+                "filter": [{ "term": { "region": "east" } }]
+            }
+        }
+    }))
+    .unwrap();
+    let mut bmw_or_req = exact_or_req.clone();
+    bmw_or_req.track_total_hits = false;
+    bmw_or_req.track_total_hits_limit = Some(50);
+
+    let exact_or = execute_search(&indices, &exact_or_req).unwrap();
+    let bmw_or = execute_search(&indices, &bmw_or_req).unwrap();
+    assert_eq!(exact_or.hits.len(), 10);
+    assert_eq!(bmw_or.hits.len(), 10);
+    assert!(bmw_or.total_hits_is_gte);
+    for i in 0..10 {
+        let s_exact = exact_or.hits[i].score.unwrap();
+        let s_bmw = bmw_or.hits[i].score.unwrap();
+        assert!(
+            (s_exact - s_bmw).abs() < 1e-4,
+            "OR Top-10 score mismatch at rank {i}: exact={s_exact} bmw={s_bmw}"
+        );
+    }
+
+    // 2. Unfiltered dense live window (`live_card == w_len` fast path) for OR MaxScore.
+    let exact_dense_req = SearchRequest::from_es_json(&json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": { "match": { "body": "common medium rare superrare" } }
+    }))
+    .unwrap();
+    let mut bmw_dense_req = exact_dense_req.clone();
+    bmw_dense_req.track_total_hits = false;
+    bmw_dense_req.track_total_hits_limit = Some(50);
+    let exact_dense = execute_search(&indices, &exact_dense_req).unwrap();
+    let bmw_dense = execute_search(&indices, &bmw_dense_req).unwrap();
+    assert_eq!(bmw_dense.hits.len(), 10);
+    for i in 0..10 {
+        assert!(
+            (exact_dense.hits[i].score.unwrap() - bmw_dense.hits[i].score.unwrap()).abs() < 1e-4
+        );
+    }
+
+    // 3. Multi-term AND (`score_conjunction_bmw`): exact vs early-terminated Top-10 parity.
+    let exact_and_req = SearchRequest::from_es_json(&json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": {
+            "match": {
+                "body": { "query": "common medium rare", "operator": "and" }
+            }
+        }
+    }))
+    .unwrap();
+    let mut bmw_and_req = exact_and_req.clone();
+    bmw_and_req.track_total_hits = false;
+    bmw_and_req.track_total_hits_limit = Some(20);
+    let exact_and = execute_search(&indices, &exact_and_req).unwrap();
+    let bmw_and = execute_search(&indices, &bmw_and_req).unwrap();
+    assert_eq!(exact_and.hits.len(), 10);
+    assert_eq!(bmw_and.hits.len(), 10);
+    for i in 0..10 {
+        assert!(
+            (exact_and.hits[i].score.unwrap() - bmw_and.hits[i].score.unwrap()).abs() < 1e-4,
+            "AND Top-10 score mismatch at rank {i}: exact={:?} bmw={:?}",
+            exact_and.hits[i].score,
+            bmw_and.hits[i].score
+        );
+    }
 }

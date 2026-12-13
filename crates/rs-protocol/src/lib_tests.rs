@@ -356,3 +356,113 @@ async fn test_es_headers_middleware_ui_invalid_json_and_auth_middleware_paths() 
     assert_eq!(st, StatusCode::OK);
     assert_eq!(srch["hits"]["total"]["value"], 1);
 }
+
+#[tokio::test]
+async fn test_search_url_source_params_and_stats_metrics_routes_with_rbac() {
+    let h = TestHarness::new_with_security("changeme").await;
+    let admin = basic_auth("elastic", "changeme");
+
+    // Create index & doc with multiple fields
+    let (st, _) = h
+        .send_auth(Method::PUT, "/srcidx", &admin, Some(json!({})))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .send_auth(
+            Method::PUT,
+            "/srcidx/_doc/1?refresh=true",
+            &admin,
+            Some(json!({ "a": 1, "b": 2, "c": 3 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. ?_source=false omits `_source`
+    let (st, r) = h
+        .send_auth(Method::GET, "/srcidx/_search?_source=false", &admin, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(r["hits"]["hits"][0].get("_source").is_none());
+
+    // 2. ?_source=a,b includes only a and b
+    let (st, r) = h
+        .send_auth(Method::GET, "/srcidx/_search?_source=a,b", &admin, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let src = &r["hits"]["hits"][0]["_source"];
+    assert_eq!(src["a"], 1);
+    assert_eq!(src["b"], 2);
+    assert!(src.get("c").is_none());
+
+    // 3. ?_source_includes=a,b&_source_excludes=b leaves only a
+    let (st, r) = h
+        .send_auth(
+            Method::GET,
+            "/srcidx/_search?_source_includes=a,b&_source_excludes=b",
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let src = &r["hits"]["hits"][0]["_source"];
+    assert_eq!(src["a"], 1);
+    assert!(src.get("b").is_none());
+    assert!(src.get("c").is_none());
+
+    // 4. ?_source=true keeps all fields; ?_source_excludes combines with body includes
+    let (st, r) = h
+        .send_auth(
+            Method::POST,
+            "/srcidx/_search?_source_excludes=c",
+            &admin,
+            Some(json!({ "_source": { "includes": ["a", "c"] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let src = &r["hits"]["hits"][0]["_source"];
+    assert_eq!(src["a"], 1);
+    assert!(src.get("c").is_none());
+
+    // 5. /_stats/{metrics} and /{index}/_stats/{metrics} filter requested metrics
+    let (st, st_all) = h
+        .send_auth(Method::GET, "/_stats/store,docs", &admin, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(st_all["_all"]["primaries"].get("store").is_some());
+    assert!(st_all["_all"]["primaries"].get("docs").is_some());
+    assert!(st_all["_all"]["primaries"].get("segments").is_none());
+
+    let (st, st_idx) = h
+        .send_auth(Method::GET, "/srcidx/_stats/segments", &admin, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(st_idx["indices"]["srcidx"]["primaries"].get("segments").is_some());
+    assert!(st_idx["indices"]["srcidx"]["primaries"].get("store").is_none());
+
+    // 6. RBAC enforcement on /{index}/_stats/{metrics}: unauthorized user gets 403
+    let (st, _) = h
+        .send_auth(
+            Method::PUT,
+            "/_security/role/other_reader",
+            &admin,
+            Some(json!({
+                "indices": [{ "names": ["other_*"], "privileges": ["read"] }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .send_auth(
+            Method::PUT,
+            "/_security/user/limited",
+            &admin,
+            Some(json!({ "password": "pw", "roles": ["other_reader"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let limited = basic_auth("limited", "pw");
+    let (st, _) = h
+        .send_auth(Method::GET, "/srcidx/_stats/store", &limited, None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

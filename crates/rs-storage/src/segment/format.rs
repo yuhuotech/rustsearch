@@ -6,7 +6,8 @@ pub const RSEG_MAGIC_V1: &[u8; 8] = b"RSEG0001";
 pub const RSEG_MAGIC_V2: &[u8; 8] = b"RSEG0002";
 pub const RSEG_HEADER_SIZE: usize = 128;
 pub const POSTINGS_BLOCK_SIZE: usize = 128;
-pub const STORE_BLOCK_DOCS: usize = 64;
+pub const LEGACY_STORE_BLOCK_DOCS: usize = 64;
+pub const STORE_BLOCK_DOCS: usize = 16;
 pub const ZONEMAP_BLOCK_DOCS: usize = 4096;
 
 pub const COL_KIND_I64_SINGLE: u8 = 1;
@@ -22,6 +23,9 @@ pub const COL_KIND_BOOL_SET: u8 = 8;
 pub struct SegmentHeader {
     pub segment_id: SegmentId,
     pub doc_count: u32,
+    /// Number of documents packed per Zstd store block (`0` in legacy segments maps to `LEGACY_STORE_BLOCK_DOCS = 64`).
+    #[serde(default)]
+    pub store_block_docs: u32,
     pub zonemap_off: u64,
     pub zonemap_len: u64,
     pub inverted_off: u64,
@@ -41,6 +45,12 @@ impl SegmentHeader {
         buf[0..8].copy_from_slice(RSEG_MAGIC_V2);
         buf[8..16].copy_from_slice(&self.segment_id.to_le_bytes());
         buf[16..20].copy_from_slice(&self.doc_count.to_le_bytes());
+        let blk_docs = if self.store_block_docs == 0 {
+            STORE_BLOCK_DOCS as u32
+        } else {
+            self.store_block_docs
+        };
+        buf[20..24].copy_from_slice(&blk_docs.to_le_bytes());
         buf[24..32].copy_from_slice(&self.zonemap_off.to_le_bytes());
         buf[32..40].copy_from_slice(&self.zonemap_len.to_le_bytes());
         buf[40..48].copy_from_slice(&self.inverted_off.to_le_bytes());
@@ -66,9 +76,16 @@ impl SegmentHeader {
         }
         let u64_at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
         let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+        let raw_blk_docs = u32_at(20);
+        let store_block_docs = if raw_blk_docs == 0 {
+            LEGACY_STORE_BLOCK_DOCS as u32
+        } else {
+            raw_blk_docs
+        };
         Some(Self {
             segment_id: u64_at(8),
             doc_count: u32_at(16),
+            store_block_docs,
             zonemap_off: u64_at(24),
             zonemap_len: u64_at(32),
             inverted_off: u64_at(40),

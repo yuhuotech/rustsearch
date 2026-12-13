@@ -408,6 +408,7 @@ pub fn es_router(state: AppState) -> Router<AppState> {
         .route("/_flush", post(handlers::refresh_all).get(handlers::refresh_all))
         .route("/_forcemerge", post(handlers::forcemerge_all))
         .route("/_stats", get(handlers::index_stats_all))
+        .route("/_stats/{metrics}", get(handlers::index_stats_all_metrics))
         .route("/_segments", get(handlers::segments_all))
         .route("/_recovery", get(handlers::recovery_all))
         .route("/_field_caps", get(handlers::field_caps_all).post(handlers::field_caps_all))
@@ -570,6 +571,7 @@ pub fn es_router(state: AppState) -> Router<AppState> {
             put(handlers::split_index).post(handlers::split_index),
         )
         .route("/{index}/_stats", get(handlers::index_stats_pattern))
+        .route("/{index}/_stats/{metrics}", get(handlers::index_stats_pattern_metrics))
         .route("/{index}/_segments", get(handlers::segments_pattern))
         .route("/{index}/_recovery", get(handlers::recovery_pattern))
         .route(

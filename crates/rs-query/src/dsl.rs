@@ -370,9 +370,23 @@ pub enum SortOrder {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeoDistanceSortSpec {
+    pub field: String,
+    pub origin: GeoPoint,
+    #[serde(default = "default_geo_unit")]
+    pub unit: String,
+}
+
+fn default_geo_unit() -> String {
+    "km".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SortSpec {
     pub field: String,
     pub order: SortOrder,
+    #[serde(default)]
+    pub geo_distance: Option<GeoDistanceSortSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +508,8 @@ pub enum AggSpec {
     DateHistogram {
         field: String,
         interval_ms: i64,
+        #[serde(default)]
+        calendar_interval: Option<String>,
         min_doc_count: u64,
         sub_aggs: BTreeMap<String, AggSpec>,
     },
@@ -689,8 +705,20 @@ pub struct SearchRequest {
     pub script_fields: BTreeMap<String, ScriptSpec>,
     pub aggs: BTreeMap<String, AggSpec>,
     pub track_total_hits: bool,
+    /// ES 8.x default `track_total_hits` threshold (`Some(10_000)` by default; `None` when
+    /// explicitly set to `true` for unbounded exact counting; `Some(0)` when `false` or `0`).
+    #[serde(default = "default_track_total_hits_limit")]
+    pub track_total_hits_limit: Option<u64>,
+    /// Internal HTTP fast-path flag: when true and no `_source` transformation/FLS/highlight/collapse
+    /// is active, skips JSON parsing and carries raw UTF-8 `_source` JSON bytes straight to output.
+    #[serde(default)]
+    pub raw_source_passthrough: bool,
     pub profile: bool,
     pub now_ms: i64,
+}
+
+fn default_track_total_hits_limit() -> Option<u64> {
+    Some(10_000)
 }
 
 impl Default for SearchRequest {
@@ -727,6 +755,8 @@ impl Default for SearchRequest {
             script_fields: BTreeMap::new(),
             aggs: BTreeMap::new(),
             track_total_hits: true,
+            track_total_hits_limit: Some(10_000),
+            raw_source_passthrough: false,
             profile: false,
             now_ms: Utc::now().timestamp_millis(),
         }
@@ -982,11 +1012,25 @@ impl SearchRequest {
             req.aggs = parse_aggs(aggs_v, req.now_ms)?;
         }
         if let Some(tth) = obj.get("track_total_hits") {
-            req.track_total_hits = match tth {
-                Value::Bool(b) => *b,
-                Value::Number(n) => n.as_u64().unwrap_or(10_000) > 0,
-                _ => true,
-            };
+            match tth {
+                Value::Bool(true) => {
+                    req.track_total_hits = true;
+                    req.track_total_hits_limit = None;
+                }
+                Value::Bool(false) => {
+                    req.track_total_hits = false;
+                    req.track_total_hits_limit = Some(0);
+                }
+                Value::Number(n) => {
+                    let lim = n.as_u64().unwrap_or(10_000);
+                    req.track_total_hits = lim > 0;
+                    req.track_total_hits_limit = Some(lim);
+                }
+                _ => {
+                    req.track_total_hits = true;
+                    req.track_total_hits_limit = None;
+                }
+            }
         }
         if let Some(p) = obj.get("profile").and_then(|v| v.as_bool()) {
             req.profile = p;
@@ -1944,10 +1988,59 @@ pub fn parse_sort(val: &Value) -> Result<Vec<SortSpec>> {
                 specs.push(SortSpec {
                     field: field.clone(),
                     order,
+                    geo_distance: None,
                 });
             }
             Value::Object(map) => {
                 for (field, spec) in map {
+                    if field == "_geo_distance" {
+                        if let Value::Object(inner) = spec {
+                            let order_str = inner
+                                .get("order")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("asc");
+                            let order = if order_str.eq_ignore_ascii_case("desc") {
+                                SortOrder::Desc
+                            } else {
+                                SortOrder::Asc
+                            };
+                            let unit = inner
+                                .get("unit")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("km")
+                                .to_string();
+                            let mut geo_field: Option<(String, GeoPoint)> = None;
+                            for (k, v) in inner {
+                                if matches!(
+                                    k.as_str(),
+                                    "order"
+                                        | "unit"
+                                        | "mode"
+                                        | "distance_type"
+                                        | "ignore_unmapped"
+                                        | "nested"
+                                ) {
+                                    continue;
+                                }
+                                if let Ok(pt) = GeoPoint::from_es_value(v) {
+                                    geo_field = Some((k.clone(), pt));
+                                    break;
+                                }
+                            }
+                            if let Some((gf, origin)) = geo_field {
+                                specs.push(SortSpec {
+                                    field: "_geo_distance".to_string(),
+                                    order,
+                                    geo_distance: Some(GeoDistanceSortSpec {
+                                        field: gf,
+                                        origin,
+                                        unit,
+                                    }),
+                                });
+                                continue;
+                            }
+                        }
+                    }
                     let order_str = match spec {
                         Value::String(s) => s.as_str(),
                         Value::Object(inner) => inner
@@ -1964,6 +2057,7 @@ pub fn parse_sort(val: &Value) -> Result<Vec<SortSpec>> {
                     specs.push(SortSpec {
                         field: field.clone(),
                         order,
+                        geo_distance: None,
                     });
                 }
             }
@@ -2230,6 +2324,7 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
             "date_histogram" => {
                 let p = as_obj(params, "date_histogram")?;
                 let field = req_str(p, "field", "date_histogram")?;
+                let cal_raw = p.get("calendar_interval").and_then(|v| v.as_str());
                 let raw_interval = p
                     .get("fixed_interval")
                     .or_else(|| p.get("calendar_interval"))
@@ -2246,10 +2341,25 @@ fn parse_aggs(val: &Value, now_ms: i64) -> Result<BTreeMap<String, AggSpec>> {
                         "date_histogram interval [{raw_interval}] must be positive"
                     )));
                 }
+                let calendar_interval = cal_raw
+                    .or_else(|| {
+                        if p.get("fixed_interval").is_none()
+                            && matches!(
+                                raw_interval,
+                                "year" | "1y" | "quarter" | "1q" | "month" | "1M" | "week" | "1w" | "day" | "1d"
+                            )
+                        {
+                            Some(raw_interval)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|s| s.to_string());
                 let min_doc_count = p.get("min_doc_count").and_then(|v| v.as_u64()).unwrap_or(0);
                 AggSpec::DateHistogram {
                     field,
                     interval_ms,
+                    calendar_interval,
                     min_doc_count,
                     sub_aggs,
                 }

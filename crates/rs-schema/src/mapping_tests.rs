@@ -376,6 +376,27 @@ fn test_composite_field_types_extraction_and_errors() {
     // nested
     assert!(ex.keyword_fields.iter().any(|(k, v)| k == "nested_items.name" && v == "item1"));
     assert!(ex.keyword_fields.iter().any(|(k, v)| k == "nested_items.name" && v == "item2"));
+    assert!(ex.i64_fields.iter().any(|(k, v)| k == "nested_items.__nested_len" && *v == 2));
+    let name_nis: Vec<i64> = ex
+        .i64_fields
+        .iter()
+        .filter(|(k, _)| k == "nested_items.name.__ni")
+        .map(|(_, v)| *v)
+        .collect();
+    assert_eq!(name_nis, vec![0, 1]);
+    // Internal nested index columns must not pollute present_fields (`_field_names`).
+    assert!(!ex.present_fields.contains(&"nested_items.__nested_len".to_string()));
+    assert!(!ex.present_fields.contains(&"nested_items.name.__ni".to_string()));
+
+    // Empty nested array and single-object nested value
+    let (ex_empty_n, _) = mapping
+        .extract_document(&json!({"nested_items": []}))
+        .unwrap();
+    assert!(!ex_empty_n.i64_fields.iter().any(|(k, _)| k == "nested_items.__nested_len"));
+    let (ex_obj_n, _) = mapping
+        .extract_document(&json!({"nested_items": {"name": "solo"}}))
+        .unwrap();
+    assert!(ex_obj_n.i64_fields.iter().any(|(k, v)| k == "nested_items.__nested_len" && *v == 1));
 
     // Error paths for dense_vector, join, range
     assert!(mapping.extract_document(&json!({"vec": [0.1, "nan", 0.3]})).is_err());

@@ -5,7 +5,6 @@ use crate::shard::{
 use chrono::Utc;
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rayon::prelude::*;
 use rs_common::{
     NodeConfig, PrimaryTerm, Result, RsError, SeqNo, ShardId, shard_for_routing,
 };
@@ -1459,51 +1458,68 @@ impl StorageEngine {
                 .map(|(k, (h, v))| (k, h, v))
                 .collect();
 
-        // Execute independent shards in parallel using Rayon.
-        let shard_results: Vec<(bool, Vec<(usize, BulkItemResult)>)> = work_items
-            .into_par_iter()
-            .map(|((idx_name, sid), handle, items)| {
-                let shard = &handle.shards[sid as usize];
-                let (positions, reqs): (Vec<usize>, Vec<ShardWriteRequest>) =
-                    items.into_iter().unzip();
-                match shard.apply_batch(reqs) {
-                    Ok((outcomes, mapping_changed)) => {
-                        if refresh {
-                            let _ = shard.refresh();
-                        }
-                        let mut res = Vec::with_capacity(positions.len());
-                        for (pos, outcome) in positions.into_iter().zip(outcomes) {
-                            res.push((
+        // Execute independent shards in parallel via `std::thread::scope` (keeping shard mutexes
+        // completely outside global Rayon and `compute_pool` so work-stealing deadlocks cannot happen).
+        let run_shard_batch = |((idx_name, sid), handle, items): (
+            (String, ShardId),
+            Arc<IndexHandle>,
+            Vec<(usize, ShardWriteRequest)>,
+        )| {
+            let shard = &handle.shards[sid as usize];
+            let (positions, reqs): (Vec<usize>, Vec<ShardWriteRequest>) =
+                items.into_iter().unzip();
+            match shard.apply_batch(reqs) {
+                Ok((outcomes, mapping_changed)) => {
+                    if refresh {
+                        let _ = shard.refresh();
+                    }
+                    let mut res = Vec::with_capacity(positions.len());
+                    for (pos, outcome) in positions.into_iter().zip(outcomes) {
+                        res.push((
+                            pos,
+                            BulkItemResult {
+                                index: idx_name.clone(),
+                                shard_id: sid,
+                                outcome,
+                            },
+                        ));
+                    }
+                    (mapping_changed, res)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let res = positions
+                        .into_iter()
+                        .map(|pos| {
+                            (
                                 pos,
                                 BulkItemResult {
                                     index: idx_name.clone(),
                                     shard_id: sid,
-                                    outcome,
+                                    outcome: Err(RsError::Internal(msg.clone())),
                                 },
-                            ));
-                        }
-                        (mapping_changed, res)
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let res = positions
-                            .into_iter()
-                            .map(|pos| {
-                                (
-                                    pos,
-                                    BulkItemResult {
-                                        index: idx_name.clone(),
-                                        shard_id: sid,
-                                        outcome: Err(RsError::Internal(msg.clone())),
-                                    },
-                                )
-                            })
-                            .collect();
-                        (false, res)
-                    }
+                            )
+                        })
+                        .collect();
+                    (false, res)
                 }
+            }
+        };
+
+        let shard_results: Vec<(bool, Vec<(usize, BulkItemResult)>)> = if work_items.len() <= 1 {
+            work_items.into_iter().map(run_shard_batch).collect()
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = work_items
+                    .into_iter()
+                    .map(|item| s.spawn(move || run_shard_batch(item)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("bulk shard worker panicked"))
+                    .collect()
             })
-            .collect();
+        };
 
         let mut any_mapping_changed = false;
         let mut flat: Vec<Option<BulkItemResult>> = (0..total).map(|_| None).collect();
@@ -1549,21 +1565,58 @@ impl StorageEngine {
         Ok(merged)
     }
 
-    pub fn background_maintenance(&self) {
-        let all: Vec<Arc<IndexHandle>> = self.indices.iter().map(|e| e.value().clone()).collect();
-        for h in all {
-            if h.is_closed() {
-                continue;
+    pub fn background_refresh_all(&self) {
+        let shards: Vec<(String, Arc<Shard>)> = self
+            .indices
+            .iter()
+            .filter(|e| !e.value().is_closed())
+            .flat_map(|e| {
+                let name = e.value().name.clone();
+                e.value()
+                    .shards
+                    .iter()
+                    .map(move |s| (name.clone(), s.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for (name, s) in shards {
+                scope.spawn(move || {
+                    if let Err(e) = s.try_refresh() {
+                        tracing::warn!(index = %name, shard = s.shard_id, error = %e, "background refresh failed");
+                    }
+                });
             }
-            for s in &h.shards {
-                if let Err(e) = s.refresh() {
-                    tracing::warn!(index = %h.name, shard = s.shard_id, error = %e, "background refresh failed");
-                }
-                if let Err(e) = s.maybe_background_merge() {
-                    tracing::warn!(index = %h.name, shard = s.shard_id, error = %e, "background merge failed");
-                }
+        });
+    }
+
+    pub fn background_merge_all(&self) {
+        let shards: Vec<(String, Arc<Shard>)> = self
+            .indices
+            .iter()
+            .filter(|e| !e.value().is_closed())
+            .flat_map(|e| {
+                let name = e.value().name.clone();
+                e.value()
+                    .shards
+                    .iter()
+                    .map(move |s| (name.clone(), s.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        // Run background merges one shard at a time (intra-merge work is already parallelized on
+        // `compute_pool()`), capping peak merge RAM at 1x shard merge instead of N-shards concurrent
+        // merges and preventing merge storms from starving active writes/flushes.
+        for (name, s) in shards {
+            if let Err(e) = s.maybe_background_merge() {
+                tracing::warn!(index = %name, shard = s.shard_id, error = %e, "background merge failed");
             }
         }
+    }
+
+    pub fn background_maintenance(&self) {
+        self.background_refresh_all();
+        self.background_merge_all();
     }
 
     pub fn all_index_stats(&self) -> Vec<IndexStats> {

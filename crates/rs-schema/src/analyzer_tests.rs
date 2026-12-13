@@ -488,3 +488,38 @@ fn test_fold_ascii_and_simple_english_stem_all_branches() {
     // Unmatched word returned lowercased
     assert_eq!(simple_english_stem("Rust"), "rust");
 }
+
+#[test]
+fn test_utf16_offsets_for_ascii_cjk_and_surrogate_pair_emoji() {
+    // Pure ASCII fast path: byte offset == UTF-16 offset.
+    let ascii = AnalyzerRegistry::analyze("standard", "hello world");
+    assert_eq!(ascii[0].start_offset, 0);
+    assert_eq!(ascii[0].end_offset, 5);
+    assert_eq!(ascii[1].start_offset, 6);
+    assert_eq!(ascii[1].end_offset, 11);
+
+    // Chinese BMP characters (3 UTF-8 bytes each, 1 UTF-16 code unit each):
+    // "分布式搜索引擎" -> 7 UTF-16 units total, NOT 21 UTF-8 bytes!
+    let cjk = AnalyzerRegistry::analyze("ik_smart", "分布式搜索引擎");
+    assert!(!cjk.is_empty());
+    assert_eq!(cjk.first().unwrap().start_offset, 0);
+    assert_eq!(cjk.last().unwrap().end_offset, 7);
+
+    // Emoji surrogate pair (4 UTF-8 bytes = 2 UTF-16 code units): "🚀 rust"
+    // "🚀" occupies UTF-16 [0..2], space is [2..3], "rust" is [3..7].
+    let emoji = AnalyzerRegistry::analyze("whitespace", "🚀 rust");
+    assert_eq!(emoji.len(), 2);
+    assert_eq!((emoji[0].start_offset, emoji[0].end_offset), (0, 2));
+    assert_eq!((emoji[1].start_offset, emoji[1].end_offset), (3, 7));
+
+    // Keyword & pattern & ngram tokenizers on CJK
+    let kw = AnalyzerRegistry::analyze("keyword", "中文测试");
+    assert_eq!((kw[0].start_offset, kw[0].end_offset), (0, 4));
+    let pat = AnalyzerRegistry::analyze_ad_hoc(
+        &json!({"text": "北京,上海", "tokenizer": {"type": "pattern", "pattern": ","}}),
+        None,
+    )
+    .unwrap();
+    assert_eq!((pat[0].start_offset, pat[0].end_offset), (0, 2));
+    assert_eq!((pat[1].start_offset, pat[1].end_offset), (3, 5));
+}

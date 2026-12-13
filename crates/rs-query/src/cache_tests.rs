@@ -142,3 +142,41 @@ fn test_scroll_lifecycle_pagination_expiry_delete_and_capacity_eviction() {
     let clamped_id = mgr.create_scroll(0, 1, 10, vec![], 0, u64::MAX);
     assert!(mgr.next_scroll(&clamped_id, u64::MAX).is_ok());
 }
+
+#[test]
+fn test_segment_agg_cache_default_versioning_and_eviction() {
+    use crate::agg::AggStateMapCacheEntry;
+    use std::collections::BTreeMap;
+
+    let cache = SegmentAggCache::default();
+    assert_eq!(cache.len(), 0);
+    assert!(cache.get(1, 0, 42).is_none());
+
+    let entry = Arc::new(AggStateMapCacheEntry {
+        total_hits: 99,
+        aggs: BTreeMap::new(),
+    });
+    cache.insert(1, 0, 42, entry.clone());
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.get(1, 0, 42).unwrap().total_hits, 99);
+    // Different deletes_version invalidates stale entry cleanly.
+    assert!(cache.get(1, 1, 42).is_none());
+
+    // Fill past MAX_AGG_CACHE_ENTRIES (4096) to verify bounded eviction branch.
+    for i in 0..4105u64 {
+        cache.insert(2, 0, i, entry.clone());
+    }
+    assert!(cache.len() <= 4096);
+    assert!(global_agg_cache().len() <= 4096);
+
+    let snap = SnapshotAggCache::default();
+    assert_eq!(snap.len(), 0);
+    assert!(snap.get(77).is_none());
+    snap.insert(77, entry.clone());
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap.get(77).unwrap().total_hits, 99);
+    for i in 0..2060u64 {
+        snap.insert(1000 + i, entry.clone());
+    }
+    assert!(snap.len() <= 2048);
+}

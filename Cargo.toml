@@ -69,6 +69,7 @@ dashmap = "6"
 hashbrown = { version = "0.15", features = ["serde"] }
 ahash = "0.8"
 rayon = "1"
+mimalloc = { version = "0.1", default-features = false }
 tempfile = "3"
 rand = "0.8"
 

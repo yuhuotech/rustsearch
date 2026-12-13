@@ -894,6 +894,56 @@ fn extract_value_with_mapping(
                 out.present_fields.push(full_path.to_string());
                 return Ok(());
             }
+            FieldType::Nested => {
+                // Index nested elements with explicit element-index columns (`{path}.__nested_len`
+                // and `{sub_field}.__ni`) so nested queries and nested sub-aggregations execute
+                // directly over columnar mmap slices without decompressing `_source`.
+                let elems: Vec<&Value> = match val {
+                    Value::Array(arr) => arr.iter().filter(|v| !v.is_null()).collect(),
+                    Value::Object(_) => vec![val],
+                    _ => Vec::new(),
+                };
+                if elems.is_empty() {
+                    return Ok(());
+                }
+                out.i64_fields
+                    .push((format!("{full_path}.__nested_len"), elems.len() as i64));
+
+                let mut elem_fm = fm.clone();
+                elem_fm.field_type = Some(FieldType::Object);
+                let mut ni_entries: Vec<(String, i64)> = Vec::new();
+                for (elem_idx, elem) in elems.into_iter().enumerate() {
+                    let kw_s = out.keyword_fields.len();
+                    let i64_s = out.i64_fields.len();
+                    let f64_s = out.f64_fields.len();
+                    extract_value_with_mapping(
+                        elem,
+                        full_path,
+                        &elem_fm,
+                        dynamic_templates,
+                        dynamic,
+                        analysis,
+                        out,
+                        patch_fm,
+                        has_patch,
+                        copy_queue,
+                    )?;
+                    let e_i64 = elem_idx as i64;
+                    for (k, _) in &out.keyword_fields[kw_s..] {
+                        ni_entries.push((format!("{k}.__ni"), e_i64));
+                    }
+                    for (k, _) in &out.i64_fields[i64_s..] {
+                        if !k.ends_with(".__ni") && !k.ends_with(".__nested_len") {
+                            ni_entries.push((format!("{k}.__ni"), e_i64));
+                        }
+                    }
+                    for (k, _) in &out.f64_fields[f64_s..] {
+                        ni_entries.push((format!("{k}.__ni"), e_i64));
+                    }
+                }
+                out.i64_fields.extend(ni_entries);
+                return Ok(());
+            }
             t if t.is_range_type() => {
                 extract_range_field(val, full_path, t, out)?;
                 return Ok(());

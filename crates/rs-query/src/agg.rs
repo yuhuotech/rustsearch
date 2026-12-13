@@ -2,7 +2,7 @@ use crate::dsl::{
     AggRangeDef, AggSpec, CompositeSource, IpRangeDef, PipelineAggSpec, SortOrder, SortSpec,
 };
 use crate::sketches::{HllSketch, QuantileDigest};
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use hashbrown::HashMap;
 use regex::Regex;
 use roaring::RoaringBitmap;
@@ -17,6 +17,89 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 const BATCH_SIZE: usize = 4096;
+
+/// Cached segment-level aggregation result stored in `SegmentAggCache`.
+#[derive(Debug, Clone)]
+pub struct AggStateMapCacheEntry {
+    pub total_hits: u64,
+    pub aggs: BTreeMap<String, AggState>,
+}
+
+/// Computes exact UTC calendar bucket floor for ES `calendar_interval` or fixed `interval_ms`.
+#[inline]
+pub(crate) fn date_bucket_floor(ts_ms: i64, interval_ms: i64, cal: Option<&str>) -> i64 {
+    if let Some(unit) = cal {
+        if let Some(dt) = DateTime::from_timestamp_millis(ts_ms) {
+            let floored = match unit {
+                "year" | "1y" => Utc.with_ymd_and_hms(dt.year(), 1, 1, 0, 0, 0).single(),
+                "quarter" | "1q" => {
+                    let q_month = ((dt.month() - 1) / 3) * 3 + 1;
+                    Utc.with_ymd_and_hms(dt.year(), q_month, 1, 0, 0, 0).single()
+                }
+                "month" | "1M" => Utc
+                    .with_ymd_and_hms(dt.year(), dt.month(), 1, 0, 0, 0)
+                    .single(),
+                "week" | "1w" => {
+                    let days_from_mon = dt.weekday().num_days_from_monday() as i64;
+                    let day_start = Utc
+                        .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), 0, 0, 0)
+                        .single();
+                    day_start.map(|d| d - chrono::Duration::days(days_from_mon))
+                }
+                "day" | "1d" => Utc
+                    .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), 0, 0, 0)
+                    .single(),
+                _ => None,
+            };
+            if let Some(f) = floored {
+                return f.timestamp_millis();
+            }
+        }
+    }
+    let iv = interval_ms.max(1);
+    ts_ms.div_euclid(iv).saturating_mul(iv)
+}
+
+/// Advances a calendar bucket start timestamp by exactly one calendar unit (or `interval_ms`).
+#[inline]
+fn date_bucket_next(k_ms: i64, interval_ms: i64, cal: Option<&str>) -> i64 {
+    if let Some(unit) = cal {
+        if let Some(dt) = DateTime::from_timestamp_millis(k_ms) {
+            let next = match unit {
+                "year" | "1y" => NaiveDate::from_ymd_opt(dt.year() + 1, 1, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .map(|ndt| Utc.from_utc_datetime(&ndt)),
+                "quarter" | "1q" => {
+                    let (y, m) = if dt.month() >= 10 {
+                        (dt.year() + 1, 1)
+                    } else {
+                        (dt.year(), dt.month() + 3)
+                    };
+                    NaiveDate::from_ymd_opt(y, m, 1)
+                        .and_then(|d| d.and_hms_opt(0, 0, 0))
+                        .map(|ndt| Utc.from_utc_datetime(&ndt))
+                }
+                "month" | "1M" => {
+                    let (y, m) = if dt.month() == 12 {
+                        (dt.year() + 1, 1)
+                    } else {
+                        (dt.year(), dt.month() + 1)
+                    };
+                    NaiveDate::from_ymd_opt(y, m, 1)
+                        .and_then(|d| d.and_hms_opt(0, 0, 0))
+                        .map(|ndt| Utc.from_utc_datetime(&ndt))
+                }
+                "week" | "1w" => Some(dt + chrono::Duration::days(7)),
+                "day" | "1d" => Some(dt + chrono::Duration::days(1)),
+                _ => None,
+            };
+            if let Some(n) = next {
+                return n.timestamp_millis();
+            }
+        }
+    }
+    k_ms.saturating_add(interval_ms.max(1))
+}
 
 /// Composable, serializable intermediate aggregation state for parallel segment & multi-node merging.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +116,8 @@ pub enum AggState {
     },
     DateHistogram {
         interval_ms: i64,
+        #[serde(default)]
+        calendar_interval: Option<String>,
         min_doc_count: u64,
         buckets: BTreeMap<i64, (u64, BTreeMap<String, AggState>)>,
     },
@@ -174,10 +259,12 @@ impl AggState {
             },
             AggSpec::DateHistogram {
                 interval_ms,
+                calendar_interval,
                 min_doc_count,
                 ..
             } => AggState::DateHistogram {
                 interval_ms: *interval_ms,
+                calendar_interval: calendar_interval.clone(),
                 min_doc_count: *min_doc_count,
                 buckets: BTreeMap::new(),
             },
@@ -803,6 +890,7 @@ impl AggState {
             }
             AggState::DateHistogram {
                 interval_ms,
+                calendar_interval,
                 min_doc_count,
                 buckets,
             } => {
@@ -811,14 +899,21 @@ impl AggState {
                     (buckets.first_key_value(), buckets.last_key_value())
                 {
                     if *min_doc_count == 0 && *interval_ms > 0 {
-                        let steps = ((last_k - first_k) / *interval_ms).min(10_000);
-                        for i in 0..=steps {
-                            let k = first_k + i * *interval_ms;
+                        let mut cur = first_k;
+                        for _ in 0..=10_000 {
                             let (cnt, sub_opt) = buckets
-                                .get(&k)
+                                .get(&cur)
                                 .map(|(c, s)| (*c, Some(s)))
                                 .unwrap_or((0, None));
-                            out.push(date_bucket_map(k, cnt, sub_opt));
+                            out.push(date_bucket_map(cur, cnt, sub_opt));
+                            if cur >= last_k {
+                                break;
+                            }
+                            let nxt = date_bucket_next(cur, *interval_ms, calendar_interval.as_deref());
+                            if nxt <= cur {
+                                break;
+                            }
+                            cur = nxt;
                         }
                     } else {
                         for (&k, (cnt, sub)) in buckets {
@@ -2121,22 +2216,23 @@ where
         AggSpec::DateHistogram {
             field,
             interval_ms,
+            calendar_interval,
             min_doc_count,
             sub_aggs,
         } => {
             let mut buckets: BTreeMap<i64, (u64, BTreeMap<String, AggState>)> = BTreeMap::new();
             let eff_field = mapping.resolve_alias(field);
+            let cal_opt = calendar_interval.as_deref();
             let has_non_pipe_subs = sub_aggs.values().any(|s| !matches!(s, AggSpec::Pipeline(_)));
             if let Some(col) = seg.i64_column(eff_field) {
                 if !has_non_pipe_subs {
                     let mut seen_b: Vec<i64> = Vec::new();
                     for batch in docs.chunks(BATCH_SIZE) {
                         for &doc_id in batch {
-                            let iv = (*interval_ms).max(1);
                             let mut first_b: Option<i64> = None;
                             seen_b.clear();
                             col.for_each_value(doc_id, |ts| {
-                                let b = ts.div_euclid(iv).saturating_mul(iv);
+                                let b = date_bucket_floor(ts, *interval_ms, cal_opt);
                                 if first_b == Some(b) || seen_b.contains(&b) {
                                     return;
                                 }
@@ -2154,10 +2250,9 @@ where
                     }
                 } else {
                     let mut grouped: BTreeMap<i64, Vec<DocId>> = BTreeMap::new();
-                    let iv = (*interval_ms).max(1);
                     for &doc_id in docs {
                         col.for_each_value(doc_id, |ts| {
-                            let b = ts.div_euclid(iv).saturating_mul(iv);
+                            let b = date_bucket_floor(ts, *interval_ms, cal_opt);
                             let slot = grouped.entry(b).or_default();
                             if slot.last() != Some(&doc_id) {
                                 slot.push(doc_id);
@@ -2182,6 +2277,7 @@ where
             }
             AggState::DateHistogram {
                 interval_ms: *interval_ms,
+                calendar_interval: calendar_interval.clone(),
                 min_doc_count: *min_doc_count,
                 buckets,
             }
@@ -2725,30 +2821,43 @@ where
             }
         }
         AggSpec::Nested { path, sub_aggs } => {
-            let mut nested_count = 0u64;
-            let mut with_nested = Vec::new();
-            for &d in docs {
-                if let Ok(bytes) = seg.doc_source_bytes(d) {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Some(arr) =
-                            rs_schema::get_dotted(&val, path).and_then(|v| v.as_array())
-                        {
-                            if !arr.is_empty() {
-                                nested_count += arr.len() as u64;
-                                with_nested.push(d);
+            // Collect exact `(parent_doc_id, elem_idx)` nested instances using columnar `{path}.__nested_len`
+            // (zero `_source` decompression!) with automatic fallback for legacy segments.
+            let mut elems: Vec<(DocId, u32)> = Vec::new();
+            let len_col_name = format!("{path}.__nested_len");
+            if let Some(len_col) = seg.i64_column(&len_col_name) {
+                for &d in docs {
+                    if let Some(n) = len_col.get_first(d) {
+                        for ei in 0..(n.max(0) as u32) {
+                            elems.push((d, ei));
+                        }
+                    }
+                }
+            } else {
+                for &d in docs {
+                    if let Ok(bytes) = seg.doc_source_bytes(d) {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                            if let Some(arr) =
+                                rs_schema::get_dotted(&val, path).and_then(|v| v.as_array())
+                            {
+                                for ei in 0..(arr.len() as u32) {
+                                    elems.push((d, ei));
+                                }
                             }
                         }
                     }
                 }
             }
-            let sub = if with_nested.is_empty() {
+            let nested_count = elems.len() as u64;
+            let sub = if elems.is_empty() {
                 empty_agg_map(sub_aggs)
             } else {
-                execute_segment_aggs(
+                execute_nested_element_aggs(
                     index_name,
+                    path,
                     sub_aggs,
                     seg,
-                    &with_nested,
+                    &elems,
                     mapping,
                     now_ms,
                     eval_filter,
@@ -3354,6 +3463,381 @@ pub fn apply_typed_keys(aggs: &mut BTreeMap<String, Value>, specs: &BTreeMap<Str
             aggs.insert(new_key, val);
         } else {
             aggs.insert(name, val);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_nested_element_aggs<F>(
+    index_name: &str,
+    nested_path: &str,
+    specs: &BTreeMap<String, AggSpec>,
+    seg: &SegmentReader,
+    elems: &[(DocId, u32)],
+    mapping: &IndexMapping,
+    now_ms: i64,
+    eval_filter: &F,
+    sec: &AggSecurityCtx<'_>,
+) -> BTreeMap<String, AggState>
+where
+    F: Fn(&crate::dsl::QueryNode, &SegmentReader, &IndexMapping, i64) -> RoaringBitmap,
+{
+    let mut out = BTreeMap::new();
+    for (name, spec) in specs {
+        let state = if !agg_spec_fields_allowed(spec, mapping, sec) {
+            AggState::empty_from_spec(spec)
+        } else {
+            execute_single_nested_agg(
+                index_name,
+                nested_path,
+                spec,
+                seg,
+                elems,
+                mapping,
+                now_ms,
+                eval_filter,
+                sec,
+            )
+        };
+        out.insert(name.clone(), state);
+    }
+    out
+}
+
+fn collect_nested_elem_f64s(
+    seg: &SegmentReader,
+    nested_path: &str,
+    field: &str,
+    doc_id: DocId,
+    elem_idx: u32,
+    out: &mut Vec<f64>,
+) {
+    let ni_name = format!("{field}.__ni");
+    if let Some(ni_col) = seg.i64_column(&ni_name) {
+        let mut nis = Vec::new();
+        ni_col.for_each_value(doc_id, |i| nis.push(i));
+        if let Some(icol) = seg.i64_column(field) {
+            let mut k = 0usize;
+            icol.for_each_value(doc_id, |v| {
+                if nis.get(k).copied() == Some(elem_idx as i64) {
+                    out.push(v as f64);
+                }
+                k += 1;
+            });
+            return;
+        }
+        if let Some(fcol) = seg.f64_column(field) {
+            let mut k = 0usize;
+            fcol.for_each_value(doc_id, |v| {
+                if v.is_finite() && nis.get(k).copied() == Some(elem_idx as i64) {
+                    out.push(v);
+                }
+                k += 1;
+            });
+            return;
+        }
+    }
+    // Fallback for legacy segments lacking `.__ni` columns.
+    if let Ok(bytes) = seg.doc_source_bytes(doc_id) {
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(elem) = rs_schema::get_dotted(&val, nested_path)
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.get(elem_idx as usize))
+            {
+                let rel = field
+                    .strip_prefix(nested_path)
+                    .and_then(|s| s.strip_prefix('.'))
+                    .unwrap_or(field);
+                if let Some(fv) = rs_schema::get_dotted(elem, rel).and_then(|v| v.as_f64()) {
+                    if fv.is_finite() {
+                        out.push(fv);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_nested_elem_kws(
+    seg: &SegmentReader,
+    nested_path: &str,
+    field: &str,
+    doc_id: DocId,
+    elem_idx: u32,
+    out: &mut Vec<String>,
+) {
+    let ni_name = format!("{field}.__ni");
+    if let (Some(kw_col), Some(ni_col)) = (seg.keyword_column(field), seg.i64_column(&ni_name)) {
+        let mut nis = Vec::new();
+        ni_col.for_each_value(doc_id, |i| nis.push(i));
+        let mut k = 0usize;
+        kw_col.for_each_ord(doc_id, |ord| {
+            if nis.get(k).copied() == Some(elem_idx as i64) {
+                out.push(kw_col.dict_str(ord).to_string());
+            }
+            k += 1;
+        });
+        return;
+    }
+    // Fallback for legacy segments lacking `.__ni` columns.
+    if let Ok(bytes) = seg.doc_source_bytes(doc_id) {
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(elem) = rs_schema::get_dotted(&val, nested_path)
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.get(elem_idx as usize))
+            {
+                let rel = field
+                    .strip_prefix(nested_path)
+                    .and_then(|s| s.strip_prefix('.'))
+                    .unwrap_or(field);
+                if let Some(v) = rs_schema::get_dotted(elem, rel) {
+                    match v {
+                        Value::String(s) => out.push(s.clone()),
+                        Value::Array(arr) => {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    out.push(s.to_string());
+                                }
+                            }
+                        }
+                        other if !other.is_null() => out.push(other.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn unique_parent_docs(elems: &[(DocId, u32)]) -> Vec<DocId> {
+    let mut parents = Vec::with_capacity(elems.len());
+    let mut prev: Option<DocId> = None;
+    for &(d, _) in elems {
+        if prev != Some(d) {
+            parents.push(d);
+            prev = Some(d);
+        }
+    }
+    parents
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_nested_agg<F>(
+    index_name: &str,
+    nested_path: &str,
+    spec: &AggSpec,
+    seg: &SegmentReader,
+    elems: &[(DocId, u32)],
+    mapping: &IndexMapping,
+    now_ms: i64,
+    eval_filter: &F,
+    sec: &AggSecurityCtx<'_>,
+) -> AggState
+where
+    F: Fn(&crate::dsl::QueryNode, &SegmentReader, &IndexMapping, i64) -> RoaringBitmap,
+{
+    match spec {
+        AggSpec::Pipeline(p) => AggState::Pipeline(p.clone()),
+        AggSpec::ReverseNested { sub_aggs } => {
+            let parents = unique_parent_docs(elems);
+            let sub = execute_segment_aggs(
+                index_name,
+                sub_aggs,
+                seg,
+                &parents,
+                mapping,
+                now_ms,
+                eval_filter,
+                sec,
+            );
+            AggState::Filter {
+                doc_count: parents.len() as u64,
+                sub_aggs: sub,
+            }
+        }
+        AggSpec::Terms {
+            field,
+            size,
+            order,
+            include,
+            exclude,
+            missing,
+            sub_aggs,
+        } => {
+            let eff_field = mapping.resolve_alias(field);
+            let inc_re = include.as_deref().and_then(|p| Regex::new(p).ok());
+            let exc_re = exclude.as_deref().and_then(|p| Regex::new(p).ok());
+            let has_non_pipe_subs = sub_aggs.values().any(|s| !matches!(s, AggSpec::Pipeline(_)));
+
+            let mut grouped: HashMap<String, Vec<(DocId, u32)>> = HashMap::new();
+            let mut kws = Vec::new();
+            for &(d, ei) in elems {
+                kws.clear();
+                collect_nested_elem_kws(seg, nested_path, eff_field, d, ei, &mut kws);
+                if kws.is_empty() {
+                    if let Some(m) = missing {
+                        grouped.entry(m.clone()).or_default().push((d, ei));
+                    }
+                    continue;
+                }
+                kws.sort();
+                kws.dedup();
+                for k in &kws {
+                    if let Some(re) = &inc_re {
+                        if !re.is_match(k) {
+                            continue;
+                        }
+                    }
+                    if let Some(re) = &exc_re {
+                        if re.is_match(k) {
+                            continue;
+                        }
+                    }
+                    grouped.entry(k.clone()).or_default().push((d, ei));
+                }
+            }
+
+            let mut buckets: HashMap<String, (u64, BTreeMap<String, AggState>)> =
+                HashMap::with_capacity(grouped.len());
+            for (k, sub_elems) in grouped {
+                let cnt = sub_elems.len() as u64;
+                let sub = if has_non_pipe_subs {
+                    execute_nested_element_aggs(
+                        index_name,
+                        nested_path,
+                        sub_aggs,
+                        seg,
+                        &sub_elems,
+                        mapping,
+                        now_ms,
+                        eval_filter,
+                        sec,
+                    )
+                } else {
+                    empty_agg_map(sub_aggs)
+                };
+                buckets.insert(k, (cnt, sub));
+            }
+            AggState::Terms {
+                size: *size,
+                order: order.clone(),
+                buckets,
+            }
+        }
+        AggSpec::Avg { field }
+        | AggSpec::Sum { field }
+        | AggSpec::Min { field }
+        | AggSpec::Max { field }
+        | AggSpec::Stats { field }
+        | AggSpec::ExtendedStats { field, .. }
+        | AggSpec::ValueCount { field } => {
+            let kind = match spec {
+                AggSpec::Avg { .. } => MetricKind::Avg,
+                AggSpec::Sum { .. } => MetricKind::Sum,
+                AggSpec::Min { .. } => MetricKind::Min,
+                AggSpec::Max { .. } => MetricKind::Max,
+                AggSpec::Stats { .. } => MetricKind::Stats,
+                AggSpec::ExtendedStats { .. } => MetricKind::ExtendedStats,
+                _ => MetricKind::ValueCount,
+            };
+            let eff_field = mapping.resolve_alias(field);
+            let mut vals = Vec::new();
+            let mut count = 0u64;
+            let mut sum = 0.0f64;
+            let mut ssq = 0.0f64;
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            let need_ssq = matches!(kind, MetricKind::ExtendedStats);
+            for &(d, ei) in elems {
+                vals.clear();
+                collect_nested_elem_f64s(seg, nested_path, eff_field, d, ei, &mut vals);
+                for &v in &vals {
+                    count += 1;
+                    sum += v;
+                    if need_ssq {
+                        ssq += v * v;
+                    }
+                    if v < min { min = v; }
+                    if v > max { max = v; }
+                }
+            }
+            AggState::MetricStats {
+                kind,
+                count,
+                sum,
+                sum_of_squares: ssq,
+                min,
+                max,
+            }
+        }
+        AggSpec::Cardinality { field } => {
+            let eff_field = mapping.resolve_alias(field);
+            let mut hll = HllSketch::new();
+            let mut kws = Vec::new();
+            let mut nums = Vec::new();
+            let is_kw = seg.keyword_column(eff_field).is_some();
+            for &(d, ei) in elems {
+                if is_kw {
+                    kws.clear();
+                    collect_nested_elem_kws(seg, nested_path, eff_field, d, ei, &mut kws);
+                    for k in &kws {
+                        hll.add_bytes(k.as_bytes());
+                    }
+                } else {
+                    nums.clear();
+                    collect_nested_elem_f64s(seg, nested_path, eff_field, d, ei, &mut nums);
+                    for &v in &nums {
+                        hll.add_bytes(&v.to_bits().to_le_bytes());
+                    }
+                }
+            }
+            AggState::Cardinality { hll }
+        }
+        AggSpec::Percentiles { field, percents } => {
+            let eff_field = mapping.resolve_alias(field);
+            let mut digest = QuantileDigest::new();
+            let mut nums = Vec::new();
+            for &(d, ei) in elems {
+                nums.clear();
+                collect_nested_elem_f64s(seg, nested_path, eff_field, d, ei, &mut nums);
+                for &v in &nums {
+                    digest.add(v);
+                }
+            }
+            AggState::Percentiles {
+                percents: percents.clone(),
+                digest,
+            }
+        }
+        AggSpec::PercentileRanks { field, values } => {
+            let eff_field = mapping.resolve_alias(field);
+            let mut digest = QuantileDigest::new();
+            let mut nums = Vec::new();
+            for &(d, ei) in elems {
+                nums.clear();
+                collect_nested_elem_f64s(seg, nested_path, eff_field, d, ei, &mut nums);
+                for &v in &nums {
+                    digest.add(v);
+                }
+            }
+            AggState::PercentileRanks {
+                values: values.clone(),
+                digest,
+            }
+        }
+        _ => {
+            // Fallback for other exotic sub-aggs on parent doc set.
+            let parents = unique_parent_docs(elems);
+            eval_single_agg(
+                index_name,
+                spec,
+                seg,
+                &parents,
+                mapping,
+                now_ms,
+                eval_filter,
+                sec,
+            )
         }
     }
 }

@@ -19,6 +19,9 @@ use tower_http::cors::CorsLayer;
 use tower_http::decompression::RequestDecompressionLayer;
 use tracing_subscriber::EnvFilter;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Parser)]
 #[command(name = "rustsearch", version, about = "High-performance distributed Elasticsearch-compatible search engine in Rust with built-in Web Console")]
 struct CliArgs {
@@ -273,15 +276,27 @@ where
         tls_handles: Vec::new(),
     };
 
-    // Background NRT refresh & tiered merge loop
-    let maint_engine = engine.clone();
+    // Independent parallel NRT refresh loop (never blocked by background merges)
+    let refresh_engine = engine.clone();
     let refresh_ms = cfg.refresh_interval_ms.max(200);
     cleanup.tasks.push(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(refresh_ms));
         loop {
             ticker.tick().await;
-            let eng = maint_engine.clone();
-            let _ = tokio::task::spawn_blocking(move || eng.background_maintenance()).await;
+            let eng = refresh_engine.clone();
+            let _ = tokio::task::spawn_blocking(move || eng.background_refresh_all()).await;
+        }
+    }));
+
+    // Independent parallel tiered merge loop
+    let merge_engine = engine.clone();
+    let merge_ms = cfg.merge_interval_ms.max(500);
+    cleanup.tasks.push(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(merge_ms));
+        loop {
+            ticker.tick().await;
+            let eng = merge_engine.clone();
+            let _ = tokio::task::spawn_blocking(move || eng.background_merge_all()).await;
         }
     }));
 

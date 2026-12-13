@@ -384,7 +384,7 @@ fn test_shard_auto_flush_refresh_failure_rollback_background_merge_and_empty_mer
     assert!(shard.refresh().unwrap());
     assert_eq!(shard.stats().segment_count, 2);
 
-    // Create enough segments (>= 8) so maybe_background_merge triggers force_merge(1).
+    // Create enough segments (>= 8) so tiered maybe_background_merge compacts a bounded batch.
     for i in 0..7 {
         shard
             .apply_batch(vec![ShardWriteRequest::Put {
@@ -397,9 +397,13 @@ fn test_shard_auto_flush_refresh_failure_rollback_background_merge_and_empty_mer
             .unwrap();
         shard.refresh().unwrap();
     }
-    assert!(shard.stats().segment_count >= 8);
+    let before_merge = shard.stats().segment_count;
+    assert!(before_merge >= 8);
     let merged = shard.maybe_background_merge().unwrap();
-    assert!(merged >= 8);
+    assert!(merged >= 4);
+    assert!(shard.stats().segment_count < before_merge);
+    // Explicit force_merge(1) compacts all remaining segments into 1.
+    let _ = shard.force_merge(1).unwrap();
     assert_eq!(shard.stats().segment_count, 1);
 
     // Delete every doc, flush a second segment, delete its doc too, then force_merge -> live_staged empty -> 0 segments!
@@ -650,16 +654,19 @@ fn test_shard_flushing_fallback_and_export_ops_and_live_docs() {
         primary_term: 1,
         version: 1,
     };
-    let staged_flush = StagedDoc {
-        id: "d_flush".into(),
-        meta: flush_meta,
-        source: br#"{"v":50}"#.to_vec(),
-        extracted: rs_schema::ExtractedDoc::default(),
-    };
     {
-        let mut fm = HashMap::new();
-        fm.insert("d_flush".into(), staged_flush);
-        *shard.flushing_docs.write() = Some((99, fm));
+        let mut id_to_slot = HashMap::new();
+        id_to_slot.insert("d_flush".into(), 0usize);
+        let staged = StagedDoc {
+            id: "d_flush".into(),
+            meta: flush_meta,
+            source: br#"{"v":50}"#.to_vec(),
+            extracted: rs_schema::ExtractedDoc::default(),
+        };
+        *shard.flushing_docs.write() = Some(FlushingBatch {
+            docs: Arc::new(vec![staged]),
+            id_to_slot,
+        });
     }
     shard.primary_index.insert(
         "d_flush".into(),
@@ -875,4 +882,195 @@ fn test_shard_concurrent_dynamic_mapping_int_float_coercion_and_invalid_type_rej
         }])
         .unwrap();
     assert!(matches!(bad_out[0], Err(RsError::MapperParsing(_))));
+}
+
+#[test]
+fn test_shard_update_detect_noop_parallel_batch_and_tombstone_tiered_merge() {
+    let dir = tempdir().unwrap();
+    let mapping = Arc::new(RwLock::new(IndexMapping::default()));
+    let shard = open_test_shard(dir.path(), mapping, 5000);
+
+    // Parallel Put batch (>= 4 unique puts exercises rayon parallel extraction fast path).
+    let puts: Vec<ShardWriteRequest> = (0..12)
+        .map(|i| ShardWriteRequest::Put {
+            id: format!("p_{i}"),
+            source: format!(r#"{{"title":"doc {i}","val":{i},"nested":{{"a":1}}}}"#).into_bytes(),
+            op_type: WriteOpType::Index,
+            if_seq_no: None,
+            if_primary_term: None,
+        })
+        .collect();
+    let (res, _) = shard.apply_batch(puts).unwrap();
+    assert!(res.iter().all(|r| r.is_ok()));
+    shard.refresh().unwrap();
+
+    // Update with identical partial doc -> ES 8.x detect_noop returns result == "noop" without version bump!
+    let before = shard.get_doc("p_0").unwrap().unwrap();
+    let (upd_noop, _) = shard
+        .apply_batch(vec![ShardWriteRequest::Update {
+            id: "p_0".into(),
+            doc_patch: serde_json::json!({"val": 0}),
+            doc_as_upsert: false,
+            if_seq_no: None,
+            if_primary_term: None,
+        }])
+        .unwrap();
+    let noop_res = upd_noop[0].as_ref().unwrap();
+    assert_eq!(noop_res.result, "noop");
+    assert_eq!(noop_res.version, before.meta.version);
+
+    // Update with actual change -> result == "updated" and version increments.
+    let (upd_chg, _) = shard
+        .apply_batch(vec![ShardWriteRequest::Update {
+            id: "p_0".into(),
+            doc_patch: serde_json::json!({"val": 999}),
+            doc_as_upsert: false,
+            if_seq_no: None,
+            if_primary_term: None,
+        }])
+        .unwrap();
+    let chg_res = upd_chg[0].as_ref().unwrap();
+    assert_eq!(chg_res.result, "updated");
+    assert_eq!(chg_res.version, before.meta.version + 1);
+
+    // High-tombstone segment triggers tiered delete-reclaim merge even with < 8 segments.
+    for i in 1..10 {
+        shard
+            .apply_batch(vec![ShardWriteRequest::Delete {
+                id: format!("p_{i}"),
+                if_seq_no: None,
+                if_primary_term: None,
+            }])
+            .unwrap();
+    }
+    shard.refresh().unwrap();
+    shard.maybe_background_merge().unwrap();
+    let stats = shard.stats();
+    assert_eq!(stats.live_docs, 3); // p_0, p_10, p_11
+    assert_eq!(stats.deleted_docs, 0);
+
+    // Concurrent multi-worker bulk hitting auto-flush + background refresh & merge must never deadlock!
+    let dir2 = tempdir().unwrap();
+    let mut cfg = rs_common::NodeConfig::default();
+    cfg.data_dir = dir2.path().to_path_buf();
+    cfg.memtable_flush_docs = 64; // force frequent auto-flushes under parallel load
+    let eng = Arc::new(crate::StorageEngine::open(cfg).unwrap());
+    let mut iset = crate::IndexSettings::default();
+    iset.number_of_shards = 4;
+    eng.create_index("dl_test", Some(iset), None, None).unwrap();
+
+    let mut handles = Vec::new();
+    for w in 0..6u32 {
+        let e = eng.clone();
+        handles.push(std::thread::spawn(move || {
+            for b in 0..8u32 {
+                let acts: Vec<crate::BulkAction> = (0..40u32)
+                    .map(|i| {
+                        let id = format!("w{w}_b{b}_i{i}");
+                        crate::BulkAction {
+                            index: "dl_test".into(),
+                            id: id.clone(),
+                            routing: None,
+                            request: ShardWriteRequest::Put {
+                                id,
+                                source: format!(r#"{{"body":"distributed engine test {w} {b} {i}","n":{i}}}"#).into_bytes(),
+                                op_type: WriteOpType::Index,
+                                if_seq_no: None,
+                                if_primary_term: None,
+                            },
+                        }
+                    })
+                    .collect();
+                e.bulk(acts, false).unwrap();
+            }
+        }));
+    }
+    let e_bg = eng.clone();
+    let bg = std::thread::spawn(move || {
+        for _ in 0..10 {
+            e_bg.background_refresh_all();
+            e_bg.background_merge_all();
+        }
+    });
+    for h in handles {
+        h.join().unwrap();
+    }
+    bg.join().unwrap();
+    eng.refresh_indices(Some("dl_test")).unwrap();
+    let st = eng.get_index("dl_test").unwrap().stats();
+    assert_eq!(st.live_docs, 6 * 8 * 40);
+
+    // Verify dirty-only `persist_deletes()` skips redundant disk writes when unchanged,
+    // and concurrent `get_doc()` during updates never returns spurious `None` (404).
+    let dir3 = tempdir().unwrap();
+    let sh = Arc::new(
+        Shard::open(
+            "race_idx".into(),
+            0,
+            dir3.path().to_path_buf(),
+            Arc::new(RwLock::new(IndexMapping::default())),
+            WalSyncMode::None,
+            1000,
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
+    );
+    sh.apply_batch(vec![ShardWriteRequest::Put {
+        id: "hot_1".into(),
+        source: br#"{"v":1}"#.to_vec(),
+        op_type: WriteOpType::Index,
+        if_seq_no: None,
+        if_primary_term: None,
+    }])
+    .unwrap();
+    sh.refresh().unwrap();
+
+    // Mark a tombstone, persist once, delete the `.del` file manually, then call persist_deletes()
+    // again without any new delete -> dirty-version guard must skip rewriting the unchanged `.del`!
+    let seg0 = sh.segments_snapshot()[0].clone();
+    assert!(seg0.mark_deleted(0));
+    seg0.persist_deletes().unwrap();
+    assert!(seg0.deletes_path.exists());
+    std::fs::remove_file(&seg0.deletes_path).unwrap();
+    seg0.persist_deletes().unwrap();
+    assert!(
+        !seg0.deletes_path.exists(),
+        "persist_deletes must be a no-op when deletes_version == persisted_deletes_version"
+    );
+
+    // Re-insert `hot_1` and hammer concurrent get_doc + update across threads: zero spurious None!
+    sh.apply_batch(vec![ShardWriteRequest::Put {
+        id: "hot_1".into(),
+        source: br#"{"v":2}"#.to_vec(),
+        op_type: WriteOpType::Index,
+        if_seq_no: None,
+        if_primary_term: None,
+    }])
+    .unwrap();
+    sh.refresh().unwrap();
+    let sh_r = sh.clone();
+    let sh_w = sh.clone();
+    let reader_h = std::thread::spawn(move || {
+        for _ in 0..200 {
+            let doc = sh_r.get_doc("hot_1").unwrap();
+            assert!(doc.is_some(), "live updated doc must never return spurious None");
+        }
+    });
+    let writer_h = std::thread::spawn(move || {
+        for v in 3..53u32 {
+            sh_w.apply_batch(vec![ShardWriteRequest::Update {
+                id: "hot_1".into(),
+                doc_patch: json!({ "v": v }),
+                doc_as_upsert: false,
+                if_seq_no: None,
+                if_primary_term: None,
+            }])
+            .unwrap();
+            if v % 10 == 0 {
+                sh_w.refresh().unwrap();
+            }
+        }
+    });
+    reader_h.join().unwrap();
+    writer_h.join().unwrap();
 }

@@ -909,7 +909,7 @@ fn test_apply_typed_keys_covers_all_agg_categories_and_nested_buckets() {
     let all_cases: Vec<(AggSpec, Option<&str>)> = vec![
         (AggSpec::Terms { field: "f".into(), size: 5, order: None, include: None, exclude: None, missing: None, sub_aggs: BTreeMap::new() }, Some("sterms")),
         (AggSpec::MultiTerms { fields: vec!["f".into()], size: 5, sub_aggs: BTreeMap::new() }, Some("multi_terms")),
-        (AggSpec::DateHistogram { field: "d".into(), interval_ms: 1000, min_doc_count: 0, sub_aggs: BTreeMap::new() }, Some("date_histogram")),
+        (AggSpec::DateHistogram { field: "d".into(), interval_ms: 1000, calendar_interval: None, min_doc_count: 0, sub_aggs: BTreeMap::new() }, Some("date_histogram")),
         (AggSpec::AutoDateHistogram { field: "d".into(), target_buckets: 5, sub_aggs: BTreeMap::new() }, Some("auto_date_histogram")),
         (AggSpec::Histogram { field: "n".into(), interval: 10.0, min_doc_count: 0, sub_aggs: BTreeMap::new() }, Some("histogram")),
         (AggSpec::Range { field: "n".into(), ranges: vec![AggRangeDef { key: None, from: None, to: None }], sub_aggs: BTreeMap::new() }, Some("range")),
@@ -984,4 +984,202 @@ fn test_apply_typed_keys_covers_all_agg_categories_and_nested_buckets() {
     assert_eq!(aggs["filter#only_one"]["avg#avg_p"]["value"], 7.0);
     assert!(aggs.contains_key("bsort_top"));
     assert_eq!(aggs["unknown_extra"]["value"], 42);
+}
+
+#[test]
+fn test_calendar_date_histogram_and_element_scoped_nested_aggs() {
+    use crate::dsl::SearchRequest;
+    use crate::executor::execute_search;
+    use rs_common::NodeConfig;
+    use rs_schema::IndexMapping;
+    use rs_storage::{BulkAction, IndexSettings, ShardWriteRequest, StorageEngine, WriteOpType};
+    use tempfile::tempdir;
+
+    // 1. Direct calendar floor & next checks across month, quarter, year, week, day + leap Feb.
+    let feb29 = chrono::DateTime::parse_from_rfc3339("2024-02-29T15:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let feb1 = chrono::DateTime::parse_from_rfc3339("2024-02-01T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let mar1 = chrono::DateTime::parse_from_rfc3339("2024-03-01T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(date_bucket_floor(feb29, 86_400_000, Some("month")), feb1);
+    assert_eq!(date_bucket_next(feb1, 86_400_000, Some("month")), mar1);
+
+    let dec15 = chrono::DateTime::parse_from_rfc3339("2024-12-15T10:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let dec1 = chrono::DateTime::parse_from_rfc3339("2024-12-01T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let jan1_25 = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(date_bucket_floor(dec15, 86_400_000, Some("1M")), dec1);
+    assert_eq!(date_bucket_next(dec1, 86_400_000, Some("1M")), jan1_25);
+
+    let oct1 = chrono::DateTime::parse_from_rfc3339("2024-10-01T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(date_bucket_floor(dec15, 86_400_000, Some("quarter")), oct1);
+    assert_eq!(date_bucket_next(oct1, 86_400_000, Some("quarter")), jan1_25);
+    assert_eq!(
+        date_bucket_next(
+            chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+                .unwrap()
+                .timestamp_millis(),
+            86_400_000,
+            Some("quarter")
+        ),
+        chrono::DateTime::parse_from_rfc3339("2024-04-01T00:00:00Z")
+            .unwrap()
+            .timestamp_millis()
+    );
+    assert_eq!(
+        date_bucket_next(
+            date_bucket_floor(dec15, 86_400_000, Some("year")),
+            86_400_000,
+            Some("year")
+        ),
+        jan1_25
+    );
+    let wk = date_bucket_floor(feb29, 86_400_000, Some("week"));
+    assert_eq!(date_bucket_next(wk, 86_400_000, Some("week")) - wk, 7 * 86_400_000);
+    let dy = date_bucket_floor(feb29, 86_400_000, Some("day"));
+    assert_eq!(date_bucket_next(dy, 86_400_000, Some("day")) - dy, 86_400_000);
+
+    // 2. End-to-end calendar_interval: "month" (with gap month Feb) & element-scoped nested sub-aggs.
+    let dir = tempdir().unwrap();
+    let mut cfg = NodeConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    let engine = StorageEngine::open(cfg).unwrap();
+    let mapping = IndexMapping::from_es_json(json!({
+        "properties": {
+            "ts": { "type": "date" },
+            "region": { "type": "keyword" },
+            "items": {
+                "type": "nested",
+                "properties": {
+                    "sku": { "type": "keyword" },
+                    "qty": { "type": "long" },
+                    "price": { "type": "double" }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let mut settings = IndexSettings::default();
+    settings.number_of_shards = 1;
+    engine
+        .create_index("orders", Some(settings), Some(mapping), None)
+        .unwrap();
+
+    let docs = vec![
+        (
+            "o1",
+            json!({
+                "ts": "2024-01-15T12:00:00Z",
+                "region": "east",
+                "items": [
+                    { "sku": "A", "qty": 2, "price": 10.0 },
+                    { "sku": "B", "qty": 5, "price": 20.0 }
+                ]
+            }),
+        ),
+        (
+            "o2",
+            json!({
+                "ts": "2024-03-10T08:00:00Z",
+                "region": "west",
+                "items": [
+                    { "sku": "A", "qty": 3, "price": 30.0 },
+                    { "qty": 1, "price": 5.0 }
+                ]
+            }),
+        ),
+    ];
+    let actions: Vec<BulkAction> = docs
+        .into_iter()
+        .map(|(id, d)| BulkAction {
+            index: "orders".into(),
+            id: id.into(),
+            routing: None,
+            request: ShardWriteRequest::Put {
+                id: id.into(),
+                source: serde_json::to_vec(&d).unwrap(),
+                op_type: WriteOpType::Index,
+                if_seq_no: None,
+                if_primary_term: None,
+            },
+        })
+        .collect();
+    engine.bulk(actions, true).unwrap();
+    let indices = engine.resolve_indices("orders").unwrap();
+
+    let req = SearchRequest::from_es_json(&json!({
+        "size": 0,
+        "aggs": {
+            "by_month": {
+                "date_histogram": { "field": "ts", "calendar_interval": "month", "min_doc_count": 0 }
+            },
+            "nested_items": {
+                "nested": { "path": "items" },
+                "aggs": {
+                    "by_sku": {
+                        "terms": { "field": "items.sku", "missing": "_none_" },
+                        "aggs": {
+                            "sum_qty": { "sum": { "field": "items.qty" } },
+                            "avg_price": { "avg": { "field": "items.price" } },
+                            "min_qty": { "min": { "field": "items.qty" } },
+                            "max_qty": { "max": { "field": "items.qty" } },
+                            "stats_qty": { "stats": { "field": "items.qty" } },
+                            "ext_qty": { "extended_stats": { "field": "items.qty" } },
+                            "cnt_qty": { "value_count": { "field": "items.qty" } },
+                            "card_sku": { "cardinality": { "field": "items.sku" } },
+                            "card_qty": { "cardinality": { "field": "items.qty" } },
+                            "pct_price": { "percentiles": { "field": "items.price", "percents": [50.0] } },
+                            "prank_price": { "percentile_ranks": { "field": "items.price", "values": [15.0] } },
+                            "back_to_parent": {
+                                "reverse_nested": {},
+                                "aggs": {
+                                    "parent_regions": { "terms": { "field": "region" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let resp = execute_search(&indices, &req).unwrap();
+
+    // Calendar month buckets: 2024-01 (1), 2024-02 (0 gap!), 2024-03 (1)
+    let mb = resp.aggs["by_month"]["buckets"].as_array().unwrap();
+    assert_eq!(mb.len(), 3);
+    assert_eq!(mb[0]["key_as_string"], "2024-01-01T00:00:00+00:00");
+    assert_eq!(mb[0]["doc_count"], 1);
+    assert_eq!(mb[1]["key_as_string"], "2024-02-01T00:00:00+00:00");
+    assert_eq!(mb[1]["doc_count"], 0);
+    assert_eq!(mb[2]["key_as_string"], "2024-03-01T00:00:00+00:00");
+    assert_eq!(mb[2]["doc_count"], 1);
+
+    // Element-scoped nested sum: sku "A" MUST sum ONLY A's qty (2 + 3 = 5), NOT B's qty (+5)!
+    assert_eq!(resp.aggs["nested_items"]["doc_count"], 4);
+    let sku_buckets = resp.aggs["nested_items"]["by_sku"]["buckets"].as_array().unwrap();
+    let bucket_a = sku_buckets.iter().find(|b| b["key"] == "A").unwrap();
+    assert_eq!(bucket_a["doc_count"], 2);
+    assert_eq!(bucket_a["sum_qty"]["value"], 5.0);
+    assert_eq!(bucket_a["avg_price"]["value"], 20.0);
+    assert_eq!(bucket_a["min_qty"]["value"], 2.0);
+    assert_eq!(bucket_a["max_qty"]["value"], 3.0);
+    assert_eq!(bucket_a["cnt_qty"]["value"], 2);
+    assert_eq!(bucket_a["back_to_parent"]["doc_count"], 2);
+
+    let bucket_b = sku_buckets.iter().find(|b| b["key"] == "B").unwrap();
+    assert_eq!(bucket_b["doc_count"], 1);
+    assert_eq!(bucket_b["sum_qty"]["value"], 5.0);
+    assert_eq!(bucket_b["back_to_parent"]["doc_count"], 1);
 }

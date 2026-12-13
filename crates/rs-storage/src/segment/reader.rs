@@ -129,6 +129,27 @@ impl<'a> PostingCursor<'a> {
         })
     }
 
+    #[inline]
+    pub fn prev_last_doc(&self) -> DocId {
+        self.prev_last_doc
+    }
+
+    /// Advances blocks without decoding until `header.last_doc_id >= target_doc`, returning `None` if exhausted.
+    #[inline]
+    pub fn advance_block_to(&mut self, target_doc: DocId) -> Option<&PostingBlockHeader> {
+        if let Some(ref h) = self.current_header {
+            if h.last_doc_id >= target_doc {
+                return self.current_header.as_ref();
+            }
+        }
+        while self.next_block().is_some() {
+            if self.current_header.as_ref().unwrap().last_doc_id >= target_doc {
+                return self.current_header.as_ref();
+            }
+        }
+        None
+    }
+
     /// Advances to the next 128-doc block header without decoding its payload (enables Block-Max skip!).
     pub fn next_block(&mut self) -> Option<&PostingBlockHeader> {
         if self.remaining_blocks == 0 || self.pos + 23 > self.data.len() {
@@ -541,6 +562,22 @@ impl<'a> KeywordColumnView<'a> {
         std::str::from_utf8(&self.dict_blob[s..e]).unwrap_or("")
     }
 
+    /// Binary search over the sorted keyword dictionary for O(log D) term-to-ordinal resolution.
+    #[inline]
+    pub fn lookup_ord(&self, target: &str) -> Option<u32> {
+        let mut lo = 0usize;
+        let mut hi = self.dict_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.dict_str(mid as u32).cmp(target) {
+                std::cmp::Ordering::Equal => return Some(mid as u32),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
     #[inline]
     pub fn get_first_ord(&self, doc_id: DocId) -> Option<u32> {
         let idx = doc_id as usize;
@@ -634,6 +671,8 @@ impl std::ops::Deref for SegmentBacking {
     }
 }
 
+const STORE_BLOCK_CACHE_SLOTS: usize = 16;
+
 /// Memory-mapped (or cold-fetched) reader for an immutable `.rseg` segment paired with a mutable RoaringBitmap tombstone.
 pub struct SegmentReader {
     /// Process-unique monotonic identifier distinguishing segments across all indices and shards.
@@ -650,8 +689,12 @@ pub struct SegmentReader {
     columns: HashMap<String, ColumnMeta>,
     vectors: HashMap<String, Arc<HnswIndex>>,
     store: StoreOffsets,
+    store_block_docs: usize,
     deleted_docs: RwLock<RoaringBitmap>,
+    deletes_version: std::sync::atomic::AtomicU64,
+    persisted_deletes_version: std::sync::atomic::AtomicU64,
     deletes_persist_lock: parking_lot::Mutex<()>,
+    store_block_cache: [parking_lot::Mutex<Option<(usize, Arc<Vec<u8>>)>>; STORE_BLOCK_CACHE_SLOTS],
 }
 
 impl SegmentReader {
@@ -939,8 +982,12 @@ impl SegmentReader {
             columns,
             vectors,
             store,
+            store_block_docs: (header.store_block_docs as usize).max(1),
             deleted_docs: RwLock::new(deleted_docs),
+            deletes_version: std::sync::atomic::AtomicU64::new(0),
+            persisted_deletes_version: std::sync::atomic::AtomicU64::new(0),
             deletes_persist_lock: parking_lot::Mutex::new(()),
+            store_block_cache: std::array::from_fn(|_| parking_lot::Mutex::new(None)),
         })
     }
 
@@ -961,16 +1008,55 @@ impl SegmentReader {
         self.deleted_docs.read().clone()
     }
 
+    /// Monotonic counter incremented whenever a tombstone is newly added to this segment.
+    #[inline]
+    pub fn deletes_version(&self) -> u64 {
+        self.deletes_version
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Marks `doc_id` as deleted in memory and persists tombstones atomically when requested.
     pub fn mark_deleted(&self, doc_id: DocId) -> bool {
-        self.deleted_docs.write().insert(doc_id)
+        let inserted = self.deleted_docs.write().insert(doc_id);
+        if inserted {
+            self.deletes_version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        inserted
     }
 
     pub fn persist_deletes(&self) -> Result<()> {
+        // Lock-free fast path: skip disk I/O & fsync completely when no new tombstones arrived.
+        let cur_ver = self
+            .deletes_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        if cur_ver
+            == self
+                .persisted_deletes_version
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+
         let _persist_guard = self.deletes_persist_lock.lock();
+        // Capture version BEFORE taking the read-lock snapshot so `snapshot` is guaranteed
+        // to include every tombstone up to and including `snap_ver`.
+        let snap_ver = self
+            .deletes_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        if snap_ver
+            == self
+                .persisted_deletes_version
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+
         // Clone bitmap under brief read lock so disk I/O & fsync never block concurrent writers.
         let snapshot = self.deleted_docs.read().clone();
         if snapshot.is_empty() && !self.deletes_path.exists() {
+            self.persisted_deletes_version
+                .store(snap_ver, std::sync::atomic::Ordering::Release);
             return Ok(());
         }
         let tmp = self.deletes_path.with_extension("del.tmp");
@@ -985,6 +1071,8 @@ impl SegmentReader {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &self.deletes_path)?;
+        self.persisted_deletes_version
+            .store(snap_ver, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -1186,6 +1274,16 @@ impl SegmentReader {
     }
 
     #[inline]
+    pub fn field_norms_slice(&self, field: &str) -> Option<&[u8]> {
+        let meta = self.inverted_fields.get(field)?;
+        if meta.norms_range.1 > meta.norms_range.0 {
+            Some(&self.mmap[meta.norms_range.0..meta.norms_range.1])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn field_norm(&self, field: &str, doc_id: DocId) -> u16 {
         let Some(meta) = self.inverted_fields.get(field) else {
             return 1;
@@ -1195,6 +1293,44 @@ impl SegmentReader {
             return 1;
         }
         u16::from_le_bytes(self.mmap[off..off + 2].try_into().unwrap()).max(1)
+    }
+
+    #[inline]
+    pub(crate) fn field_norm_raw(&self, field: &str, doc_id: DocId) -> u16 {
+        let Some(meta) = self.inverted_fields.get(field) else {
+            return 0;
+        };
+        let off = meta.norms_range.0 + (doc_id as usize) * 2;
+        if off + 2 > meta.norms_range.1 {
+            return 0;
+        }
+        u16::from_le_bytes(self.mmap[off..off + 2].try_into().unwrap())
+    }
+
+    pub(crate) fn inverted_field_names(&self) -> Vec<String> {
+        self.inverted_fields.keys().cloned().collect()
+    }
+
+    pub(crate) fn field_fst_slice(&self, field: &str) -> Option<&[u8]> {
+        let meta = self.inverted_fields.get(field)?;
+        Some(&self.mmap[meta.fst_range.0..meta.fst_range.1])
+    }
+
+    pub(crate) fn has_field_norms(&self, field: &str) -> bool {
+        self.inverted_fields
+            .get(field)
+            .is_some_and(|m| m.norms_range.1 > m.norms_range.0)
+    }
+
+    pub(crate) fn column_names_and_kinds(&self) -> Vec<(String, u8)> {
+        self.columns
+            .iter()
+            .map(|(k, v)| (k.clone(), v.kind))
+            .collect()
+    }
+
+    pub(crate) fn vector_field_names(&self) -> Vec<String> {
+        self.vectors.keys().cloned().collect()
     }
 
     #[inline]
@@ -1374,15 +1510,19 @@ impl SegmentReader {
         std::str::from_utf8(&self.mmap[start..end]).ok()
     }
 
-    /// O(1) Zstd block lookup and bounded decompression for a document's raw `_source` JSON bytes.
-    pub fn doc_source_bytes(&self, doc_id: DocId) -> Result<Vec<u8>> {
-        if doc_id >= self.doc_count {
-            return Err(RsError::Internal(format!("doc_id {doc_id} out of bounds")));
-        }
-        let blk_idx = (doc_id as usize) / STORE_BLOCK_DOCS;
-        let in_blk_idx = (doc_id as usize) % STORE_BLOCK_DOCS;
+    /// Decodes a 64-doc Zstd store block using a bounded 16-slot direct-mapped cache.
+    pub(crate) fn decode_store_block(&self, blk_idx: usize) -> Result<Arc<Vec<u8>>> {
         if blk_idx >= self.store.blocks_count {
             return Err(RsError::CorruptData("store block index out of range".into()));
+        }
+        let slot = blk_idx & (STORE_BLOCK_CACHE_SLOTS - 1);
+        {
+            let guard = self.store_block_cache[slot].lock();
+            if let Some((cached_idx, ref data)) = *guard {
+                if cached_idx == blk_idx {
+                    return Ok(data.clone());
+                }
+            }
         }
 
         let off_pos = self.store.block_offsets_off + blk_idx * 8;
@@ -1426,6 +1566,52 @@ impl SegmentReader {
                 "decompressed store block exceeds safety limit ({MAX_STORE_BLOCK_DECOMPRESSED_BYTES} bytes)"
             )));
         }
+
+        let arc = Arc::new(raw);
+        *self.store_block_cache[slot].lock() = Some((blk_idx, arc.clone()));
+        Ok(arc)
+    }
+
+    /// Number of docs packed per Zstd store block in this segment.
+    #[inline]
+    pub fn store_block_docs(&self) -> usize {
+        self.store_block_docs
+    }
+
+    /// Returns the raw Zstd-compressed bytes of store block `blk_idx` for zero-decompression
+    /// block pass-through during direct segment merges.
+    pub fn raw_store_block(&self, blk_idx: usize) -> Option<&[u8]> {
+        if blk_idx >= self.store.blocks_count {
+            return None;
+        }
+        let off_pos = self.store.block_offsets_off + blk_idx * 8;
+        let b_start = usize::try_from(u64::from_le_bytes(
+            self.mmap[off_pos..off_pos + 8].try_into().ok()?,
+        ))
+        .ok()?;
+        let b_end = usize::try_from(u64::from_le_bytes(
+            self.mmap[off_pos + 8..off_pos + 16].try_into().ok()?,
+        ))
+        .ok()?;
+        if b_start > b_end {
+            return None;
+        }
+        let abs_start = self.store.block_data_off.checked_add(b_start)?;
+        let abs_end = self.store.block_data_off.checked_add(b_end)?;
+        if abs_end > self.mmap.len() {
+            return None;
+        }
+        Some(&self.mmap[abs_start..abs_end])
+    }
+
+    /// O(1) Zstd block lookup and bounded decompression for a document's raw `_source` JSON bytes.
+    pub fn doc_source_bytes(&self, doc_id: DocId) -> Result<Vec<u8>> {
+        if doc_id >= self.doc_count {
+            return Err(RsError::Internal(format!("doc_id {doc_id} out of bounds")));
+        }
+        let blk_idx = (doc_id as usize) / self.store_block_docs;
+        let in_blk_idx = (doc_id as usize) % self.store_block_docs;
+        let raw = self.decode_store_block(blk_idx)?;
 
         if raw.len() < 4 {
             return Err(RsError::CorruptData("truncated store block header".into()));

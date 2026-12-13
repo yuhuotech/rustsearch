@@ -251,3 +251,44 @@ fn test_hnsw_from_bytes_validate_invariants_all_corruption_cases() {
         "unexpected err: {err}"
     );
 }
+
+#[test]
+fn test_hnsw_iter_dequantized_vectors_roundtrip() {
+    let items = vec![
+        (10u32, vec![1.0_f32, 0.0, 0.5]),
+        (20u32, vec![0.0_f32, 1.0, -0.5]),
+    ];
+    let idx = HnswIndex::build(3, SimilarityMetric::Cosine, &items).unwrap();
+    let exported = idx.iter_dequantized_vectors();
+    assert_eq!(exported.len(), 2);
+    assert_eq!(exported[0].0, 10);
+    assert_eq!(exported[1].0, 20);
+    assert!((exported[0].1[0] - 1.0).abs() < 0.05);
+    assert!((exported[1].1[1] - 1.0).abs() < 0.05);
+}
+
+#[test]
+fn test_hnsw_heuristic_preserves_cross_cluster_reachability() {
+    // Cluster A: 140 tightly packed vectors near [1, 0..1.4, 0, 0]
+    // Cluster B: 20 vectors near [0, 1, 0..0.1, 0] inserted after Cluster A fills M_max=32 neighbors.
+    // Without Algorithm 4 diversity heuristic, Cluster B becomes unreachable whenever entry_point is in Cluster A.
+    let mut items = Vec::with_capacity(160);
+    for i in 0..140u32 {
+        items.push((i, vec![1.0_f32, (i as f32) * 0.01, 0.0, 0.0]));
+    }
+    for i in 0..20u32 {
+        items.push((140 + i, vec![0.0_f32, 1.0, (i as f32) * 0.005, 0.0]));
+    }
+    let mut all = RoaringBitmap::new();
+    all.insert_range(0..160);
+    // Run multiple builds so random HNSW levels hit Cluster A entry points repeatedly.
+    for _ in 0..5 {
+        let idx = HnswIndex::build(4, SimilarityMetric::Cosine, &items).unwrap();
+        let hits = idx.search(&[0.0, 1.0, 0.0, 0.0], 5, 32, &all).unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits[0].0 >= 140,
+            "expected Cluster B doc (>=140), got {hits:?}"
+        );
+    }
+}

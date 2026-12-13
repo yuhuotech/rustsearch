@@ -1,11 +1,13 @@
 use crate::segment::{
-    DocMeta, SegmentReader, StagedDoc, build_segment_with_analysis,
+    DocMeta, MergedDocMapEntry, SegmentReader, StagedDoc, build_segment_with_analysis,
+    merge_segments_direct,
 };
 use crate::wal::{Wal, WalOp};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
+use rayon::prelude::*;
 use rs_common::{
     DocId, PrimaryTerm, Result, RsError, SegmentId, SeqNo, ShardId, WalSyncMode,
 };
@@ -140,6 +142,11 @@ pub struct ShardStats {
     pub max_seq_no: SeqNo,
 }
 
+struct FlushingBatch {
+    docs: Arc<Vec<StagedDoc>>,
+    id_to_slot: HashMap<String, usize>,
+}
+
 pub struct Shard {
     pub index_name: String,
     pub shard_id: ShardId,
@@ -150,8 +157,10 @@ pub struct Shard {
     flush_docs_threshold: usize,
     flush_bytes_threshold: usize,
     write_state: Mutex<WriteState>,
-    flushing_docs: RwLock<Option<(u64, HashMap<String, StagedDoc>)>>,
+    flushing_docs: RwLock<Option<FlushingBatch>>,
     flush_lock: Mutex<()>,
+    merge_lock: Mutex<()>,
+    manifest_lock: Mutex<()>,
     cold_load_lock: Mutex<()>,
     segments: ArcSwap<Vec<Arc<SegmentReader>>>,
     cold_segments: RwLock<BTreeMap<SegmentId, String>>,
@@ -307,6 +316,8 @@ impl Shard {
             }),
             flushing_docs: RwLock::new(None),
             flush_lock: Mutex::new(()),
+            merge_lock: Mutex::new(()),
+            manifest_lock: Mutex::new(()),
             cold_load_lock: Mutex::new(()),
             segments: ArcSwap::from_pointee(loaded_segments),
             cold_segments: RwLock::new(manifest.cold_segments),
@@ -459,16 +470,72 @@ impl Shard {
         let mut wal_ops: Vec<WalOp> = Vec::with_capacity(requests.len());
         let mut pending_ops: Vec<PendingMemOp> = Vec::with_capacity(requests.len());
 
+        // Pre-parse JSON & extract fields for `Put` requests in parallel outside `write_state` lock!
+        // This moves CPU-intensive JSON parsing and schema extraction off the shard write critical section.
+        let put_count = requests
+            .iter()
+            .filter(|r| matches!(r, ShardWriteRequest::Put { .. }))
+            .count();
+        let pre_extracted: Vec<Option<Result<(rs_schema::ExtractedDoc, Option<IndexMapping>)>>> =
+            if put_count >= 4 {
+                let mapping_snap = self.mapping.read().clone();
+                let analysis_snap = self.analysis.read().clone();
+                crate::compute_pool().install(|| {
+                    requests
+                        .par_iter()
+                        .map(|req| match req {
+                            ShardWriteRequest::Put { source, .. } => Some(
+                                serde_json::from_slice::<Value>(source)
+                                    .map_err(|e| {
+                                        RsError::MapperParsing(format!(
+                                            "invalid document JSON: {e}"
+                                        ))
+                                    })
+                                    .and_then(|val| {
+                                        mapping_snap.extract_document_with_analysis(
+                                            &val,
+                                            Some(&analysis_snap),
+                                        )
+                                    }),
+                            ),
+                            _ => None,
+                        })
+                        .collect()
+                })
+            } else {
+                Vec::new()
+            };
+
+        // Check if batch contains any non-Put ops or duplicate IDs; when all ops are unique Puts,
+        // we skip cloning every `_source` into `batch_latest`.
+        let track_batch_overlay = if put_count < requests.len() {
+            true
+        } else {
+            let mut seen_ids = hashbrown::HashSet::with_capacity(requests.len());
+            requests.iter().any(|r| match r {
+                ShardWriteRequest::Put { id, .. } => !seen_ids.insert(id.as_str()),
+                _ => true,
+            })
+        };
+
         let needs_flush;
+        let must_block_flush;
         {
             let mut ws = self.write_state.lock();
             let segs = self.segments.load();
             let term = self.primary_term.load(Ordering::Relaxed);
 
             // Overlay map to see prior mutations within the same batch (e.g. create then update).
-            let mut batch_latest: HashMap<String, Option<(DocMeta, Vec<u8>)>> = HashMap::new();
+            let mut batch_latest: HashMap<String, Option<(DocMeta, Vec<u8>)>> =
+                if track_batch_overlay {
+                    HashMap::with_capacity(requests.len())
+                } else {
+                    HashMap::new()
+                };
 
+            let mut pre_iter = pre_extracted.into_iter();
             for req in requests {
+                let pre_opt = pre_iter.next().flatten();
                 match req {
                     ShardWriteRequest::Put {
                         id,
@@ -489,23 +556,59 @@ impl Shard {
                             outcomes.push(Err(e));
                             continue;
                         }
-                        let val: Value = match serde_json::from_slice(&source) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                outcomes.push(Err(RsError::MapperParsing(format!(
-                                    "invalid document JSON: {e}"
-                                ))));
-                                continue;
+                        let extracted = if let Some(pre_res) = pre_opt {
+                            match pre_res {
+                                Ok((ext, None)) => ext,
+                                Ok((ext, Some(patch))) => {
+                                    let mut mw = self.mapping.write();
+                                    if mw.merge_mapping(&patch).is_ok() {
+                                        mapping_changed = true;
+                                        ext
+                                    } else {
+                                        drop(mw);
+                                        match serde_json::from_slice::<Value>(&source)
+                                            .map_err(|e| {
+                                                RsError::MapperParsing(format!(
+                                                    "invalid document JSON: {e}"
+                                                ))
+                                            })
+                                            .and_then(|v| self.extract_and_merge_mapping(&v))
+                                        {
+                                            Ok((re_ext, ch)) => {
+                                                mapping_changed |= ch;
+                                                re_ext
+                                            }
+                                            Err(e) => {
+                                                outcomes.push(Err(e));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    outcomes.push(Err(e));
+                                    continue;
+                                }
                             }
-                        };
-                        let extracted = match self.extract_and_merge_mapping(&val) {
-                            Ok((ext, changed)) => {
-                                mapping_changed |= changed;
-                                ext
-                            }
-                            Err(e) => {
-                                outcomes.push(Err(e));
-                                continue;
+                        } else {
+                            let val: Value = match serde_json::from_slice(&source) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    outcomes.push(Err(RsError::MapperParsing(format!(
+                                        "invalid document JSON: {e}"
+                                    ))));
+                                    continue;
+                                }
+                            };
+                            match self.extract_and_merge_mapping(&val) {
+                                Ok((ext, changed)) => {
+                                    mapping_changed |= changed;
+                                    ext
+                                }
+                                Err(e) => {
+                                    outcomes.push(Err(e));
+                                    continue;
+                                }
                             }
                         };
 
@@ -529,7 +632,9 @@ impl Shard {
                             version,
                             source: source.clone(),
                         });
-                        batch_latest.insert(id.clone(), Some((meta, source.clone())));
+                        if track_batch_overlay {
+                            batch_latest.insert(id.clone(), Some((meta, source.clone())));
+                        }
                         pending_ops.push(PendingMemOp::Put(
                             id.clone(),
                             StagedDoc {
@@ -604,12 +709,28 @@ impl Shard {
                             continue;
                         }
 
-                        let mut merged_val = if let Some((_, raw)) = existing {
-                            serde_json::from_slice::<Value>(&raw)?
+                        let (orig_val, mut merged_val) = if let Some((_, raw)) = existing {
+                            let orig = serde_json::from_slice::<Value>(&raw)?;
+                            let cloned = orig.clone();
+                            (Some(orig), cloned)
                         } else {
-                            Value::Object(serde_json::Map::new())
+                            (None, Value::Object(serde_json::Map::new()))
                         };
                         merge_json_patch(&mut merged_val, &doc_patch);
+
+                        // ES 8.x default `detect_noop: true`: skip rewrite & version bump when patch makes no change.
+                        if let (Some(orig), Some(em)) = (&orig_val, existing_meta) {
+                            if orig == &merged_val {
+                                outcomes.push(Ok(WriteOutcome {
+                                    id,
+                                    version: em.version,
+                                    seq_no: em.seq_no,
+                                    primary_term: em.primary_term,
+                                    result: "noop",
+                                }));
+                                continue;
+                            }
+                        }
                         let source = serde_json::to_vec(&merged_val)?;
 
                         let extracted = match self.extract_and_merge_mapping(&merged_val) {
@@ -820,10 +941,14 @@ impl Shard {
 
             needs_flush = ws.mem_docs.len() >= self.flush_docs_threshold
                 || ws.mem_bytes >= self.flush_bytes_threshold;
+            must_block_flush = ws.mem_docs.len() >= self.flush_docs_threshold.saturating_mul(3)
+                || ws.mem_bytes >= self.flush_bytes_threshold.saturating_mul(3);
         }
 
-        if needs_flush {
-            self.refresh()?;
+        if must_block_flush {
+            self.refresh_if_over_threshold()?;
+        } else if needs_flush {
+            self.try_refresh()?;
         }
 
         Ok((outcomes, mapping_changed))
@@ -867,9 +992,11 @@ impl Shard {
             }
             DocLocation::Flushing { meta, .. } => {
                 let guard = self.flushing_docs.read();
-                if let Some((_, map)) = guard.as_ref() {
-                    if let Some(d) = map.get(id) {
-                        return Ok(Some((meta, d.source.clone())));
+                if let Some(batch) = guard.as_ref() {
+                    if let Some(&slot) = batch.id_to_slot.get(id) {
+                        if let Some(d) = batch.docs.get(slot) {
+                            return Ok(Some((meta, d.source.clone())));
+                        }
                     }
                 }
                 Ok(None)
@@ -927,7 +1054,9 @@ impl Shard {
                             source,
                         }));
                     }
-                    return Ok(None);
+                    // Concurrent update may have just tombstoned this old segment copy and moved
+                    // the live document into MemTable/Flushing/new segment -> re-resolve!
+                    return self.get_doc_fallback(id);
                 }
                 // Concurrent merge/refresh may have just swapped segments; re-resolve cleanly.
                 self.get_doc_fallback(id)
@@ -936,58 +1065,91 @@ impl Shard {
     }
 
     fn get_doc_fallback(&self, id: &str) -> Result<Option<RetrievedDoc>> {
-        {
-            let guard = self.flushing_docs.read();
-            if let Some((_, map)) = guard.as_ref() {
-                if let Some(d) = map.get(id) {
-                    return Ok(Some(RetrievedDoc {
-                        id: d.id.clone(),
-                        meta: d.meta,
-                        source: d.source.clone(),
-                    }));
-                }
-            }
-        }
-        let Some(loc) = self.primary_index.get(id).map(|v| *v) else {
-            return Ok(None);
-        };
-        match loc {
-            DocLocation::MemTable { wal_gen, slot, meta } => {
-                let ws = self.write_state.lock();
-                if ws.wal_gen == wal_gen {
-                    if let Some(d) = ws.mem_docs.get(slot) {
-                        return Ok(Some(RetrievedDoc {
-                            id: id.to_string(),
-                            meta,
-                            source: d.source.clone(),
-                        }));
+        for _ in 0..3 {
+            {
+                let guard = self.flushing_docs.read();
+                if let Some(batch) = guard.as_ref() {
+                    if let Some(&slot) = batch.id_to_slot.get(id) {
+                        if let Some(d) = batch.docs.get(slot) {
+                            return Ok(Some(RetrievedDoc {
+                                id: id.to_string(),
+                                meta: d.meta,
+                                source: d.source.clone(),
+                            }));
+                        }
                     }
                 }
             }
-            DocLocation::Segment {
-                segment_id,
-                doc_id,
-                meta,
-            } => {
-                let segs = self.segments.load();
-                if let Some(seg) = segs.iter().find(|s| s.segment_id == segment_id) {
-                    if !seg.is_deleted(doc_id) {
-                        return Ok(Some(RetrievedDoc {
-                            id: id.to_string(),
-                            meta,
-                            source: seg.doc_source_bytes(doc_id)?,
-                        }));
+            let Some(loc) = self.primary_index.get(id).map(|v| *v) else {
+                return Ok(None);
+            };
+            match loc {
+                DocLocation::MemTable { wal_gen, slot, meta } => {
+                    let ws = self.write_state.lock();
+                    if ws.wal_gen == wal_gen {
+                        if let Some(d) = ws.mem_docs.get(slot) {
+                            return Ok(Some(RetrievedDoc {
+                                id: id.to_string(),
+                                meta,
+                                source: d.source.clone(),
+                            }));
+                        }
                     }
                 }
+                DocLocation::Segment {
+                    segment_id,
+                    doc_id,
+                    meta,
+                } => {
+                    let segs = self.segments.load();
+                    if let Some(seg) = segs.iter().find(|s| s.segment_id == segment_id) {
+                        if !seg.is_deleted(doc_id) {
+                            return Ok(Some(RetrievedDoc {
+                                id: id.to_string(),
+                                meta,
+                                source: seg.doc_source_bytes(doc_id)?,
+                            }));
+                        }
+                    }
+                }
+                DocLocation::Flushing { .. } => {}
             }
-            DocLocation::Flushing { .. } => {}
+            std::thread::yield_now();
         }
         Ok(None)
     }
 
+    /// Non-blocking refresh for background timers and automatic threshold flushes:
+    /// skips immediately if another thread already holds `flush_lock` so bulk writers never pile up.
+    pub fn try_refresh(&self) -> Result<bool> {
+        let Some(guard) = self.flush_lock.try_lock() else {
+            return Ok(false);
+        };
+        self.refresh_with_guard(guard)
+    }
+
+    /// Backpressure refresh: waits for any active flush to complete, then only flushes if
+    /// MemTable is still above threshold — preventing thundering-herd empty flushes & fsyncs.
+    fn refresh_if_over_threshold(&self) -> Result<bool> {
+        let guard = self.flush_lock.lock();
+        let still_over = {
+            let ws = self.write_state.lock();
+            ws.mem_docs.len() >= self.flush_docs_threshold
+                || ws.mem_bytes >= self.flush_bytes_threshold
+        };
+        if !still_over {
+            return Ok(false);
+        }
+        self.refresh_with_guard(guard)
+    }
+
     /// Flushes active MemTable into an immutable `.rseg` segment, atomically rotates WAL, and makes docs searchable.
     pub fn refresh(&self) -> Result<bool> {
-        let _flush_guard = self.flush_lock.lock();
+        let guard = self.flush_lock.lock();
+        self.refresh_with_guard(guard)
+    }
+
+    fn refresh_with_guard(&self, _flush_guard: parking_lot::MutexGuard<'_, ()>) -> Result<bool> {
 
         // 1. Short lock: swap MemTable & rotate WAL generation so concurrent writes don't block.
         let (old_wal_gen, old_wal_path, staged_docs, max_seq_in_batch) = {
@@ -1028,13 +1190,13 @@ impl Shard {
                 .load(Ordering::Relaxed)
                 .max(mem_max_seq);
             let mut deduped: Vec<StagedDoc> = Vec::with_capacity(live_slots.len());
-            let mut flushing_map: HashMap<String, StagedDoc> =
-                HashMap::with_capacity(live_slots.len());
+            let mut id_to_slot: HashMap<String, usize> = HashMap::with_capacity(live_slots.len());
 
             for (idx, doc) in raw_docs.into_iter().enumerate() {
                 max_seq = max_seq.max(doc.meta.seq_no);
                 if live_slots.get(&doc.id).copied() == Some(idx) {
-                    flushing_map.insert(doc.id.clone(), doc.clone());
+                    let new_slot = deduped.len();
+                    id_to_slot.insert(doc.id.clone(), new_slot);
                     // Transition primary_index to Flushing while still under write lock.
                     if let Some(mut loc) = self.primary_index.get_mut(&doc.id) {
                         if matches!(*loc, DocLocation::MemTable { wal_gen, .. } if wal_gen == old_gen)
@@ -1049,8 +1211,12 @@ impl Shard {
                 }
             }
 
-            *self.flushing_docs.write() = Some((old_gen, flushing_map));
-            (old_gen, old_path, deduped, max_seq)
+            let staged_arc = Arc::new(deduped);
+            *self.flushing_docs.write() = Some(FlushingBatch {
+                docs: staged_arc.clone(),
+                id_to_slot,
+            });
+            (old_gen, old_path, staged_arc, max_seq)
         };
 
         // 2. Build immutable `.rseg` segment outside write lock; on failure, restore docs back
@@ -1075,9 +1241,12 @@ impl Shard {
         let new_reader_opt = match build_res {
             Ok(r) => r,
             Err(err) => {
-                // Restore still-flushing docs back into active MemTable before returning error.
+                // Drop flushing_docs reference first so Arc::try_unwrap reclaims staged docs zero-copy.
+                *self.flushing_docs.write() = None;
+                let restored_docs = Arc::try_unwrap(staged_docs)
+                    .unwrap_or_else(|arc| (*arc).clone());
                 let mut ws = self.write_state.lock();
-                for doc in staged_docs {
+                for doc in restored_docs {
                     let is_still_flushing = self.primary_index.get(&doc.id).is_some_and(|e| {
                         matches!(*e, DocLocation::Flushing { wal_gen, .. } if wal_gen == old_wal_gen)
                     });
@@ -1098,21 +1267,21 @@ impl Shard {
                         );
                     }
                 }
-                *self.flushing_docs.write() = None;
                 return Err(err);
             }
         };
 
-        // 3. Publish new segment BEFORE updating primary_index so concurrent readers/writers
-        // always observe the segment once primary_index points to it (zero false 404 or lost tombstones).
+        // 3. Publish new segment and update primary_index atomically under write_state lock
+        // so concurrent background merges cannot interleave segment list updates.
+        let next_segs: Vec<Arc<SegmentReader>>;
         {
+            let _ws_guard = self.write_state.lock();
             let current = self.segments.load();
-            let mut next_segs: Vec<Arc<SegmentReader>> = (**current).clone();
+            let mut updated_segs: Vec<Arc<SegmentReader>> = (**current).clone();
             if let Some(reader) = &new_reader_opt {
-                next_segs.push(reader.clone());
-                self.segments.store(Arc::new(next_segs.clone()));
+                updated_segs.push(reader.clone());
+                self.segments.store(Arc::new(updated_segs.clone()));
 
-                let _ws_guard = self.write_state.lock();
                 for (doc_id, doc) in staged_docs.iter().enumerate() {
                     let doc_id = doc_id as DocId;
                     let mut should_delete_in_new = false;
@@ -1139,84 +1308,47 @@ impl Shard {
                     }
                 }
             }
-
-            for s in &next_segs {
-                s.persist_deletes()?;
-            }
+            next_segs = updated_segs;
             *self.flushing_docs.write() = None;
-
-            // 4. Atomically update manifest and drop obsolete WAL generation.
-            self.checkpoint_seq_no.fetch_max(max_seq_in_batch, Ordering::SeqCst);
-            self.write_manifest(&next_segs)?;
-            let _ = std::fs::remove_file(&old_wal_path);
         }
+        drop(staged_docs);
+
+        for s in &next_segs {
+            s.persist_deletes()?;
+        }
+
+        // 4. Atomically update manifest and drop obsolete WAL generation.
+        self.checkpoint_seq_no.fetch_max(max_seq_in_batch, Ordering::SeqCst);
+        self.write_manifest_current()?;
+        let _ = std::fs::remove_file(&old_wal_path);
 
         Ok(true)
     }
 
-    /// Merges multiple immutable segments into at most `max_segments` compact segments, purging deleted docs.
-    pub fn force_merge(&self, max_segments: usize) -> Result<usize> {
-        let _flush_guard = self.flush_lock.lock();
-        let target = max_segments.max(1);
-        let current = self.segments.load();
-        if current.len() <= target {
+    /// Merges a selected subset of immutable segments directly (zero JSON re-parsing, zero
+    /// re-tokenization, zero `flush_lock` contention so concurrent writes and flushes never stall).
+    fn merge_segments_subset(&self, segs_to_merge: Vec<Arc<SegmentReader>>) -> Result<usize> {
+        let merged_count = segs_to_merge.len();
+        if merged_count == 0 {
             return Ok(0);
         }
 
-        let segs_to_merge: Vec<Arc<SegmentReader>> = (**current).clone();
-        let merged_count = segs_to_merge.len();
-        let mapping_snapshot = self.mapping.read().clone();
-        let analysis_snapshot = self.analysis.read().clone();
+        let new_seg_id = self.next_segment_id.fetch_add(1, Ordering::Relaxed);
+        let new_path = segment_file_path(&self.dir, new_seg_id);
+        let live_entries: Vec<MergedDocMapEntry> =
+            merge_segments_direct(new_seg_id, &segs_to_merge, &new_path)?;
 
-        // Collect all live documents across segments to merge.
-        let mut live_staged: Vec<(SegmentId, DocId, StagedDoc)> = Vec::new();
-        for seg in &segs_to_merge {
-            let del = seg.deleted_bitmap_clone();
-            for doc_id in 0..seg.doc_count {
-                if del.contains(doc_id) {
-                    continue;
-                }
-                let Some(id) = seg.doc_id_str(doc_id) else { continue };
-                let Some(meta) = seg.doc_meta(doc_id) else { continue };
-                let source = seg.doc_source_bytes(doc_id)?;
-                let val: Value = serde_json::from_slice(&source)?;
-                let (extracted, _) =
-                    mapping_snapshot.extract_document_with_analysis(&val, Some(&analysis_snapshot))?;
-                live_staged.push((
-                    seg.segment_id,
-                    doc_id,
-                    StagedDoc {
-                        id: id.to_string(),
-                        meta,
-                        source,
-                        extracted,
-                    },
-                ));
-            }
-        }
-
-        let new_reader = if !live_staged.is_empty() {
-            let new_seg_id = self.next_segment_id.fetch_add(1, Ordering::Relaxed);
-            let new_path = segment_file_path(&self.dir, new_seg_id);
-            let staged_only: Vec<StagedDoc> =
-                live_staged.iter().map(|(_, _, d)| d.clone()).collect();
-            build_segment_with_analysis(
-                new_seg_id,
-                &staged_only,
-                &new_path,
-                Some(&analysis_snapshot),
-            )?;
+        let new_reader = if !live_entries.is_empty() {
             Some(Arc::new(SegmentReader::open(&new_path)?))
         } else {
+            let _ = std::fs::remove_file(&new_path);
             None
         };
 
-        // Atomically swap merged segments under short write_state lock so concurrent deletes/puts
-        // cannot miss tombstones on the new segment, and remove merged cold segment entries so
-        // they are never re-hydrated and duplicated.
+        // Atomically swap merged segments under brief write_state lock so concurrent deletes/puts/flushes
+        // cannot miss tombstones on the new segment, and remove merged cold entries.
         let merged_ids: hashbrown::HashSet<SegmentId> =
             segs_to_merge.iter().map(|s| s.segment_id).collect();
-        let next_segs: Vec<Arc<SegmentReader>>;
         {
             let _ws_guard = self.write_state.lock();
             let latest = self.segments.load();
@@ -1227,18 +1359,17 @@ impl Shard {
                 .collect();
 
             if let Some(ref reader) = new_reader {
-                for (new_doc_id, (old_seg_id, old_doc_id, doc)) in live_staged.iter().enumerate() {
-                    let new_doc_id = new_doc_id as DocId;
+                for entry in &live_entries {
                     let mut deleted_during_merge = false;
-                    if let Some(mut loc) = self.primary_index.get_mut(&doc.id) {
+                    if let Some(mut loc) = self.primary_index.get_mut(&entry.id) {
                         match *loc {
                             DocLocation::Segment {
                                 segment_id, doc_id, ..
-                            } if segment_id == *old_seg_id && doc_id == *old_doc_id => {
+                            } if segment_id == entry.old_seg_id && doc_id == entry.old_doc_id => {
                                 *loc = DocLocation::Segment {
                                     segment_id: reader.segment_id,
-                                    doc_id: new_doc_id,
-                                    meta: doc.meta,
+                                    doc_id: entry.new_doc_id,
+                                    meta: entry.meta,
                                 };
                             }
                             _ => {
@@ -1249,7 +1380,7 @@ impl Shard {
                         deleted_during_merge = true;
                     }
                     if deleted_during_merge {
-                        reader.mark_deleted(new_doc_id);
+                        reader.mark_deleted(entry.new_doc_id);
                     }
                 }
                 updated_segs.push(reader.clone());
@@ -1261,16 +1392,15 @@ impl Shard {
                     cold.remove(mid);
                 }
             }
-            self.segments.store(Arc::new(updated_segs.clone()));
-            next_segs = updated_segs;
+            self.segments.store(Arc::new(updated_segs));
         }
 
         if let Some(ref reader) = new_reader {
             reader.persist_deletes()?;
         }
-        self.write_manifest(&next_segs)?;
+        self.write_manifest_current()?;
 
-        // Drop old files from disk.
+        // Drop old merged segment files from disk.
         for old_seg in segs_to_merge {
             let _ = std::fs::remove_file(&old_seg.path);
             let _ = std::fs::remove_file(&old_seg.deletes_path);
@@ -1279,16 +1409,120 @@ impl Shard {
         Ok(merged_count)
     }
 
-    /// Background tiered merge trigger: runs only when segment count >= 8.
-    pub fn maybe_background_merge(&self) -> Result<usize> {
-        if self.segments.load().len() >= 8 {
-            self.force_merge(1)
-        } else {
-            Ok(0)
+    /// Merges multiple immutable segments into at most `max_segments` compact segments, purging deleted docs.
+    pub fn force_merge(&self, max_segments: usize) -> Result<usize> {
+        let _merge_guard = self.merge_lock.lock();
+        let target = max_segments.max(1);
+        let current = self.segments.load();
+        if current.len() <= target {
+            return Ok(0);
         }
+
+        let mut sorted: Vec<Arc<SegmentReader>> = (**current).clone();
+        if target == 1 {
+            return self.merge_segments_subset(sorted);
+        }
+        // Keep the `target - 1` largest segments untouched and merge the remaining smaller ones into 1.
+        sorted.sort_by_key(|s| s.file_size_bytes);
+        let excess = sorted.len() - (target - 1);
+        let to_merge: Vec<Arc<SegmentReader>> = sorted.into_iter().take(excess).collect();
+        self.merge_segments_subset(to_merge)
+    }
+
+    /// True Lucene-style **Tiered Merge Policy** (O(N log N) bounded background compaction):
+    /// - Non-blocking (`try_lock` on `merge_lock`) and decoupled from `flush_lock` so writes NEVER stall.
+    /// - Caps merged segment size at 1 GiB so historical large segments are NOT re-merged repeatedly.
+    /// - Strictly groups similar-sized segments into balanced tiers (`seg <= max(2 MiB, base) * 8`),
+    ///   preventing O(N²) merge storms where tiny 20 KB soak segments pull in a 400 MiB segment.
+    pub fn maybe_background_merge(&self) -> Result<usize> {
+        const MAX_MERGED_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
+        const FLOOR_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_TIER_SIZE_RATIO: u64 = 8;
+        const MIN_TIER_MERGE_SEGMENTS: usize = 6;
+        const MAX_MERGE_AT_ONCE: usize = 8;
+
+        let Some(_merge_guard) = self.merge_lock.try_lock() else {
+            return Ok(0);
+        };
+        let current = self.segments.load();
+        if current.is_empty() {
+            return Ok(0);
+        }
+
+        // 1. Immediately reclaim any segment with >= 50% tombstones (even single-segment shards)
+        //    so deleted disk space & memory never stay leaked forever.
+        let reclaimable: Vec<Arc<SegmentReader>> = current
+            .iter()
+            .filter(|s| {
+                s.doc_count > 0 && (s.deleted_docs_count() as u64) * 2 >= s.doc_count as u64
+            })
+            .cloned()
+            .collect();
+        if !reclaimable.is_empty() {
+            return self.merge_segments_subset(reclaimable);
+        }
+
+        // 2. Collect segments below the 1 GiB ceiling (or with >= 30% tombstones).
+        let mut eligible: Vec<Arc<SegmentReader>> = current
+            .iter()
+            .filter(|s| {
+                let del = s.deleted_docs_count();
+                let high_deletes = s.doc_count > 0 && (del as u64) * 10 >= (s.doc_count as u64) * 3;
+                s.file_size_bytes < MAX_MERGED_SEGMENT_BYTES || high_deletes
+            })
+            .cloned()
+            .collect();
+
+        if eligible.len() < MIN_TIER_MERGE_SEGMENTS {
+            return Ok(0);
+        }
+
+        // 3. Sort ascending by size and pick the first balanced tier of >= MIN_TIER_MERGE_SEGMENTS
+        //    similar-sized segments (sum <= 1 GiB, every member within 8x of the tier floor).
+        eligible.sort_by_key(|s| s.file_size_bytes);
+        for start in 0..eligible.len() {
+            if eligible.len() - start < MIN_TIER_MERGE_SEGMENTS {
+                break;
+            }
+            let base_floor = eligible[start].file_size_bytes.max(FLOOR_SEGMENT_BYTES);
+            let tier_cap = base_floor.saturating_mul(MAX_TIER_SIZE_RATIO);
+
+            let mut batch: Vec<Arc<SegmentReader>> = Vec::with_capacity(MAX_MERGE_AT_ONCE);
+            let mut batch_bytes = 0u64;
+            for seg in &eligible[start..] {
+                if batch.len() >= MAX_MERGE_AT_ONCE {
+                    break;
+                }
+                if seg.file_size_bytes > tier_cap {
+                    break;
+                }
+                if !batch.is_empty()
+                    && batch_bytes + seg.file_size_bytes > MAX_MERGED_SEGMENT_BYTES
+                {
+                    break;
+                }
+                batch_bytes += seg.file_size_bytes;
+                batch.push(seg.clone());
+            }
+            if batch.len() >= MIN_TIER_MERGE_SEGMENTS {
+                return self.merge_segments_subset(batch);
+            }
+        }
+        Ok(0)
+    }
+
+    fn write_manifest_current(&self) -> Result<()> {
+        let _mg = self.manifest_lock.lock();
+        let segs = self.segments.load();
+        self.write_manifest_locked(&segs)
     }
 
     fn write_manifest(&self, segs: &[Arc<SegmentReader>]) -> Result<()> {
+        let _mg = self.manifest_lock.lock();
+        self.write_manifest_locked(segs)
+    }
+
+    fn write_manifest_locked(&self, segs: &[Arc<SegmentReader>]) -> Result<()> {
         let ws_gen = self.write_state.lock().wal_gen;
         let cold_map = self.cold_segments.read().clone();
         let mut active: Vec<SegmentId> = segs.iter().map(|s| s.segment_id).collect();
@@ -1544,10 +1778,10 @@ impl Shard {
         }
         {
             let guard = self.flushing_docs.read();
-            if let Some((_, map)) = guard.as_ref() {
-                for (id, d) in map {
-                    if d.meta.seq_no > after_seq_no {
-                        record_if_newer(id.clone(), d.meta, d.source.clone());
+            if let Some(batch) = guard.as_ref() {
+                for doc in batch.docs.iter() {
+                    if doc.meta.seq_no > after_seq_no {
+                        record_if_newer(doc.id.clone(), doc.meta, doc.source.clone());
                     }
                 }
             }
@@ -1598,9 +1832,9 @@ impl Shard {
         }
         {
             let guard = self.flushing_docs.read();
-            if let Some((_, map)) = guard.as_ref() {
-                for (id, d) in map {
-                    record_if_newer(id.clone(), d.meta.seq_no, d.source.clone());
+            if let Some(batch) = guard.as_ref() {
+                for doc in batch.docs.iter() {
+                    record_if_newer(doc.id.clone(), doc.meta.seq_no, doc.source.clone());
                 }
             }
         }

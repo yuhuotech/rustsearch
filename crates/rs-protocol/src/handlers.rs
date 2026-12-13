@@ -5,8 +5,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rs_common::RsError;
 use rs_query::{
-    MatchOperator, QueryNode, SearchRequest, SortOrder, SortSpec, collect_matching_doc_ids,
-    execute_search_on_pit, explain_document,
+    MatchOperator, QueryNode, SearchRequest, SortOrder, SortSpec, SourceFilter,
+    collect_matching_doc_ids, execute_search_on_pit, explain_document,
 };
 use rs_schema::{AnalysisSettings, AnalyzerRegistry, IndexMapping, ScriptSpec, parse_duration_ms};
 use rs_security::{ActionPrivilege, AuthenticatedPrincipal};
@@ -964,6 +964,12 @@ pub struct SearchUrlParams {
     pub terminate_after: Option<u64>,
     pub search_type: Option<String>,
     pub typed_keys: Option<bool>,
+    #[serde(rename = "_source")]
+    pub source: Option<String>,
+    #[serde(rename = "_source_includes")]
+    pub source_includes: Option<String>,
+    #[serde(rename = "_source_excludes")]
+    pub source_excludes: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1043,7 +1049,61 @@ async fn search_impl(
                 req.sort.push(SortSpec {
                     field: field.trim().to_string(),
                     order,
+                    geo_distance: None,
                 });
+            }
+        }
+    }
+    if let Some(src_param) = params.source.as_deref() {
+        let trimmed = src_param.trim();
+        if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+            req.source_filter = SourceFilter::None;
+        } else if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+            req.source_filter = SourceFilter::All;
+        } else {
+            let incs: Vec<String> = trimmed
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !incs.is_empty() {
+                req.source_filter = SourceFilter::Patterns {
+                    includes: incs,
+                    excludes: Vec::new(),
+                };
+            }
+        }
+    }
+    if params.source_includes.is_some() || params.source_excludes.is_some() {
+        let url_inc: Vec<String> = params
+            .source_includes
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let url_exc: Vec<String> = params
+            .source_excludes
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !url_inc.is_empty() || !url_exc.is_empty() {
+            match &mut req.source_filter {
+                SourceFilter::None => {}
+                SourceFilter::All => {
+                    req.source_filter = SourceFilter::Patterns {
+                        includes: url_inc,
+                        excludes: url_exc,
+                    };
+                }
+                SourceFilter::Patterns { includes, excludes } => {
+                    includes.extend(url_inc);
+                    excludes.extend(url_exc);
+                }
             }
         }
     }
@@ -1065,6 +1125,7 @@ async fn search_impl(
         req.size = req.size.max(100_000);
     }
     req.profile = true;
+    req.raw_source_passthrough = scroll_ttl.is_none();
 
     let start = Instant::now();
     let mut resp = if let Some(pit_id) = req.pit_id.clone() {
@@ -1126,7 +1187,15 @@ async fn search_impl(
         }
     }
 
-    Ok(es_ok(resp.to_es_json()))
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        resp.to_es_json_bytes(),
+    )
+        .into_response())
 }
 
 pub async fn msearch_root(
@@ -2011,17 +2080,65 @@ pub async fn split_index(
 }
 
 pub async fn index_stats_all(State(state): State<AppState>) -> Result<Response, ApiError> {
-    index_stats_impl(state, "_all").await
+    index_stats_impl(state, "_all", None).await
+}
+
+pub async fn index_stats_all_metrics(
+    State(state): State<AppState>,
+    Path(metrics): Path<String>,
+) -> Result<Response, ApiError> {
+    index_stats_impl(state, "_all", Some(&metrics)).await
 }
 
 pub async fn index_stats_pattern(
     State(state): State<AppState>,
     Path(pattern): Path<String>,
 ) -> Result<Response, ApiError> {
-    index_stats_impl(state, &pattern).await
+    index_stats_impl(state, &pattern, None).await
 }
 
-async fn index_stats_impl(state: AppState, pattern: &str) -> Result<Response, ApiError> {
+pub async fn index_stats_pattern_metrics(
+    State(state): State<AppState>,
+    Path((pattern, metrics)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    index_stats_impl(state, &pattern, Some(&metrics)).await
+}
+
+fn build_stats_section(
+    docs: u64,
+    deleted: u64,
+    bytes: u64,
+    segs: usize,
+    metric_set: Option<&BTreeSet<&str>>,
+) -> Value {
+    let want = |k: &str| match metric_set {
+        None => true,
+        Some(set) => set.contains("_all") || set.contains("*") || set.contains(k),
+    };
+    let mut m = Map::new();
+    if want("docs") {
+        m.insert("docs".into(), json!({ "count": docs, "deleted": deleted }));
+    }
+    if want("store") {
+        m.insert("store".into(), json!({ "size_in_bytes": bytes }));
+    }
+    if want("segments") {
+        m.insert("segments".into(), json!({ "count": segs }));
+    }
+    Value::Object(m)
+}
+
+async fn index_stats_impl(
+    state: AppState,
+    pattern: &str,
+    metrics: Option<&str>,
+) -> Result<Response, ApiError> {
+    let metric_set: Option<BTreeSet<&str>> = metrics.map(|m| {
+        m.split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
     let handles = state.engine.resolve_indices(pattern)?;
     let mut tot_docs = 0u64;
     let mut tot_del = 0u64;
@@ -2036,36 +2153,34 @@ async fn index_stats_impl(state: AppState, pattern: &str) -> Result<Response, Ap
         tot_bytes += st.disk_size_bytes;
         tot_segs += st.segment_count;
         tot_shards += st.shards.len();
+        let sec = build_stats_section(
+            st.live_docs,
+            st.deleted_docs,
+            st.disk_size_bytes,
+            st.segment_count,
+            metric_set.as_ref(),
+        );
         indices_obj.insert(
             st.name.clone(),
             json!({
                 "uuid": st.uuid,
-                "primaries": {
-                    "docs": { "count": st.live_docs, "deleted": st.deleted_docs },
-                    "store": { "size_in_bytes": st.disk_size_bytes },
-                    "segments": { "count": st.segment_count }
-                },
-                "total": {
-                    "docs": { "count": st.live_docs, "deleted": st.deleted_docs },
-                    "store": { "size_in_bytes": st.disk_size_bytes },
-                    "segments": { "count": st.segment_count }
-                }
+                "primaries": sec,
+                "total": sec
             }),
         );
     }
+    let all_sec = build_stats_section(
+        tot_docs,
+        tot_del,
+        tot_bytes,
+        tot_segs,
+        metric_set.as_ref(),
+    );
     Ok(es_ok(json!({
         "_shards": { "total": tot_shards, "successful": tot_shards, "failed": 0 },
         "_all": {
-            "primaries": {
-                "docs": { "count": tot_docs, "deleted": tot_del },
-                "store": { "size_in_bytes": tot_bytes },
-                "segments": { "count": tot_segs }
-            },
-            "total": {
-                "docs": { "count": tot_docs, "deleted": tot_del },
-                "store": { "size_in_bytes": tot_bytes },
-                "segments": { "count": tot_segs }
-            }
+            "primaries": all_sec,
+            "total": all_sec
         },
         "indices": indices_obj
     })))
